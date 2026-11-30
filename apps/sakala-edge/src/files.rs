@@ -17,14 +17,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use sakala_agent_runtime::atomic_file::{self, FileMode};
 use tokio::fs;
 
 pub const ROUTES_FILE: &str = "routes.caddy";
 pub const CUSTOM_DOMAINS_FILE: &str = "custom-domains.caddy";
 pub const SNAPSHOT_FILE: &str = "routes.json";
 pub const STATUS_FILE: &str = "status.json";
-/// Suffix of the temporary file each write goes through.
-const TEMPORARY_SUFFIX: &str = ".tmp";
 
 /// What a Caddyfile fragment held before a replacement, to put it back when
 /// Caddy refuses the new one.
@@ -140,18 +139,10 @@ async fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Writes `<path>.tmp`, flushes it to disk, and renames it over `path`, so a
-/// crash leaves either the old file or the new one, never a mix.
+/// A crash or a power cut leaves either the old file or the new one, never a
+/// mix. Caddy reads these as another user, so the mode is the usual one.
 async fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(TEMPORARY_SUFFIX);
-    let temporary = PathBuf::from(temporary);
-    let file = fs::File::create(&temporary).await?;
-    let mut writer = tokio::io::BufWriter::new(file);
-    tokio::io::AsyncWriteExt::write_all(&mut writer, content).await?;
-    tokio::io::AsyncWriteExt::flush(&mut writer).await?;
-    writer.into_inner().sync_all().await?;
-    fs::rename(&temporary, path).await
+    atomic_file::write(path, content, FileMode::Umask).await
 }
 
 #[cfg(test)]

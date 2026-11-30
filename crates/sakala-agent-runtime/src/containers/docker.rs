@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     CommandSpec, NullOutputSink, ProcessRunner, RuntimeError, RuntimeReporter,
+    atomic_file::{self, FileMode},
     containers::limits::docker_cpu_value,
     containers::{
         ClaimProject, ContainerEngine, FailureOutput, ImageCleanup, ImageRetention, IsActiveOneOff,
@@ -157,6 +158,9 @@ const WORKLOAD_CAPABILITIES: [&str; 8] = [
     "NET_BIND_SERVICE",
 ];
 
+/// Every container user reads the mounted `resolv.conf`.
+const RESOLV_CONF_MODE: u32 = 0o644;
+
 /// The name servers workloads use instead of Docker's embedded DNS. The file outlives
 /// every workspace, because Docker reads it again whenever a container restarts.
 pub struct ContainerDns {
@@ -177,18 +181,15 @@ impl ContainerDns {
         })
     }
 
-    /// Written through a rename, so a container starting now never reads half a file.
+    /// Written atomically, so a container starting now never reads half a file.
     async fn ensure_mount(&self) -> Result<std::ffi::OsString, RuntimeError> {
         if fs::read_to_string(&self.path).await.ok().as_deref() != Some(self.content.as_str()) {
-            let partial = self.path.with_extension(format!("{}", Uuid::new_v4()));
-            fs::write(&partial, &self.content).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o644)).await?;
-            }
-            fs::rename(&partial, &self.path).await?;
+            atomic_file::write(
+                &self.path,
+                self.content.as_bytes(),
+                FileMode::Exact(RESOLV_CONF_MODE),
+            )
+            .await?;
         }
         let mut mount = std::ffi::OsString::from("type=bind,src=");
         mount.push(&self.path);

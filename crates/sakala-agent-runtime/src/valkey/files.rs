@@ -29,8 +29,10 @@ use sakala_agent_core::ports::SecretString;
 use sakala_agent_protocol::{ValkeyMemoryMb, ValkeyMode, ValkeyPassword};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::fs;
 use uuid::Uuid;
+
+use crate::atomic_file::{self, FileMode};
 
 use super::{ADMIN_USER, VALKEY_CONTAINER_CONF_DIR, VALKEY_CONTAINER_DATA_DIR, VALKEY_MAXCLIENTS};
 
@@ -39,7 +41,6 @@ const ADMIN_SECRET_FILE: &str = "admin.secret";
 const CONF_DIR: &str = "conf";
 const CONF_FILE: &str = "valkey.conf";
 const ACL_FILE: &str = "users.acl";
-const TEMPORARY_SUFFIX: &str = ".tmp";
 
 /// Only the agent reads the record, the admin password, and the store
 /// directories.
@@ -289,21 +290,7 @@ async fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 async fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(TEMPORARY_SUFFIX);
-    let temporary = PathBuf::from(temporary);
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(mode)
-        .open(&temporary)
-        .await?;
-    file.write_all(contents).await?;
-    file.sync_all().await?;
-    drop(file);
-    fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode)).await?;
-    fs::rename(&temporary, path).await
+    atomic_file::write(path, contents, FileMode::Exact(mode)).await
 }
 
 #[cfg(test)]

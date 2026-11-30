@@ -1,5 +1,6 @@
 //! Runtime execution abstraction for Sakala.
 
+pub mod atomic_file;
 pub mod builders;
 pub mod config;
 pub mod containers;
