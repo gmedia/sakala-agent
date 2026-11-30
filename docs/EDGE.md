@@ -330,7 +330,7 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 `caddy/sakala.custom-domains.<env>.Caddyfile`:
 
 - `sakala_custom_domain_tls`: Let's Encrypt saja, lewat HTTP-01 atau TLS-ALPN-01,
-  dengan email operator dari `ACME_EMAIL`.
+  dengan akun ACME tanpa alamat email (alasannya ada di bawah contoh).
 - `sakala_not_found`: satu blok `handle` yang memasang header halaman (HTML, `no-store`,
   `noindex`, CSP) dan menjawab halaman "Belum ada aplikasi di alamat ini" dengan 404,
   halaman yang sama dengan site wildcard untuk project yang tidak dikenal.
@@ -342,7 +342,6 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 	tls {
 		issuer acme {
 			dir https://acme-v02.api.letsencrypt.org/directory
-			email {$ACME_EMAIL}
 		}
 	}
 }
@@ -366,9 +365,19 @@ import /var/lib/sakala-edge/custom-domains.caddy
 
 Opsi global `acme_dns` tidak boleh ada di Caddy host: Caddy menyalin penyedia DNS
 global ke setiap issuer ACME, sehingga sertifikat custom domain akan dicoba lewat
-DNS-01 di zona yang bukan milik Sakala dan selalu gagal. Karena snippet memakai
-`{$ACME_EMAIL}`, command validate Edge perlu nilai tiruan, sama seperti `CF_TOKEN`,
-misalnya `env CF_TOKEN=0000000000000000000000000000000000000000 ACME_EMAIL=validate@example.invalid /usr/local/bin/caddy-cloudflare validate ...`.
+DNS-01 di zona yang bukan milik Sakala dan selalu gagal.
+
+Snippet sengaja tidak memakai `email`. Let's Encrypt berhenti mengirim email
+pengingat kedaluwarsa sejak 4 Juni 2025
+([pengumuman](https://letsencrypt.org/2025/01/22/ending-expiration-emails/),
+[expiration emails](https://letsencrypt.org/docs/expiration-emails/)), dan alamat
+yang dikirim lewat ACME tidak lagi disimpan di akun, melainkan diteruskan ke sistem
+mailing list ISRG
+([layanan berakhir](https://letsencrypt.org/2025/06/26/expiration-notification-service-has-ended)).
+Field `contact` juga opsional menurut
+[RFC 8555 bagian 7.1.2](https://www.rfc-editor.org/rfc/rfc8555#section-7.1.2).
+Karena itu command validate Edge cukup memberi `CF_TOKEN` tiruan, misalnya
+`env CF_TOKEN=0000000000000000000000000000000000000000 /usr/local/bin/caddy-cloudflare validate ...`.
 
 Rollback `sakala-edge` ke versi tanpa custom domain tidak mengosongkan file ini, jadi
 site lama tetap dilayani dan tidak pernah berubah. Tulis file kosong lalu reload Caddy
