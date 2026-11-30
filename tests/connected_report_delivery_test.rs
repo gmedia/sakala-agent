@@ -1274,3 +1274,192 @@ async fn a_worker_reporter_marks_its_lines_and_keeps_its_own_log_budget() {
         .expect("worker line");
     assert_eq!(queue["process"], "queue");
 }
+
+fn complete_path() -> String {
+    format!("/api/agent/v1/commands/{COMMAND_ID}/complete")
+}
+
+fn client_with_retry(server: &MockServer, max_delay: Duration) -> ApiClient {
+    ApiClient::new(server.uri(), "runtime-01", "test-agent-token")
+        .expect("test client should be valid")
+        .with_retry_policy(RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(10),
+            max_delay,
+        })
+}
+
+async fn requests_to(server: &MockServer, request_path: &str) -> Vec<Request> {
+    server
+        .received_requests()
+        .await
+        .expect("requests should be recorded")
+        .into_iter()
+        .filter(|request| request.url.path() == request_path)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_terminal_report_is_sent_at_most_max_attempts_times_on_server_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(complete_path()))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .complete(command_id(), &CompleteCommandPayload { result: json!({}) })
+        .await
+        .expect_err("a control plane that keeps failing is an error");
+
+    assert!(error.to_string().contains("503"), "{error}");
+    assert_eq!(requests_to(&server, &complete_path()).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_report_batch_keeps_one_key_across_all_attempts_and_then_gives_up() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .logs(command_id(), &[log("never acknowledged")])
+        .await
+        .expect_err("an unacknowledged batch is an error");
+
+    assert!(error.to_string().contains("after 3 attempts"), "{error}");
+    let requests = log_requests(&server).await;
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| idempotency_key(request) == idempotency_key(&requests[0]))
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_report_waits_for_retry_after_seconds_on_429() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(complete_path()))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(complete_path()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let started = Instant::now();
+    client_with_retry(&server, Duration::from_secs(5))
+        .complete(command_id(), &CompleteCommandPayload { result: json!({}) })
+        .await
+        .expect("delivered after the requested wait");
+
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the retry waited {:?}, less than Retry-After",
+        started.elapsed()
+    );
+    assert_eq!(requests_to(&server, &complete_path()).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_report_waits_for_a_retry_after_http_date_on_503() {
+    let server = MockServer::start().await;
+    // HTTP-dates have whole seconds, so two seconds ahead is at least one.
+    let at = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(2));
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", at.as_str()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(AcceptWholeBatch)
+        .mount(&server)
+        .await;
+
+    let started = Instant::now();
+    client_with_retry(&server, Duration::from_secs(5))
+        .logs(command_id(), &[log("throttled")])
+        .await
+        .expect("delivered after the requested wait");
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the retry waited {:?}, less than Retry-After",
+        started.elapsed()
+    );
+    assert_eq!(log_requests(&server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn retry_after_is_capped_by_the_policy_so_the_lease_cannot_run_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(complete_path()))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "3600"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(complete_path()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let started = Instant::now();
+    client_with_retry(&server, Duration::from_millis(50))
+        .complete(command_id(), &CompleteCommandPayload { result: json!({}) })
+        .await
+        .expect("delivered after the capped wait");
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(requests_to(&server, &complete_path()).await.len(), 2);
+}
+
+#[tokio::test]
+async fn client_errors_are_not_retried() {
+    for status in [400_u16, 401, 403, 404, 410, 422] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(complete_path()))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(logs_path()))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        client
+            .complete(command_id(), &CompleteCommandPayload { result: json!({}) })
+            .await
+            .expect_err("a client error is returned");
+        client
+            .logs(command_id(), &[log("rejected")])
+            .await
+            .expect_err("a client error is returned");
+
+        assert_eq!(
+            requests_to(&server, &complete_path()).await.len(),
+            1,
+            "complete was retried on HTTP {status}"
+        );
+        assert_eq!(
+            log_requests(&server).await.len(),
+            1,
+            "a log batch was retried on HTTP {status}"
+        );
+    }
+}

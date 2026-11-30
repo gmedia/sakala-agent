@@ -1681,6 +1681,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "httpdate",
  "sakala-agent-core",
  "sakala-agent-protocol",
  "sakala-agent-runtime",
