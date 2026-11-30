@@ -9,13 +9,14 @@
 # Certificates for these names come from Let's Encrypt through HTTP-01 or
 # TLS-ALPN-01 on this host: port 80 and 443 must be reachable, and the host
 # Caddyfile must not set the global acme_dns option, which Caddy would copy
-# into this issuer. ACME_EMAIL comes from Caddy's environment; sakala-edge
-# validates with a placeholder value.
+# into this issuer. The ACME account has no email address: Let's Encrypt no
+# longer sends expiry emails (since 4 June 2025) or stores an address given
+# through ACME with the account, and the contact field is optional (RFC 8555,
+# section 7.1.2). See docs/EDGE.md.
 (sakala_custom_domain_tls) {
 	tls {
 		issuer acme {
 			dir https://acme-v02.api.letsencrypt.org/directory
-			email {$ACME_EMAIL}
 		}
 	}
 }
