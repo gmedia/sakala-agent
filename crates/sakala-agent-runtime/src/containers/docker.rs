@@ -26,31 +26,34 @@ use uuid::Uuid;
 
 use crate::{
     CommandSpec, NullOutputSink, ProcessRunner, RuntimeError, RuntimeReporter,
+    atomic_file::{self, FileMode},
     containers::limits::docker_cpu_value,
     containers::{
         ClaimProject, ContainerEngine, FailureOutput, ImageCleanup, ImageRetention, IsActiveOneOff,
         ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit, OneOffRole,
         ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
         images::{
-            CONTAINER_IMAGE_FORMAT, ContainerUsage, IMAGE_INSPECT_FORMAT, IMAGE_LABELS_FORMAT,
-            IMAGE_LIST_FORMAT, InspectedImage, ListedImage, NO_SUCH_IMAGE,
-            PROJECT_CONTAINER_FORMAT, Retention, StaleImage, adopt_unlabelled_images,
-            owned_references, parse_container_usage, parse_image_inspect, parse_image_labels,
-            parse_image_list, parse_project_containers, previous_image_reference, replaced_image,
-            select_project_images, select_stale_images, with_named_images,
+            ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
+            InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
+            adopt_unlabelled_images, owned_references, parse_container_usage, parse_image_inspect,
+            parse_image_labels, parse_image_list, parse_project_containers,
+            previous_image_reference, replaced_image, select_project_images, select_stale_images,
+            with_named_images,
         },
         metrics::{
-            METRICS_INSPECT_FORMAT, STATS_FORMAT, join_sample, parse_inspected_states,
+            MetricsInspectRow, STATS_FORMAT, join_sample, parse_inspected_states,
             parse_metrics_target, parse_stats,
         },
         network::ProjectNetworks,
         replicas::{REPLICA_LABEL, REPLICAS_LABEL, ReplicaSlot},
         workers::{PROCESS_LABEL, WORKLOAD_KIND_LABEL_KEY, process_from_labels, process_labels},
     },
+    docker_json::{self, DockerRow, Go},
     logs::ReporterOutputSink,
     process::run_checked,
     routing::RouteIdentity,
 };
+use serde::Deserialize;
 
 const MANAGED_LABEL: &str = "dev.sakala.managed=true";
 const AGENT_ID_LABEL: &str = "dev.sakala.agent-id";
@@ -68,7 +71,7 @@ const DEPLOYMENT_ID_LABEL: &str = "dev.sakala.deployment-id";
 /// container and every Sakala image carries `MANAGED_LABEL`. So every listing
 /// filtered on `MANAGED_LABEL` also prints this label and skips a container
 /// that has it (see [`OneOffRole::is_labelled`]).
-const ROLE_LABEL_KEY: &str = "dev.sakala.role";
+pub(crate) const ROLE_LABEL_KEY: &str = "dev.sakala.role";
 /// `docker ps` of one-off containers by name, for their removal.
 const ONE_OFF_NAME_FORMAT: &str = "{{.Names}}";
 /// Why a stopped container no sleeping route points at is an orphan.
@@ -122,12 +125,8 @@ const METRICS_STATS_TIMEOUT: Duration = Duration::from_secs(8);
 const METRICS_INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Set by the image or by Sakala itself, and common in ordinary log text.
 const NON_SECRET_ENVIRONMENT_KEYS: [&str; 3] = ["PATH", "HOME", "PORT"];
-/// `docker inspect` of a container the new deployment replaces: whether it
-/// runs, its name, the worker process it runs, empty for a web replica, and
-/// its one-off role, empty for a workload.
-const PREVIOUS_CONTAINER_FORMAT: &str = "{{.State.Running}}\t{{.Name}}\t{{index .Config.Labels \"dev.sakala.process\"}}\t{{index .Config.Labels \"dev.sakala.role\"}}";
-const CRASH_STATE_FORMAT: &str = "{{.Id}}\t{{.State.Status}}\t{{.RestartCount}}\t{{.State.ExitCode}}\t{{.State.OOMKilled}}\t{{.State.StartedAt}}\t{{.State.FinishedAt}}";
-const EXIT_EVENTS_FORMAT: &str = "{{.Actor.ID}}\t{{.Action}}\t{{.Actor.Attributes.exitCode}}";
+/// The attribute of a `die` event that holds the exit code.
+const EXIT_CODE_ATTRIBUTE: &str = "exitCode";
 /// Exit code of a SIGKILL, which is what the kernel OOM killer sends.
 const SIGKILL_EXIT_CODE: i32 = 137;
 /// The exit of a worker that ended on purpose, which is never a crash.
@@ -157,6 +156,9 @@ const WORKLOAD_CAPABILITIES: [&str; 8] = [
     "NET_BIND_SERVICE",
 ];
 
+/// Every container user reads the mounted `resolv.conf`.
+const RESOLV_CONF_MODE: u32 = 0o644;
+
 /// The name servers workloads use instead of Docker's embedded DNS. The file outlives
 /// every workspace, because Docker reads it again whenever a container restarts.
 pub struct ContainerDns {
@@ -177,18 +179,15 @@ impl ContainerDns {
         })
     }
 
-    /// Written through a rename, so a container starting now never reads half a file.
+    /// Written atomically, so a container starting now never reads half a file.
     async fn ensure_mount(&self) -> Result<std::ffi::OsString, RuntimeError> {
         if fs::read_to_string(&self.path).await.ok().as_deref() != Some(self.content.as_str()) {
-            let partial = self.path.with_extension(format!("{}", Uuid::new_v4()));
-            fs::write(&partial, &self.content).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o644)).await?;
-            }
-            fs::rename(&partial, &self.path).await?;
+            atomic_file::write(
+                &self.path,
+                self.content.as_bytes(),
+                FileMode::Exact(RESOLV_CONF_MODE),
+            )
+            .await?;
         }
         let mut mount = std::ffi::OsString::from("type=bind,src=");
         mount.push(&self.path);
@@ -295,7 +294,7 @@ impl DockerContainerEngine {
                 .arg("--filter")
                 .arg(format!("label={PROJECT_ID_LABEL}={project_id}"));
         }
-        let list = list.arg("--format").arg(IMAGE_LIST_FORMAT);
+        let list = list.arg("--format").arg(ImageListRow::template());
         Ok(parse_image_list(
             &self.read_docker(&list, "Sakala image listing").await?,
         ))
@@ -316,7 +315,7 @@ impl DockerContainerEngine {
             .arg("ls")
             .arg("--no-trunc")
             .arg("--format")
-            .arg(IMAGE_LIST_FORMAT);
+            .arg(ImageListRow::template());
         let all = parse_image_list(&self.read_docker(&all, "image listing").await?);
         let listed = with_named_images(labelled, all, project_id);
         if listed.is_empty() {
@@ -326,7 +325,7 @@ impl DockerContainerEngine {
             .arg("image")
             .arg("inspect")
             .arg("--format")
-            .arg(IMAGE_INSPECT_FORMAT);
+            .arg(ImageInspectRow::template());
         for image in &listed {
             inspect = inspect.arg(&image.id);
         }
@@ -350,7 +349,7 @@ impl DockerContainerEngine {
                 .arg("container")
                 .arg("inspect")
                 .arg("--format")
-                .arg(CONTAINER_IMAGE_FORMAT);
+                .arg(ContainerImageRow::template());
             for id in container_ids.split_whitespace() {
                 images = images.arg(id);
             }
@@ -461,9 +460,7 @@ impl DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={MANAGED_LABEL}"))
             .arg("--format")
-            .arg(format!(
-                "{{{{.Label \"{PROJECT_ID_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"
-            ));
+            .arg(RunningRow::template());
         let workloads = self
             .read_docker(&workloads, "docker capacity inspection")
             .await?;
@@ -474,26 +471,22 @@ impl DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={ROLE_LABEL_KEY}"))
             .arg("--format")
-            .arg(format!(
-                "{{{{.Label \"{PROJECT_ID_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"
-            ));
+            .arg(RunningRow::template());
         let one_offs = self
             .read_docker(&one_offs, "docker one-off capacity inspection")
             .await?;
+        // A line that is not such a row is not a container.
         Ok(RunningContainers {
             // A one-off container inherits the managed label from its image;
             // it is counted once, with the one-off containers below.
-            workloads: non_empty_lines(&workloads)
-                .filter_map(|line| {
-                    let (project, role) = line.split_once('\t').unwrap_or((line, ""));
-                    (!OneOffRole::is_labelled(Some(role))).then(|| project.trim().to_owned())
-                })
+            workloads: docker_json::rows::<RunningRow>(&workloads)
+                .filter_map(Result::ok)
+                .filter(|row| !OneOffRole::is_labelled(Some(&row.role)))
+                .map(|row| row.project_id.trim().to_owned())
                 .collect(),
-            one_offs: non_empty_lines(&one_offs)
-                .map(|line| {
-                    let (project, role) = line.split_once('\t').unwrap_or((line, ""));
-                    (project.trim().to_owned(), role.trim().to_owned())
-                })
+            one_offs: docker_json::rows::<RunningRow>(&one_offs)
+                .filter_map(Result::ok)
+                .map(|row| (row.project_id.trim().to_owned(), row.role.trim().to_owned()))
                 .collect(),
         })
     }
@@ -513,7 +506,7 @@ impl DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={MANAGED_LABEL}"))
             .arg("--format")
-            .arg(format!("{{{{.ID}}}}\t{{{{.Status}}}}\t{{{{.Label \"{PROJECT_ID_LABEL}\"}}}}\t{{{{.Label \"{DEPLOYMENT_ID_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"));
+            .arg(ManagedRow::template());
         let output = self.runner.run(&command, &NullOutputSink).await?;
         if !output.success {
             return Err(RuntimeError::Container(format!(
@@ -524,19 +517,19 @@ impl DockerContainerEngine {
 
         let mut report = RuntimeReconciliationReport::default();
         let mut running_one_offs = 0;
-        for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
-            let fields = line.split('\t').collect::<Vec<_>>();
-            let status = fields.get(1).copied().unwrap_or_default();
-            if OneOffRole::is_labelled(fields.get(4).copied()) {
+        // A line that is not such a row is not a container.
+        for row in docker_json::rows::<ManagedRow>(&output.stdout).filter_map(Result::ok) {
+            let status = row.status.as_str();
+            if OneOffRole::is_labelled(Some(&row.role)) {
                 if status.starts_with("Up") {
                     running_one_offs += 1;
                 }
                 continue;
             }
             report.inspected_containers += 1;
-            let container_id = fields.first().copied().unwrap_or_default().to_owned();
-            let project_id = fields.get(2).and_then(|value| Uuid::parse_str(value).ok());
-            let deployment_id = fields.get(3).and_then(|value| Uuid::parse_str(value).ok());
+            let container_id = row.id.clone();
+            let project_id = Uuid::parse_str(&row.project_id).ok();
+            let deployment_id = Uuid::parse_str(&row.deployment_id).ok();
             let stopped = status.starts_with("Exited") || status.starts_with("Dead");
             // Idle sleep stops the active deployment's containers and keeps
             // them for the wake; its sleeping route is the local record of that.
@@ -777,7 +770,7 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={MANAGED_LABEL}"))
             .arg("--format")
-            .arg(format!("{{{{.ID}}}}\t{{{{.Status}}}}\t{{{{.Label \"dev.sakala.project-id\"}}}}\t{{{{.Label \"dev.sakala.deployment-id\"}}}}\t{{{{.Label \"dev.sakala.domain\"}}}}\t{{{{.Label \"{WORKLOAD_KIND_LABEL_KEY}\"}}}}\t{{{{.Label \"{PROCESS_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"));
+            .arg(RoutedRow::template());
         let output = self.runner.run(&command, &NullOutputSink).await?;
         if !output.success {
             return Err(RuntimeError::Container(format!(
@@ -785,25 +778,21 @@ impl ContainerEngine for DockerContainerEngine {
                 crate::error::describe_exit(output.code)
             )));
         }
-        Ok(output
-            .stdout
-            .lines()
-            .filter_map(|line| {
-                let fields = line.split('\t').collect::<Vec<_>>();
+        // A line that is not such a row routes nothing.
+        Ok(docker_json::rows::<RoutedRow>(&output.stdout)
+            .filter_map(Result::ok)
+            .filter_map(|row| {
                 // A worker has no route, so the router serves nothing for it,
                 // and neither does a one-off container.
-                if process_from_labels(fields.get(5).copied(), fields.get(6).copied()).is_some()
-                    || OneOffRole::is_labelled(fields.get(7).copied())
+                if process_from_labels(Some(&row.workload_kind), Some(&row.process)).is_some()
+                    || OneOffRole::is_labelled(Some(&row.role))
                 {
                     return None;
                 }
                 Some(RoutedWorkload {
-                    project_id: Uuid::parse_str(fields.get(2)?).ok()?,
-                    deployment_id: Uuid::parse_str(fields.get(3)?).ok()?,
-                    domain: fields
-                        .get(4)
-                        .filter(|domain| !domain.is_empty())?
-                        .to_string(),
+                    project_id: Uuid::parse_str(&row.project_id).ok()?,
+                    deployment_id: Uuid::parse_str(&row.deployment_id).ok()?,
+                    domain: Some(row.domain).filter(|domain| !domain.is_empty())?,
                 })
             })
             .collect())
@@ -840,9 +829,7 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={MANAGED_LABEL}"))
             .arg("--format")
-            .arg(format!(
-                "{{{{.ID}}}}\t{{{{.Status}}}}\t{{{{.Label \"{PROJECT_ID_LABEL}\"}}}}\t{{{{.Label \"{DEPLOYMENT_ID_LABEL}\"}}}}\t{{{{.Label \"{REPLICA_LABEL}\"}}}}\t{{{{.Label \"{REPLICAS_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}\t{{{{.Label \"{WORKLOAD_KIND_LABEL_KEY}\"}}}}\t{{{{.Label \"{PROCESS_LABEL}\"}}}}"
-            ))
+            .arg(ListedRow::template())
             .timeout(METRICS_LISTING_TIMEOUT);
         let targets = self
             .read_docker(&listing, "docker metrics listing")
@@ -871,7 +858,7 @@ impl ContainerEngine for DockerContainerEngine {
         let mut inspect = CommandSpec::new("docker")
             .arg("inspect")
             .arg("--format")
-            .arg(METRICS_INSPECT_FORMAT)
+            .arg(MetricsInspectRow::template())
             .timeout(METRICS_INSPECT_TIMEOUT);
         for target in &targets {
             inspect = inspect.arg(&target.container_id);
@@ -926,7 +913,7 @@ impl ContainerEngine for DockerContainerEngine {
         let mut command = CommandSpec::new("docker")
             .arg("inspect")
             .arg("--format")
-            .arg(CRASH_STATE_FORMAT)
+            .arg(CrashStateRow::template())
             .timeout(CRASH_INSPECT_TIMEOUT);
         for snapshot in &listed {
             command = command.arg(&snapshot.workload.container_id);
@@ -1008,9 +995,7 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label=dev.sakala.deployment-id={deployment_id}"))
             .arg("--format")
-            .arg(format!(
-                "{{{{.ID}}}}\t{{{{.Status}}}}\t{{{{.Label \"dev.sakala.domain\"}}}}\t{{{{.Label \"dev.sakala.port\"}}}}\t{{{{.Label \"dev.sakala.command-id\"}}}}\t{{{{.Label \"dev.sakala.log-max-line-length\"}}}}\t{{{{.Label \"dev.sakala.log-max-batch-lines\"}}}}\t{{{{.Label \"dev.sakala.log-max-total-bytes\"}}}}\t{{{{.Names}}}}\t{{{{.Label \"{REPLICA_LABEL}\"}}}}\t{{{{.Label \"{REPLICAS_LABEL}\"}}}}\t{{{{.Label \"{WORKLOAD_KIND_LABEL_KEY}\"}}}}\t{{{{.Label \"{PROCESS_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"
-            ));
+            .arg(WorkloadRow::template());
         let output = self.runner.run(&command, &NullOutputSink).await?;
         if !output.success {
             return Err(RuntimeError::Container(format!(
@@ -1018,11 +1003,19 @@ impl ContainerEngine for DockerContainerEngine {
                 crate::error::describe_exit(output.code)
             )));
         }
-        let mut workloads = output
-            .stdout
-            .lines()
-            .filter(|line| !line.trim().is_empty() && !is_one_off_lookup(line))
-            .map(|line| parse_workload(line, project_id, deployment_id))
+        let mut workloads = docker_json::rows::<WorkloadRow>(&output.stdout)
+            .map(|row| {
+                row.map_err(|error| {
+                    RuntimeError::Container(format!(
+                        "docker workload lookup printed an unreadable line: {error}"
+                    ))
+                })
+            })
+            .filter(|row| {
+                !row.as_ref()
+                    .is_ok_and(|row| OneOffRole::is_labelled(Some(&row.role)))
+            })
+            .map(|row| parse_workload(row?, project_id, deployment_id))
             .collect::<Result<Vec<_>, _>>()?;
         // Web replicas first, then each worker process by name.
         workloads.sort_by(|left, right| {
@@ -1537,7 +1530,7 @@ impl ContainerEngine for DockerContainerEngine {
             let inspect = CommandSpec::new("docker")
                 .arg("inspect")
                 .arg("--format")
-                .arg(PREVIOUS_CONTAINER_FORMAT)
+                .arg(PreviousContainerRow::template())
                 .arg(container_id);
             let inspected_name = self.runner.run(&inspect, &NullOutputSink).await?;
             if !inspected_name.success {
@@ -1546,20 +1539,21 @@ impl ContainerEngine for DockerContainerEngine {
                     crate::error::describe_exit(inspected_name.code)
                 )));
             }
-            let mut fields = inspected_name.stdout.trim().split('\t');
-            let running = matches!(fields.next(), Some("true"));
-            let name = fields.next().unwrap_or_default().trim_start_matches('/');
+            // Output that is not such a row reads as an empty one: a stopped
+            // web container without a name, as an empty line always did.
+            let row = docker_json::row::<PreviousContainerRow>(&inspected_name.stdout)
+                .unwrap_or_default();
+            let running = row.running;
+            let name = row.name.trim_start_matches('/');
             if current.iter().any(|current| current == name) {
                 continue;
             }
             // The kind label is not read: only an Agent with workers writes
             // a process label, and only on a worker.
-            let worker = fields
-                .next()
-                .is_some_and(|process| !process.trim().is_empty());
+            let worker = !row.process.trim().is_empty();
             // A job of the project keeps running through its deploy, and a
             // release container is removed by the deployment that ran it.
-            if OneOffRole::is_labelled(fields.next()) {
+            if OneOffRole::is_labelled(Some(&row.role)) {
                 continue;
             }
             previous.push((container_id, running, worker));
@@ -1747,7 +1741,7 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("container")
             .arg("inspect")
             .arg("--format")
-            .arg(PROJECT_CONTAINER_FORMAT);
+            .arg(ProjectContainerRow::template());
         for id in ids.split_whitespace() {
             inspect = inspect.arg(id);
         }
@@ -1810,78 +1804,267 @@ impl ContainerEngine for DockerContainerEngine {
     }
 }
 
-/// One line of [`DockerContainerEngine::list_replicas`].
+/// `docker ps` columns. A column keeps one key in every row that reads it, and
+/// a label the container lacks prints `""`.
+const PS_ID: (&str, Go) = ("id", Go::Path(".ID"));
+const PS_STATUS: (&str, Go) = ("status", Go::Path(".Status"));
+const PS_NAMES: (&str, Go) = ("names", Go::Path(".Names"));
+const PS_PROJECT_ID: (&str, Go) = ("project_id", Go::Label(PROJECT_ID_LABEL));
+const PS_DEPLOYMENT_ID: (&str, Go) = ("deployment_id", Go::Label(DEPLOYMENT_ID_LABEL));
+const PS_DOMAIN: (&str, Go) = ("domain", Go::Label(DOMAIN_LABEL));
+const PS_PORT: (&str, Go) = ("port", Go::Label(PORT_LABEL));
+const PS_COMMAND_ID: (&str, Go) = ("command_id", Go::Label(COMMAND_ID_LABEL));
+const PS_LOG_MAX_LINE: (&str, Go) = ("log_max_line_length", Go::Label(LOG_MAX_LINE_LABEL));
+const PS_LOG_MAX_BATCH: (&str, Go) = ("log_max_batch_lines", Go::Label(LOG_MAX_BATCH_LABEL));
+const PS_LOG_MAX_TOTAL: (&str, Go) = ("log_max_total_bytes", Go::Label(LOG_MAX_TOTAL_LABEL));
+const PS_REPLICA: (&str, Go) = ("replica", Go::Label(REPLICA_LABEL));
+const PS_REPLICAS: (&str, Go) = ("replicas", Go::Label(REPLICAS_LABEL));
+const PS_WORKLOAD_KIND: (&str, Go) = ("workload_kind", Go::Label(WORKLOAD_KIND_LABEL_KEY));
+const PS_PROCESS: (&str, Go) = ("process", Go::Label(PROCESS_LABEL));
+const PS_ROLE: (&str, Go) = ("role", Go::Label(ROLE_LABEL_KEY));
+
+/// A running container as the capacity guard counts it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RunningRow {
+    project_id: String,
+    role: String,
+}
+
+impl DockerRow for RunningRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[PS_PROJECT_ID, PS_ROLE];
+}
+
+/// A managed container as orphan detection sorts it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ManagedRow {
+    id: String,
+    status: String,
+    project_id: String,
+    deployment_id: String,
+    role: String,
+}
+
+impl DockerRow for ManagedRow {
+    const FIELDS: &'static [(&'static str, Go)] =
+        &[PS_ID, PS_STATUS, PS_PROJECT_ID, PS_DEPLOYMENT_ID, PS_ROLE];
+}
+
+/// A running container the router may serve.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RoutedRow {
+    project_id: String,
+    deployment_id: String,
+    domain: String,
+    workload_kind: String,
+    process: String,
+    role: String,
+}
+
+impl DockerRow for RoutedRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        PS_PROJECT_ID,
+        PS_DEPLOYMENT_ID,
+        PS_DOMAIN,
+        PS_WORKLOAD_KIND,
+        PS_PROCESS,
+        PS_ROLE,
+    ];
+}
+
+/// A managed container with its identity, replica, and process labels, as the
+/// replica listing and the metrics listing read it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ListedRow {
+    pub id: String,
+    pub status: String,
+    pub project_id: String,
+    pub deployment_id: String,
+    pub replica: String,
+    pub replicas: String,
+    pub workload_kind: String,
+    pub process: String,
+    pub role: String,
+}
+
+impl DockerRow for ListedRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        PS_ID,
+        PS_STATUS,
+        PS_PROJECT_ID,
+        PS_DEPLOYMENT_ID,
+        PS_REPLICA,
+        PS_REPLICAS,
+        PS_WORKLOAD_KIND,
+        PS_PROCESS,
+        PS_ROLE,
+    ];
+}
+
+/// A container of one deployment, as lifecycle commands find it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WorkloadRow {
+    id: String,
+    status: String,
+    domain: String,
+    port: String,
+    command_id: String,
+    log_max_line_length: String,
+    log_max_batch_lines: String,
+    log_max_total_bytes: String,
+    names: String,
+    replica: String,
+    replicas: String,
+    workload_kind: String,
+    process: String,
+    role: String,
+}
+
+impl DockerRow for WorkloadRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        PS_ID,
+        PS_STATUS,
+        PS_DOMAIN,
+        PS_PORT,
+        PS_COMMAND_ID,
+        PS_LOG_MAX_LINE,
+        PS_LOG_MAX_BATCH,
+        PS_LOG_MAX_TOTAL,
+        PS_NAMES,
+        PS_REPLICA,
+        PS_REPLICAS,
+        PS_WORKLOAD_KIND,
+        PS_PROCESS,
+        PS_ROLE,
+    ];
+}
+
+/// `docker inspect` of a container the new deployment replaces: whether it
+/// runs, its name, the worker process it runs, empty for a web replica, and
+/// its one-off role, empty for a workload.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PreviousContainerRow {
+    running: bool,
+    name: String,
+    process: String,
+    role: String,
+}
+
+impl DockerRow for PreviousContainerRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("running", Go::Path(".State.Running")),
+        ("name", Go::Path(".Name")),
+        ("process", Go::config_label(PROCESS_LABEL)),
+        ("role", Go::config_label(ROLE_LABEL_KEY)),
+    ];
+}
+
+/// `docker inspect` of a workload behind the crash report.
+#[derive(Deserialize)]
+struct CrashStateRow {
+    id: String,
+    status: String,
+    restart_count: u32,
+    exit_code: Option<i32>,
+    oom_killed: bool,
+    started_at: String,
+    finished_at: String,
+}
+
+impl DockerRow for CrashStateRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".Id")),
+        ("status", Go::Path(".State.Status")),
+        ("restart_count", Go::Path(".RestartCount")),
+        ("exit_code", Go::Path(".State.ExitCode")),
+        ("oom_killed", Go::Path(".State.OOMKilled")),
+        ("started_at", Go::Path(".State.StartedAt")),
+        ("finished_at", Go::Path(".State.FinishedAt")),
+    ];
+}
+
+/// One `die` or `oom` line of `docker events`. Only a `die` has an exit code.
+#[derive(Deserialize)]
+struct ExitEventRow {
+    id: String,
+    action: String,
+    #[serde(default)]
+    exit_code: String,
+}
+
+impl DockerRow for ExitEventRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".Actor.ID")),
+        ("action", Go::Path(".Action")),
+        ("exit_code", Go::event_attribute(EXIT_CODE_ATTRIBUTE)),
+    ];
+}
+
+/// One line of [`DockerContainerEngine::list_replicas`]. A line that is not a
+/// [`ListedRow`] is left out, like one without a readable identity.
 fn parse_listed_replica(line: &str) -> Option<ListedReplica> {
-    if line.trim().is_empty() {
-        return None;
-    }
-    let fields = line.split('\t').collect::<Vec<_>>();
-    if OneOffRole::is_labelled(fields.get(8).copied()) {
+    let row = docker_json::row::<ListedRow>(line).ok()?;
+    if OneOffRole::is_labelled(Some(&row.role)) {
         return None;
     }
     Some(ListedReplica {
-        container_id: fields.first().copied().unwrap_or_default().to_owned(),
-        status: fields.get(1).copied().unwrap_or_default().to_owned(),
-        project_id: Uuid::parse_str(fields.get(2)?).ok()?,
-        deployment_id: Uuid::parse_str(fields.get(3)?).ok()?,
-        replica: ReplicaSlot::from_labels(fields.get(4).copied(), fields.get(5).copied()),
-        process: process_from_labels(fields.get(6).copied(), fields.get(7).copied()),
+        project_id: Uuid::parse_str(&row.project_id).ok()?,
+        deployment_id: Uuid::parse_str(&row.deployment_id).ok()?,
+        replica: ReplicaSlot::from_labels(Some(&row.replica), Some(&row.replicas)),
+        process: process_from_labels(Some(&row.workload_kind), Some(&row.process)),
+        container_id: row.id,
+        status: row.status,
     })
 }
 
-/// Whether a line of the workload lookup is a one-off container, whose role
-/// comes after the process.
-fn is_one_off_lookup(line: &str) -> bool {
-    OneOffRole::is_labelled(line.split('\t').nth(13))
-}
-
-/// One line of the workload lookup. The name and the replica labels come last,
-/// so a line without them reads as the single replica it then is.
+/// One row of the workload lookup. A container without the name or the
+/// replica labels reads as the single replica it then is.
 fn parse_workload(
-    line: &str,
+    row: WorkloadRow,
     project_id: Uuid,
     deployment_id: Uuid,
 ) -> Result<ManagedWorkload, RuntimeError> {
-    let fields = line.split('\t').collect::<Vec<_>>();
-    let domain = fields
-        .get(2)
-        .copied()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            RuntimeError::Container("managed workload is missing its domain label".to_owned())
-        })?;
-    let port = fields
-        .get(3)
-        .and_then(|value| value.parse::<u16>().ok())
+    if row.domain.is_empty() {
+        return Err(RuntimeError::Container(
+            "managed workload is missing its domain label".to_owned(),
+        ));
+    }
+    let port = row
+        .port
+        .parse::<u16>()
+        .ok()
         .filter(|port| *port > 0)
         .ok_or_else(|| {
             RuntimeError::Container("managed workload has an invalid port label".to_owned())
         })?;
-    let replica = ReplicaSlot::from_labels(fields.get(9).copied(), fields.get(10).copied());
-    let name = fields
-        .get(8)
-        .map(|names| names.split(',').next().unwrap_or_default().trim())
+    let replica = ReplicaSlot::from_labels(Some(&row.replica), Some(&row.replicas));
+    let name = Some(row.names.split(',').next().unwrap_or_default().trim())
         .filter(|name| !name.is_empty())
         .map_or_else(
             || replica.container_name(project_id, deployment_id),
             str::to_owned,
         );
     Ok(ManagedWorkload {
-        container_id: fields.first().copied().unwrap_or_default().to_owned(),
         name,
         replica,
-        status: fields.get(1).copied().unwrap_or_default().to_owned(),
         project_id,
         deployment_id,
-        domain: domain.to_owned(),
         port,
-        command_id: fields.get(4).and_then(|value| Uuid::parse_str(value).ok()),
+        command_id: Uuid::parse_str(&row.command_id).ok(),
         log_bounds: sakala_agent_protocol::LogBounds {
-            max_line_length: parse_optional_label(fields.get(5).copied()),
-            max_batch_lines: parse_optional_label(fields.get(6).copied()),
-            max_total_bytes: parse_optional_label(fields.get(7).copied()),
+            max_line_length: parse_optional_label(Some(&row.log_max_line_length)),
+            max_batch_lines: parse_optional_label(Some(&row.log_max_batch_lines)),
+            max_total_bytes: parse_optional_label(Some(&row.log_max_total_bytes)),
         },
-        process: process_from_labels(fields.get(11).copied(), fields.get(12).copied()),
+        process: process_from_labels(Some(&row.workload_kind), Some(&row.process)),
+        container_id: row.id,
+        status: row.status,
+        domain: row.domain,
     })
 }
 
@@ -2003,19 +2186,18 @@ struct CrashState {
 }
 
 impl CrashState {
+    /// A line that is not a [`CrashStateRow`] describes no container.
     fn parse(line: &str) -> Option<Self> {
-        let mut fields = line.split('\t');
-        let id = fields.next()?.to_owned();
-        let status = fields.next()?;
+        let row = docker_json::row::<CrashStateRow>(line).ok()?;
         Some(Self {
-            id,
-            restarting: status == "restarting",
-            running: status == "running",
-            restart_count: fields.next()?.parse().ok()?,
-            exit_code: fields.next()?.parse().ok(),
-            oom_flag: fields.next()? == "true",
-            started_at: parse_docker_time(fields.next()?),
-            finished_at: parse_docker_time(fields.next()?),
+            restarting: row.status == "restarting",
+            running: row.status == "running",
+            id: row.id,
+            restart_count: row.restart_count,
+            exit_code: row.exit_code,
+            oom_flag: row.oom_killed,
+            started_at: parse_docker_time(&row.started_at),
+            finished_at: parse_docker_time(&row.finished_at),
         })
     }
 
@@ -2090,9 +2272,7 @@ impl DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={MANAGED_LABEL}"))
             .arg("--format")
-            .arg(format!(
-                "{{{{.ID}}}}\t{{{{.Status}}}}\t{{{{.Label \"dev.sakala.project-id\"}}}}\t{{{{.Label \"dev.sakala.deployment-id\"}}}}\t{{{{.Label \"{REPLICA_LABEL}\"}}}}\t{{{{.Label \"{REPLICAS_LABEL}\"}}}}\t{{{{.Label \"{WORKLOAD_KIND_LABEL_KEY}\"}}}}\t{{{{.Label \"{PROCESS_LABEL}\"}}}}\t{{{{.Label \"{ROLE_LABEL_KEY}\"}}}}"
-            ));
+            .arg(ListedRow::template());
         let stdout = self.read_docker(&command, what).await?;
         Ok(stdout.lines().filter_map(parse_listed_replica).collect())
     }
@@ -2158,7 +2338,7 @@ impl DockerContainerEngine {
             .arg("--filter")
             .arg("event=oom")
             .arg("--format")
-            .arg(EXIT_EVENTS_FORMAT)
+            .arg(ExitEventRow::template())
             .timeout(EXIT_EVENTS_TIMEOUT);
         for state in &unknown {
             command = command
@@ -2206,21 +2386,18 @@ struct LastExit {
 fn parse_last_exits(stdout: &str) -> HashMap<String, LastExit> {
     let mut last_exits = HashMap::<String, LastExit>::new();
     let mut pending_oom = HashSet::new();
-    for line in stdout.lines() {
-        let mut fields = line.split('\t');
-        let (Some(id), Some(action)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        match action {
+    // A line that is not an event row is skipped, like any other action.
+    for event in docker_json::rows::<ExitEventRow>(stdout).filter_map(Result::ok) {
+        match event.action.as_str() {
             "oom" => {
-                pending_oom.insert(id);
+                pending_oom.insert(event.id);
             }
             "die" => {
                 last_exits.insert(
-                    id.to_owned(),
+                    event.id.clone(),
                     LastExit {
-                        exit_code: fields.next().and_then(|value| value.parse().ok()),
-                        oom_killed: pending_oom.remove(id),
+                        exit_code: event.exit_code.parse().ok(),
+                        oom_killed: pending_oom.remove(&event.id),
                     },
                 );
             }
@@ -2259,7 +2436,200 @@ fn health_state(status: &str) -> (bool, Option<String>) {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use super::{DockerContainerEngine, WORKLOAD_CAPABILITIES, new_restarts};
+    use uuid::Uuid;
+
+    use super::{
+        CrashState, CrashStateRow, DockerContainerEngine, ExitEventRow, LastExit, ListedRow,
+        ManagedRow, PreviousContainerRow, RoutedRow, RunningRow, WORKLOAD_CAPABILITIES,
+        WorkloadRow, new_restarts, parse_docker_time, parse_last_exits, parse_listed_replica,
+        parse_workload,
+    };
+    use crate::{
+        containers::{ListedReplica, ReplicaSlot},
+        docker_json,
+    };
+
+    const PROJECT: &str = "ff66ed4a-6303-4be6-8ef4-63c28b112680";
+    const DEPLOYMENT: &str = "4f1f21ef-730d-42d5-a46d-d965353cb993";
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `ListedRow::template()` builds: a web replica, a worker whose process
+    /// label holds a comma and a tab, a job, and a container without any
+    /// Sakala label.
+    const CAPTURED_LISTING: [&str; 4] = [
+        r#"{"id":"efd2714c7811","status":"Up 20 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"1","replicas":"3","workload_kind":"","process":"","role":""}"#,
+        r#"{"id":"cbb701f7ffc1","status":"Up 19 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"","replicas":"","workload_kind":"worker","process":"queue,high\tpriority","role":""}"#,
+        r#"{"id":"3a5855dbf5cf","status":"Up 19 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"","replicas":"","workload_kind":"","process":"","role":"job"}"#,
+        r#"{"id":"8bbf49496461","status":"Up 18 seconds (healthy)","project_id":"","deployment_id":"","replica":"","replicas":"","workload_kind":"","process":"","role":""}"#,
+    ];
+
+    #[test]
+    fn every_template_prints_the_keys_its_row_reads() {
+        docker_json::assert_template_keys::<RunningRow>();
+        docker_json::assert_template_keys::<ManagedRow>();
+        docker_json::assert_template_keys::<RoutedRow>();
+        docker_json::assert_template_keys::<ListedRow>();
+        docker_json::assert_template_keys::<WorkloadRow>();
+        docker_json::assert_template_keys::<PreviousContainerRow>();
+        docker_json::assert_template_keys::<CrashStateRow>();
+        docker_json::assert_template_keys::<ExitEventRow>();
+    }
+
+    #[test]
+    fn reads_the_replica_listing_docker_prints() {
+        let [web, worker, job, unlabelled] = CAPTURED_LISTING.map(parse_listed_replica);
+        let listed = |id: &str, status: &str, replica, process: Option<&str>| ListedReplica {
+            container_id: id.to_owned(),
+            project_id: Uuid::parse_str(PROJECT).expect("project"),
+            deployment_id: Uuid::parse_str(DEPLOYMENT).expect("deployment"),
+            replica,
+            status: status.to_owned(),
+            process: process.map(str::to_owned),
+        };
+
+        assert_eq!(
+            web,
+            Some(listed(
+                "efd2714c7811",
+                "Up 20 seconds",
+                ReplicaSlot::from_labels(Some("1"), Some("3")),
+                None
+            ))
+        );
+        assert_eq!(
+            worker,
+            Some(listed(
+                "cbb701f7ffc1",
+                "Up 19 seconds",
+                ReplicaSlot::SINGLE,
+                Some("queue,high\tpriority")
+            ))
+        );
+        assert_eq!((job, unlabelled), (None, None));
+        assert_eq!(parse_listed_replica(""), None);
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the templates the
+    /// capacity guard, orphan detection, and the route listing build, for the
+    /// web replica and the job above.
+    const CAPTURED_RUNNING: [&str; 2] = [
+        r#"{"project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","role":""}"#,
+        r#"{"project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","role":"job"}"#,
+    ];
+    const CAPTURED_MANAGED: &str = r#"{"id":"3a5855dbf5cf","status":"Up 18 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","role":"job"}"#;
+    const CAPTURED_ROUTED: &str = r#"{"project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","domain":"portfolio.run.sakala.localhost","workload_kind":"","process":"","role":""}"#;
+
+    #[test]
+    fn reads_the_container_listings_docker_prints() {
+        let [web, job] =
+            CAPTURED_RUNNING.map(|line| docker_json::row::<RunningRow>(line).expect("running row"));
+        assert_eq!((web.project_id.as_str(), web.role.as_str()), (PROJECT, ""));
+        assert_eq!(job.role, "job");
+
+        let managed = docker_json::row::<ManagedRow>(CAPTURED_MANAGED).expect("managed row");
+        assert_eq!(
+            (
+                managed.id.as_str(),
+                managed.status.as_str(),
+                managed.role.as_str()
+            ),
+            ("3a5855dbf5cf", "Up 18 seconds", "job")
+        );
+        assert_eq!(managed.deployment_id, DEPLOYMENT);
+
+        let routed = docker_json::row::<RoutedRow>(CAPTURED_ROUTED).expect("routed row");
+        assert_eq!(routed.domain, "portfolio.run.sakala.localhost");
+        assert_eq!(
+            (routed.project_id.as_str(), routed.role.as_str()),
+            (PROJECT, "")
+        );
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `WorkloadRow::template()` builds, for the web replica above.
+    const CAPTURED_WORKLOAD: &str = r#"{"id":"efd2714c7811","status":"Up 21 seconds","domain":"portfolio.run.sakala.localhost","port":"3000","command_id":"b3c8cb55-3bc8-4725-a004-e69d9917d40b","log_max_line_length":"1024","log_max_batch_lines":"20","log_max_total_bytes":"65536","names":"sakala-fixture-web","replica":"1","replicas":"3","workload_kind":"","process":"","role":""}"#;
+
+    #[test]
+    fn reads_the_workload_lookup_docker_prints() {
+        let project = Uuid::parse_str(PROJECT).expect("project");
+        let deployment = Uuid::parse_str(DEPLOYMENT).expect("deployment");
+        let row = docker_json::row::<WorkloadRow>(CAPTURED_WORKLOAD).expect("workload row");
+
+        let workload = parse_workload(row, project, deployment).expect("workload");
+
+        assert_eq!(workload.name, "sakala-fixture-web");
+        assert_eq!(
+            workload.replica,
+            ReplicaSlot::from_labels(Some("1"), Some("3"))
+        );
+        assert_eq!(workload.port, 3000);
+        assert_eq!(
+            workload.command_id,
+            Uuid::parse_str("b3c8cb55-3bc8-4725-a004-e69d9917d40b").ok()
+        );
+        assert_eq!(
+            (
+                workload.log_bounds.max_line_length,
+                workload.log_bounds.max_batch_lines,
+                workload.log_bounds.max_total_bytes
+            ),
+            (Some(1024), Some(20), Some(65_536))
+        );
+        assert_eq!(workload.process, None);
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `PreviousContainerRow::template()` builds: the worker above, and a
+    /// stopped container without either label.
+    const CAPTURED_PREVIOUS: [&str; 2] = [
+        r#"{"running":true,"name":"/sakala-fixture-worker","process":"queue,high\tpriority","role":""}"#,
+        r#"{"running":false,"name":"/sakala-fixture-oom","process":"","role":""}"#,
+    ];
+
+    #[test]
+    fn reads_the_previous_containers_docker_prints() {
+        let [worker, stopped] = CAPTURED_PREVIOUS
+            .map(|line| docker_json::row::<PreviousContainerRow>(line).expect("previous row"));
+
+        assert!(worker.running);
+        assert_eq!(worker.name, "/sakala-fixture-worker");
+        assert_eq!(worker.process, "queue,high\tpriority");
+        assert!(!stopped.running && stopped.process.is_empty() && stopped.role.is_empty());
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the templates the crash
+    /// report builds: the inspection of a container the OOM killer ended, and
+    /// the events of a container that exited with 3 and of that one.
+    const CAPTURED_CRASH_STATE: &str = r#"{"id":"c8380c0bffeafb8f271959a6ef7f1ac0135703ed954fbd6387ff73e07a34b523","status":"exited","restart_count":0,"exit_code":137,"oom_killed":true,"started_at":"2026-11-30T12:27:45.775766848Z","finished_at":"2026-11-30T12:27:46.199000193Z"}"#;
+    const CAPTURED_EVENTS: &str = "{\"id\":\"f0a7afafb81bfc9e37bc4c8ebd7abc95060134e03e8c8ac30a0290db18980fb0\",\"action\":\"die\",\"exit_code\":\"3\"}\n\
+        {\"id\":\"c8380c0bffeafb8f271959a6ef7f1ac0135703ed954fbd6387ff73e07a34b523\",\"action\":\"oom\",\"exit_code\":\"\"}\n\
+        {\"id\":\"c8380c0bffeafb8f271959a6ef7f1ac0135703ed954fbd6387ff73e07a34b523\",\"action\":\"die\",\"exit_code\":\"137\"}\n";
+
+    #[test]
+    fn reads_the_crash_state_and_exit_events_docker_prints() {
+        let state = CrashState::parse(CAPTURED_CRASH_STATE).expect("crash state");
+        assert!(!state.running && !state.restarting && state.oom_flag);
+        assert_eq!((state.restart_count, state.exit_code), (0, Some(137)));
+        assert_eq!(state.started_at, parse_docker_time("2026-11-30T12:27:45Z"));
+        assert_eq!(state.finished_at, parse_docker_time("2026-11-30T12:27:46Z"));
+        assert!(CrashState::parse("").is_none());
+
+        let exits = parse_last_exits(CAPTURED_EVENTS);
+        assert_eq!(
+            exits.get("f0a7afafb81bfc9e37bc4c8ebd7abc95060134e03e8c8ac30a0290db18980fb0"),
+            Some(&LastExit {
+                exit_code: Some(3),
+                oom_killed: false,
+            })
+        );
+        assert_eq!(
+            exits.get("c8380c0bffeafb8f271959a6ef7f1ac0135703ed954fbd6387ff73e07a34b523"),
+            Some(&LastExit {
+                exit_code: Some(137),
+                oom_killed: true,
+            })
+        );
+    }
 
     #[test]
     fn each_new_restart_is_logged_once() {

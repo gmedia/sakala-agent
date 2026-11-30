@@ -924,9 +924,10 @@ async fn cancellation_after_route_cutover_finishes_committed_deployment() {
 async fn node_capacity_rejects_a_new_project_but_allows_replacement() {
     let temp = TempDir::new().expect("temp directory should be available");
     let existing_project = "ff66ed4a-6303-4be6-8ef4-63c28b112680";
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "{existing_project}\n11111111-1111-4111-8111-111111111111\n"
-    )));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(running_projects([
+        existing_project,
+        "11111111-1111-4111-8111-111111111111",
+    ])));
     let reporter = Arc::new(RecordingReporter::default());
     let mut config = runtime_config(&temp);
     config.max_active_containers = 2;
@@ -953,7 +954,12 @@ async fn successful_redeploy_removes_only_stopped_previous_containers() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps("previous-container\n")
-            .with_previous_container_inspection("false\t/old-deployment\n"),
+            .with_previous_container_inspection(previous_container(
+                false,
+                "old-deployment",
+                "",
+                "",
+            )),
     );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -983,7 +989,7 @@ async fn successful_redeploy_stops_and_removes_a_running_previous_container() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps("previous-container\n")
-            .with_previous_container_inspection("true\t/old-deployment\n"),
+            .with_previous_container_inspection(previous_container(true, "old-deployment", "", "")),
     );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -1029,7 +1035,7 @@ async fn failed_previous_cleanup_becomes_a_post_commit_finalization_error() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps("previous-container\n")
-            .with_previous_container_inspection("true\t/old-deployment\n")
+            .with_previous_container_inspection(previous_container(true, "old-deployment", "", ""))
             .with_failed_previous_stop(),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -1118,9 +1124,16 @@ async fn deployment_refuses_build_when_workspace_disk_is_below_local_floor() {
 #[tokio::test]
 async fn reconciliation_detects_stopped_or_incompletely_labeled_containers() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "deadbeef\tExited (1) 2 minutes ago\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\ncandidate\tCreated\t11111111-1111-4111-8111-111111111111\t22222222-2222-4222-8222-222222222222\nmissing\tUp 10 minutes\t\t\n",
-    ));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        identity_row("deadbeef", "Exited (1) 2 minutes ago", PROJECT, DEPLOYMENT),
+        identity_row(
+            "candidate",
+            "Created",
+            UNROUTED_PROJECT,
+            UNROUTED_DEPLOYMENT,
+        ),
+        identity_row("missing", "Up 10 minutes", "", ""),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
     let report = sakala_agent_core::ports::RuntimeExecutor::reconcile(&executor)
@@ -1155,12 +1168,22 @@ async fn reconciliation_reports_sleeping_containers_as_sleeping_not_orphans() {
     let temp = TempDir::new().expect("temp directory should be available");
     let config = runtime_config(&temp);
     write_route(&config, PROJECT, &sleeping_route(PROJECT, DEPLOYMENT));
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "asleep\tExited (143) 3 days ago\t{PROJECT}\t{DEPLOYMENT}\n\
-         asleep2\tExited (137) 3 days ago\t{PROJECT}\t{DEPLOYMENT}\n\
-         older\tExited (143) 5 days ago\t{PROJECT}\t{OLDER_DEPLOYMENT}\n\
-         unrouted\tExited (0) 1 day ago\t{UNROUTED_PROJECT}\t{UNROUTED_DEPLOYMENT}\n"
-    )));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        identity_row("asleep", "Exited (143) 3 days ago", PROJECT, DEPLOYMENT),
+        identity_row("asleep2", "Exited (137) 3 days ago", PROJECT, DEPLOYMENT),
+        identity_row(
+            "older",
+            "Exited (143) 5 days ago",
+            PROJECT,
+            OLDER_DEPLOYMENT,
+        ),
+        identity_row(
+            "unrouted",
+            "Exited (0) 1 day ago",
+            UNROUTED_PROJECT,
+            UNROUTED_DEPLOYMENT,
+        ),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(config, runner);
 
     let report = RuntimeExecutor::reconcile(&executor)
@@ -1204,9 +1227,14 @@ async fn reconciliation_reports_sleeping_containers_as_sleeping_not_orphans() {
 #[tokio::test]
 async fn reconciliation_discovers_valid_managed_workloads() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "running	Up 10 minutes	ff66ed4a-6303-4be6-8ef4-63c28b112680	4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true).with_docker_ps(json_lines([identity_row(
+            "running",
+            "Up 10 minutes",
+            PROJECT,
+            DEPLOYMENT,
+        )])),
+    );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
     let report = RuntimeExecutor::reconcile(&executor)
@@ -1231,9 +1259,21 @@ async fn agent_restart_recovers_healthy_workload_and_orphan_visibility() {
         asleep_project,
         &sleeping_route(asleep_project, asleep_deployment),
     );
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "healthy\tUp 10 minutes (healthy)\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\ncandidate\tCreated\t11111111-1111-4111-8111-111111111111\t22222222-2222-4222-8222-222222222222\nasleep\tExited (143) 2 hours ago\t{asleep_project}\t{asleep_deployment}\n",
-    )));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        identity_row("healthy", "Up 10 minutes (healthy)", PROJECT, DEPLOYMENT),
+        identity_row(
+            "candidate",
+            "Created",
+            UNROUTED_PROJECT,
+            UNROUTED_DEPLOYMENT,
+        ),
+        identity_row(
+            "asleep",
+            "Exited (143) 2 hours ago",
+            asleep_project,
+            asleep_deployment,
+        ),
+    ])));
 
     let recovered = DockerRuntimeExecutor::with_runner(config, runner.clone());
     let report = RuntimeExecutor::reconcile(&recovered)
@@ -1281,11 +1321,16 @@ async fn agent_restart_restores_bounded_log_follower_without_duplicates() {
         .expect("command UUID should be valid");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(
-                "healthy\tUp 10 minutes (healthy)\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-            )
-            .with_workload_lookup(format!(
-                "healthy\tUp 10 minutes (healthy)\tportfolio.run.sakala.localhost\t3000\t{command_id}\t1024\t20\t65536\n"
+            .with_docker_ps(json_lines([identity_row(
+                "healthy",
+                "Up 10 minutes (healthy)",
+                PROJECT,
+                DEPLOYMENT,
+            )]))
+            .with_workload_lookup(bounded_lookup_line(
+                "healthy",
+                "Up 10 minutes (healthy)",
+                command_id,
             ))
             .with_follow_delay(Duration::from_secs(60)),
     );
@@ -1316,12 +1361,19 @@ async fn legacy_container_metadata_is_reported_without_aborting_recovery() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(
-                "legacy\tUp 10 minutes\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-            )
-            .with_workload_lookup(
-                "legacy\tUp 10 minutes\t\t\t\t\t\t\n",
-            ),
+            .with_docker_ps(json_lines([identity_row(
+                "legacy",
+                "Up 10 minutes",
+                PROJECT,
+                DEPLOYMENT,
+            )]))
+            .with_workload_lookup(json_lines([json!({
+                "id": "legacy",
+                "status": "Up 10 minutes",
+                "domain": "",
+                "port": "",
+                "command_id": "",
+            })])),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
@@ -1356,9 +1408,14 @@ async fn exited_workload_does_not_keep_a_route_alive() {
         format!("# Managed by sakala-agent for project {project_id}.\nexample.test:80 {{}}\n"),
     )
     .expect("managed route should be written");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "deadbeef\tExited (1) 2 minutes ago\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true).with_docker_ps(json_lines([identity_row(
+            "deadbeef",
+            "Exited (1) 2 minutes ago",
+            PROJECT,
+            DEPLOYMENT,
+        )])),
+    );
     let executor = DockerRuntimeExecutor::with_runner(config, runner);
 
     let report = RuntimeExecutor::reconcile(&executor)
@@ -1445,7 +1502,7 @@ async fn approved_image_cleanup_also_collects_unlabelled_images_by_their_names()
                     6_000,
                 ),
             ])
-            .with_image_users(format!("sha256:active\t{project}\n")),
+            .with_image_users(json_lines([image_user("sha256:active", project)])),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -1493,7 +1550,7 @@ async fn approved_image_cleanup_removes_old_project_images_but_keeps_active_and_
                 ("sha256:previous", project, "2020-01-02T00:00:00Z", 2_000),
                 ("sha256:active", project, "2020-01-03T00:00:00Z", 3_000),
             ])
-            .with_image_users("sha256:active\n"),
+            .with_image_users(json_lines([json!({"image": "sha256:active"})])),
     );
     let config = runtime_config(&temp);
     let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
@@ -1604,10 +1661,8 @@ async fn reconciliation_applies_only_explicit_safe_workload_actions() {
     let project_id = Uuid::parse_str("ff66ed4a-6303-4be6-8ef4-63c28b112680").expect("project UUID");
     let deployment_id =
         Uuid::parse_str("4f1f21ef-730d-42d5-a46d-d965353cb993").expect("deployment UUID");
-    let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("candidate\tCreated\tportfolio.run.sakala.localhost\t3000\n"),
-    );
+    let runner =
+        Arc::new(FakeRunner::new(true).with_docker_ps(route_lookup_line("candidate", "Created")));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     let output = RuntimeExecutor::reconcile_workload(
@@ -1657,11 +1712,16 @@ async fn restarted_log_follower_reports_under_the_original_deploy_command() {
         Uuid::parse_str("b3c8cb55-3bc8-4725-a004-e69d9917d40b").expect("deploy command UUID");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(
-                "healthy\tUp 10 minutes (healthy)\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-            )
-            .with_workload_lookup(format!(
-                "healthy\tUp 10 minutes (healthy)\tportfolio.run.sakala.localhost\t3000\t{deploy_command_id}\t1024\t20\t65536\n"
+            .with_docker_ps(json_lines([identity_row(
+                "healthy",
+                "Up 10 minutes (healthy)",
+                PROJECT,
+                DEPLOYMENT,
+            )]))
+            .with_workload_lookup(bounded_lookup_line(
+                "healthy",
+                "Up 10 minutes (healthy)",
+                deploy_command_id,
             ))
             .with_follow_lines(&["app listening on :3000"])
             .with_follow_delay(Duration::from_secs(60)),
@@ -1730,12 +1790,16 @@ async fn restart_log_follower_is_refused_without_a_deploy_command_identity() {
         Uuid::parse_str("4f1f21ef-730d-42d5-a46d-d965353cb993").expect("deployment UUID");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(
-                "legacy\tUp 10 minutes (healthy)\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-            )
-            .with_workload_lookup(
-                "legacy\tUp 10 minutes (healthy)\tportfolio.run.sakala.localhost\t3000\t\t\t\t\n",
-            ),
+            .with_docker_ps(json_lines([identity_row(
+                "legacy",
+                "Up 10 minutes (healthy)",
+                PROJECT,
+                DEPLOYMENT,
+            )]))
+            .with_workload_lookup(json_lines([extend(
+                route_lookup_row("legacy", "Up 10 minutes (healthy)"),
+                json!({"command_id": ""}),
+            )])),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -1775,9 +1839,10 @@ async fn reconciliation_restores_known_route_only_when_explicitly_instructed() {
     let route_path = config
         .caddy_sites_dir
         .join(format!("{project_id}.Caddyfile"));
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "running\tUp 10 minutes (healthy)\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("running", "Up 10 minutes (healthy)")),
+    );
     let executor = DockerRuntimeExecutor::with_runner(config, runner);
 
     let output = RuntimeExecutor::reconcile_workload(
@@ -1813,8 +1878,7 @@ async fn reconciliation_restores_known_route_only_when_explicitly_instructed() {
 async fn reconciliation_reports_drift_without_mutating_the_workload() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("workload\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("workload", "Up 1 minute")),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -1892,9 +1956,16 @@ async fn reconciliation_reports_missing_workload_without_creating_one() {
 #[tokio::test]
 async fn runtime_health_snapshot_only_checks_active_workloads_and_marks_unhealthy_state() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "healthy\tUp 10 minutes (healthy)\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\nunhealthy\tUp 1 minute (unhealthy)\t11111111-1111-4111-8111-111111111111\t22222222-2222-4222-8222-222222222222\ninvalid\tUp 1 minute\t\t\n",
-    ));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        identity_row("healthy", "Up 10 minutes (healthy)", PROJECT, DEPLOYMENT),
+        identity_row(
+            "unhealthy",
+            "Up 1 minute (unhealthy)",
+            UNROUTED_PROJECT,
+            UNROUTED_DEPLOYMENT,
+        ),
+        identity_row("invalid", "Up 1 minute", "", ""),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
     let snapshots = RuntimeExecutor::health_snapshot(&executor)
@@ -1919,8 +1990,7 @@ async fn runtime_health_snapshot_only_checks_active_workloads_and_marks_unhealth
 async fn sleep_stops_managed_workload_without_removing_the_container() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("sleeping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("sleeping", "Up 1 minute")),
     );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -1951,8 +2021,7 @@ async fn sleep_stops_managed_workload_without_removing_the_container() {
 async fn stop_removes_workload_container_but_not_its_image() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("stopping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("stopping", "Up 1 minute")),
     );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -2007,7 +2076,7 @@ async fn stopping_a_deleted_project_removes_all_its_images_after_the_container()
     let fresh = now_rfc3339();
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_workload_lookup("stopping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n")
+            .with_workload_lookup(route_lookup_line("stopping", "Up 1 minute"))
             .with_images(&[
                 ("sha256:active", project, "2020-01-02T00:00:00Z", 3_000),
                 ("sha256:fresh", project, &fresh, 2_000),
@@ -2191,9 +2260,10 @@ async fn sleep_missing_workload_reports_drift_instead_of_success() {
 #[tokio::test]
 async fn wake_starts_stopped_workload_and_restores_its_route() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "sleeping\tExited (0) 1 minute ago\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("sleeping", "Exited (0) 1 minute ago")),
+    );
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route_path = config
@@ -2219,8 +2289,7 @@ async fn wake_starts_stopped_workload_and_restores_its_route() {
 
 const PROJECT: &str = "ff66ed4a-6303-4be6-8ef4-63c28b112680";
 const DEPLOYMENT: &str = "4f1f21ef-730d-42d5-a46d-d965353cb993";
-const EXITED_WORKLOAD: &str =
-    "sleeping\tExited (0) 1 minute ago\tportfolio.run.sakala.localhost\t3000\n";
+const EXITED_WORKLOAD: &str = "{\"id\":\"sleeping\",\"status\":\"Exited (0) 1 minute ago\",\"domain\":\"portfolio.run.sakala.localhost\",\"port\":\"3000\"}\n";
 
 fn route_path(config: &DockerRuntimeConfig, project: &str) -> std::path::PathBuf {
     config.caddy_sites_dir.join(format!("{project}.Caddyfile"))
@@ -2252,8 +2321,7 @@ fn command_position(runner: &FakeRunner, matches: impl Fn(&[String]) -> bool) ->
 async fn sleep_puts_the_sleeping_page_on_the_project_domain() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("sleeping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("sleeping", "Up 1 minute")),
     );
     let mut config = runtime_config(&temp);
     config.public_api_url = "https://api.staging.sakala.dev/".to_owned();
@@ -2305,8 +2373,7 @@ async fn sleep_puts_the_sleeping_page_on_the_project_domain() {
 async fn sleep_removes_the_route_when_the_sleeping_page_cannot_be_built() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("sleeping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("sleeping", "Up 1 minute")),
     );
     let mut config = runtime_config(&temp);
     config.public_api_url = "not a URL".to_owned();
@@ -2359,9 +2426,9 @@ async fn wake_replaces_the_sleeping_page_with_the_serving_route() {
     let capacity = command_position(&runner, |args| {
         args.first().is_some_and(|a| a == "ps")
             && !args.iter().any(|a| a == "--all")
-            && args
-                .iter()
-                .any(|a| a.starts_with("{{.Label \"dev.sakala.project-id\"}}"))
+            && args.iter().any(|a| {
+                a.starts_with("{\"project_id\":{{json (.Label \"dev.sakala.project-id\")}}")
+            })
     })
     .expect("capacity probe");
     let started = command_position(&runner, |args| args.first().is_some_and(|a| a == "start"))
@@ -2376,7 +2443,7 @@ fn sleep_request(page: SleepingPage) -> WorkloadLifecycleRequest {
     }
 }
 
-const RUNNING_WORKLOAD: &str = "sleeping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n";
+const RUNNING_WORKLOAD: &str = "{\"id\":\"sleeping\",\"status\":\"Up 1 minute\",\"domain\":\"portfolio.run.sakala.localhost\",\"port\":\"3000\"}\n";
 
 /// Puts the project to sleep with `page` through the executor, as a
 /// `SleepProject` would, and returns the route file it wrote.
@@ -2516,9 +2583,14 @@ async fn both_sleeping_pages_stay_while_their_container_exists_and_are_cleaned_a
 
         let stopped = DockerRuntimeExecutor::with_runner(
             config.clone(),
-            Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-                "deadbeef\tExited (0) 2 minutes ago\t{PROJECT}\t{DEPLOYMENT}\n"
-            ))),
+            Arc::new(
+                FakeRunner::new(true).with_docker_ps(json_lines([identity_row(
+                    "deadbeef",
+                    "Exited (0) 2 minutes ago",
+                    PROJECT,
+                    DEPLOYMENT,
+                )])),
+            ),
         );
         let report = RuntimeExecutor::reconcile(&stopped)
             .await
@@ -2527,9 +2599,14 @@ async fn both_sleeping_pages_stay_while_their_container_exists_and_are_cleaned_a
 
         let gone = DockerRuntimeExecutor::with_runner(
             config,
-            Arc::new(FakeRunner::new(true).with_docker_ps(
-                "feedface\tExited (0) 1 minute ago\t55555555-5555-4555-8555-555555555555\t66666666-6666-4666-8666-666666666666\n",
-            )),
+            Arc::new(
+                FakeRunner::new(true).with_docker_ps(json_lines([identity_row(
+                    "feedface",
+                    "Exited (0) 1 minute ago",
+                    "55555555-5555-4555-8555-555555555555",
+                    "66666666-6666-4666-8666-666666666666",
+                )])),
+            ),
         );
         let report = RuntimeExecutor::reconcile(&gone)
             .await
@@ -2565,9 +2642,10 @@ async fn wake_on_a_full_node_fails_and_keeps_the_sleeping_page() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_workload_lookup(EXITED_WORKLOAD)
-            .with_docker_ps(
-                "11111111-1111-4111-8111-111111111111\n22222222-2222-4222-8222-222222222222\n",
-            ),
+            .with_docker_ps(running_projects([
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+            ])),
     );
     let mut config = runtime_config(&temp);
     config.max_active_containers = 2;
@@ -2592,7 +2670,7 @@ async fn wake_on_a_full_node_fails_and_keeps_the_sleeping_page() {
     );
 }
 
-const CRASHING_STATE: &str = "restarting\t2\t3\tfalse\tnone\t268435456\n";
+const CRASHING_STATE: &str = "{\"status\":\"restarting\",\"restart_count\":2,\"exit_code\":3,\"oom_killed\":false,\"health\":null,\"memory\":268435456}\n";
 
 fn stops_of(runner: &FakeRunner) -> Vec<Vec<String>> {
     runner
@@ -2722,9 +2800,15 @@ async fn reconciliation_keeps_sleeping_routes_only_while_their_container_exists(
             "# Managed by sakala-agent for project {stopped_project} deployment {stopped_deployment}.\nx.run.sakala.localhost:80 {{}}\n"
         ),
     );
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "deadbeef\tExited (0) 2 minutes ago\t{PROJECT}\t{DEPLOYMENT}\nfeedface\tExited (0) 1 minute ago\t{stopped_project}\t{stopped_deployment}\n"
-    )));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        identity_row("deadbeef", "Exited (0) 2 minutes ago", PROJECT, DEPLOYMENT),
+        identity_row(
+            "feedface",
+            "Exited (0) 1 minute ago",
+            stopped_project,
+            stopped_deployment,
+        ),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(config, runner);
 
     let report = RuntimeExecutor::reconcile(&executor)
@@ -2766,9 +2850,14 @@ async fn approved_route_cleanup_removes_a_sleeping_route_without_its_container()
         gone_project,
         &sleeping_route(gone_project, "44444444-4444-4444-8444-444444444444"),
     );
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "deadbeef\tExited (0) 2 minutes ago\t{PROJECT}\t{DEPLOYMENT}\n"
-    )));
+    let runner = Arc::new(
+        FakeRunner::new(true).with_docker_ps(json_lines([identity_row(
+            "deadbeef",
+            "Exited (0) 2 minutes ago",
+            PROJECT,
+            DEPLOYMENT,
+        )])),
+    );
     let executor = DockerRuntimeExecutor::with_runner(config, runner);
 
     let output = RuntimeExecutor::cleanup_runtime(
@@ -2916,7 +3005,8 @@ impl ProcessRunner for CounterRunner {
     }
 }
 
-const ROUTED_WORKLOADS: &str = "c1\tUp 3 minutes\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\tportfolio.run.sakala.localhost\nc2\tUp 1 minute\t11111111-1111-4111-8111-111111111111\t22222222-2222-4222-8222-222222222222\tquiet.run.sakala.localhost\n";
+const ROUTED_WORKLOADS: &str = "{\"id\":\"c1\",\"status\":\"Up 3 minutes\",\"project_id\":\"ff66ed4a-6303-4be6-8ef4-63c28b112680\",\"deployment_id\":\"4f1f21ef-730d-42d5-a46d-d965353cb993\",\"domain\":\"portfolio.run.sakala.localhost\"}\n\
+    {\"id\":\"c2\",\"status\":\"Up 1 minute\",\"project_id\":\"11111111-1111-4111-8111-111111111111\",\"deployment_id\":\"22222222-2222-4222-8222-222222222222\",\"domain\":\"quiet.run.sakala.localhost\"}\n";
 
 #[tokio::test]
 async fn traffic_maps_router_counters_to_running_workloads() {
@@ -3003,10 +3093,9 @@ async fn traffic_is_unknown_when_the_router_counters_say_nothing() {
 #[tokio::test]
 async fn restart_rechecks_readiness_and_revalidates_route() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner =
-        Arc::new(FakeRunner::new(true).with_docker_ps(
-            "running\tUp 1 minute (healthy)\tportfolio.run.sakala.localhost\t3000\n",
-        ));
+    let runner = Arc::new(
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("running", "Up 1 minute (healthy)")),
+    );
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route_path = config
@@ -3040,9 +3129,10 @@ async fn restart_rechecks_readiness_and_revalidates_route() {
 #[tokio::test]
 async fn explicit_health_check_returns_structured_unready_state_for_stopped_workload() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "stopped\tExited (0) 1 minute ago\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("stopped", "Exited (0) 1 minute ago")),
+    );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
@@ -3106,12 +3196,12 @@ async fn repeated_redeploy_soak_keeps_runtime_artifacts_bounded() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps("previous-container\n")
-            .with_previous_container_inspection("false\t/previous\n")
+            .with_previous_container_inspection(previous_container(false, "previous", "", ""))
             .with_images(&[
                 ("sha256:stale", soak_project, "2020-01-01T00:00:00Z", 1_024),
                 ("sha256:newest", soak_project, "2020-01-02T00:00:00Z", 1_024),
             ])
-            .with_image_users(format!("sha256:running\t{soak_project}\n")),
+            .with_image_users(json_lines([image_user("sha256:running", soak_project)])),
     );
     let executor = Arc::new(DockerRuntimeExecutor::with_runner(config, runner.clone()));
     let memory_before = resident_memory_bytes();
@@ -3205,7 +3295,7 @@ async fn repeated_redeploy_soak_keeps_runtime_artifacts_bounded() {
 #[tokio::test]
 async fn app_listening_on_the_wrong_port_fails_as_not_listening() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REFUSED_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3227,9 +3317,9 @@ async fn app_listening_on_the_wrong_port_fails_as_not_listening() {
 async fn app_that_starts_listening_late_passes_within_the_deadline() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[
-        (1, REFUSED_PROBE_STDERR),
-        (1, REFUSED_PROBE_STDERR),
-        (0, OK_PROBE_STDERR),
+        REFUSED_PROBE,
+        REFUSED_PROBE,
+        OK_PROBE,
     ]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
@@ -3247,7 +3337,7 @@ async fn app_that_starts_listening_late_passes_within_the_deadline() {
 #[tokio::test]
 async fn root_returning_404_passes_because_the_app_answers() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, NOT_FOUND_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[NOT_FOUND_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3266,7 +3356,7 @@ async fn a_vite_host_block_fails_the_deployment_instead_of_serving_403() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_probe_results(&[(1, FORBIDDEN_PROBE_STDERR)])
+            .with_probe_results(&[FORBIDDEN_PROBE])
             .with_host_check_reply(VITE_PREVIEW_HOST_BLOCK),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -3302,7 +3392,7 @@ async fn a_403_that_is_not_a_host_block_still_counts_as_an_answer() {
         let temp = TempDir::new().expect("temp directory should be available");
         let runner = Arc::new(
             FakeRunner::new(true)
-                .with_probe_results(&[(1, FORBIDDEN_PROBE_STDERR)])
+                .with_probe_results(&[FORBIDDEN_PROBE])
                 .with_host_check_reply(reply),
         );
         let config = runtime_config(&temp);
@@ -3324,11 +3414,11 @@ async fn a_403_that_is_not_a_host_block_still_counts_as_an_answer() {
 
 #[tokio::test]
 async fn statuses_no_host_check_uses_skip_the_second_request() {
-    for stderr in [OK_PROBE_STDERR, NOT_FOUND_PROBE_STDERR] {
+    for result in [OK_PROBE, NOT_FOUND_PROBE] {
         let temp = TempDir::new().expect("temp directory should be available");
         let runner = Arc::new(
             FakeRunner::new(true)
-                .with_probe_results(&[(1, stderr)])
+                .with_probe_results(&[result])
                 .with_host_check_reply(VITE_PREVIEW_HOST_BLOCK),
         );
         let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -3341,15 +3431,14 @@ async fn statuses_no_host_check_uses_skip_the_second_request() {
         .await
         .expect("deployment completes");
 
-        assert_eq!(runner.count_commands(is_host_check), 0, "{stderr}");
+        assert_eq!(runner.count_commands(is_host_check), 0, "{result:?}");
     }
 }
 
 #[tokio::test]
 async fn root_returning_500_fails_as_unhealthy_with_the_last_status() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner =
-        Arc::new(FakeRunner::new(true).with_probe_results(&[(1, SERVER_ERROR_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[SERVER_ERROR_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3373,7 +3462,7 @@ async fn root_returning_500_fails_as_unhealthy_with_the_last_status() {
 #[tokio::test]
 async fn redirect_is_judged_by_the_first_response_and_stays_on_the_app() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REDIRECT_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REDIRECT_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3386,20 +3475,23 @@ async fn redirect_is_judged_by_the_first_response_and_stays_on_the_app() {
         .iter()
         .find(|command| is_probe(command))
         .expect("probe");
-    let arguments = probe
-        .args
-        .iter()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
     let host = "sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000";
-    assert!(
-        arguments.contains(&format!("http_proxy=http://{host}")),
-        "proxy mode keeps every redirect on the app's connection: {arguments:?}"
+    // One raw request to the app: `nc` sends it and never follows the
+    // `Location`, so the router fetches nothing the app chose.
+    assert_eq!(
+        http_request_target(probe),
+        (host.to_owned(), host.to_owned())
     );
-    assert!(arguments.windows(2).any(|pair| pair == ["-Y", "on"]));
-    assert!(arguments.contains(&"--spider".to_owned()));
-    assert_eq!(arguments.last(), Some(&format!("http://{host}/")));
-    assert!(arguments.iter().any(|argument| argument == "sakala-caddy"));
+    assert!(
+        !string_arguments(probe)
+            .iter()
+            .any(|argument| argument == "wget")
+    );
+    assert!(
+        string_arguments(probe)
+            .iter()
+            .any(|argument| argument == "sakala-caddy")
+    );
 }
 
 #[tokio::test]
@@ -3407,7 +3499,7 @@ async fn exit_during_start_reports_logs_before_cleanup_and_names_the_exit_code()
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_inspect_states(&["restarting\t2\t3\tfalse\tnone\t268435456\n"])
+            .with_inspect_states(&[&container_state("restarting", 2, 3, false, None, 268435456)])
             .with_app_output(&["booting"], &["Error: cannot find module"]),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -3456,7 +3548,7 @@ async fn a_program_the_kernel_refuses_to_run_is_named_as_such() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_inspect_states(&["restarting\t1\t126\tfalse\tnone\t268435456\n"])
+            .with_inspect_states(&[&container_state("restarting", 1, 126, false, None, 268435456)])
             .with_app_output(
                 &["Starting Laravel server ..."],
                 &["/usr/local/bin/docker-php-entrypoint: 9: exec: frankenphp: Operation not permitted"],
@@ -3484,8 +3576,11 @@ async fn crash_seen_between_restarts_reads_the_exit_code_from_history() {
     let runner = Arc::new(
         FakeRunner::new(true)
             // Docker resets the exit code as soon as the restart succeeds.
-            .with_inspect_states(&["running\t1\t0\tfalse\tnone\t268435456\n"])
-            .with_events("die\t7\ndie\t3\n"),
+            .with_inspect_states(&[&container_state("running", 1, 0, false, None, 268435456)])
+            .with_events(json_lines([
+                health_event("die", "7"),
+                health_event("die", "3"),
+            ])),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3505,7 +3600,8 @@ async fn crash_seen_between_restarts_reads_the_exit_code_from_history() {
 async fn crash_without_any_exit_history_still_says_it_crashed() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true).with_inspect_states(&["running\t1\t0\tfalse\tnone\t268435456\n"]),
+        FakeRunner::new(true)
+            .with_inspect_states(&[&container_state("running", 1, 0, false, None, 268435456)]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3526,7 +3622,14 @@ async fn oom_flag_fails_with_the_applied_memory_limit() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_inspect_states(&["restarting\t1\t137\ttrue\tnone\t268435456\n"])
+            .with_inspect_states(&[&container_state(
+                "restarting",
+                1,
+                137,
+                true,
+                None,
+                268435456,
+            )])
             .with_app_output(&["allocating"], &[]),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -3555,8 +3658,18 @@ async fn oom_between_restarts_is_read_from_history() {
     let runner = Arc::new(
         FakeRunner::new(true)
             // Docker was seen reporting exit 137 before the OOM flag was set.
-            .with_inspect_states(&["restarting\t1\t137\tfalse\tnone\t268435456\n"])
-            .with_events("oom\t<no value>\ndie\t137\n"),
+            .with_inspect_states(&[&container_state(
+                "restarting",
+                1,
+                137,
+                false,
+                None,
+                268435456,
+            )])
+            .with_events(json_lines([
+                health_event("oom", ""),
+                health_event("die", "137"),
+            ])),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3575,7 +3688,8 @@ async fn oom_between_restarts_is_read_from_history() {
 async fn app_surviving_a_worker_oom_stays_healthy_while_it_answers() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true).with_inspect_states(&["running\t0\t0\ttrue\tnone\t268435456\n"]),
+        FakeRunner::new(true)
+            .with_inspect_states(&[&container_state("running", 0, 0, true, None, 268435456)]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3593,8 +3707,8 @@ async fn running_app_killed_by_oom_that_never_answers_reports_out_of_memory() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_inspect_states(&["running\t0\t0\ttrue\tnone\t268435456\n"])
-            .with_probe_results(&[(1, REFUSED_PROBE_STDERR)]),
+            .with_inspect_states(&[&container_state("running", 0, 0, true, None, 268435456)])
+            .with_probe_results(&[REFUSED_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3613,8 +3727,8 @@ async fn running_app_killed_by_oom_that_never_answers_reports_out_of_memory() {
 async fn declared_healthcheck_is_honoured_before_probing() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(FakeRunner::new(true).with_inspect_states(&[
-        "running\t0\t0\tfalse\tstarting\t268435456\n",
-        "running\t0\t0\tfalse\thealthy\t268435456\n",
+        &container_state("running", 0, 0, false, Some("starting"), 268435456),
+        &container_state("running", 0, 0, false, Some("healthy"), 268435456),
     ]));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3630,8 +3744,14 @@ async fn declared_healthcheck_is_honoured_before_probing() {
 
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_inspect_states(&["running\t0\t0\tfalse\tunhealthy\t268435456\n"]),
+        FakeRunner::new(true).with_inspect_states(&[&container_state(
+            "running",
+            0,
+            0,
+            false,
+            Some("unhealthy"),
+            268435456,
+        )]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3651,10 +3771,8 @@ async fn declared_healthcheck_is_honoured_before_probing() {
 #[tokio::test]
 async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(
-        127,
-        "OCI runtime exec failed: exec failed: unable to start container process: exec: \"wget\": executable file not found in $PATH\n",
-    )]));
+    // The script exits 127 when nc, getent, or timeout is missing.
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(127, "")]));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     let error = dispatch(
@@ -3666,7 +3784,10 @@ async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     .expect_err("readiness cannot be proven without the probe");
 
     assert_eq!(error.code(), "runtime_dependency_failed");
-    assert!(error.to_string().contains("wget"), "{error}");
+    assert!(
+        error.to_string().contains("nc, getent, or timeout"),
+        "{error}"
+    );
     assert_eq!(
         runner.count_commands(is_probe),
         1,
@@ -3674,8 +3795,7 @@ async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     );
 
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner =
-        Arc::new(FakeRunner::new(true).with_probe_results(&[(1, BAD_ADDRESS_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[BAD_ADDRESS_PROBE]));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     let error = dispatch(
@@ -3790,7 +3910,14 @@ async fn cancelled_start_skips_log_capture_and_still_cleans_up() {
 async fn log_capture_failure_does_not_mask_the_original_error() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true).with_inspect_states(&["restarting\t2\t3\tfalse\tnone\t268435456\n"]),
+        FakeRunner::new(true).with_inspect_states(&[&container_state(
+            "restarting",
+            2,
+            3,
+            false,
+            None,
+            268435456,
+        )]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3811,7 +3938,7 @@ async fn log_capture_respects_the_batch_bound_and_says_when_there_is_no_output()
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_inspect_states(&["restarting\t2\t3\tfalse\tnone\t268435456\n"])
+            .with_inspect_states(&[&container_state("restarting", 2, 3, false, None, 268435456)])
             .with_app_output(&[], &[]),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -3839,11 +3966,11 @@ async fn log_capture_respects_the_batch_bound_and_says_when_there_is_no_output()
 #[tokio::test]
 async fn explicit_health_check_shares_the_http_readiness_semantics() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let workload = "running\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n";
+    let workload = route_lookup_line("running", "Up 1 minute");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(workload)
-            .with_probe_results(&[(1, SERVER_ERROR_PROBE_STDERR)]),
+            .with_docker_ps(workload.clone())
+            .with_probe_results(&[SERVER_ERROR_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3868,7 +3995,7 @@ async fn explicit_health_check_shares_the_http_readiness_semantics() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps(workload)
-            .with_probe_results(&[(1, NOT_FOUND_PROBE_STDERR)]),
+            .with_probe_results(&[NOT_FOUND_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3889,8 +4016,8 @@ async fn explicit_health_check_shares_the_http_readiness_semantics() {
         .find(|command| is_probe(command))
         .expect("probe");
     assert_eq!(
-        probe.args.last().expect("url").to_string_lossy(),
-        "http://sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000/",
+        http_request_target(probe).1,
+        "sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000",
         "the probe must use the name the route uses, not the container id"
     );
 }
@@ -3905,7 +4032,10 @@ fn listed(id: &str, status: &str) -> String {
 /// A `docker ps` row of the health snapshot for one replica of `deployment`,
 /// a deployment of `replicas` replicas.
 fn listed_in(id: &str, status: &str, deployment: &str, replicas: u32) -> String {
-    format!("{id}\t{status}\t{CRASHED_PROJECT}\t{deployment}\t0\t{replicas}\n")
+    json_lines([extend(
+        identity_row(id, status, CRASHED_PROJECT, deployment),
+        json!({"replica": "0", "replicas": replicas.to_string()}),
+    )])
 }
 
 fn seconds_ago(seconds: i64) -> String {
@@ -3914,7 +4044,7 @@ fn seconds_ago(seconds: i64) -> String {
         .expect("timestamp formats")
 }
 
-/// One `docker inspect` line, in the order the crash report asks for.
+/// One `docker inspect` row of the crash report.
 fn crash_state(
     id: &str,
     status: &str,
@@ -3923,11 +4053,15 @@ fn crash_state(
     oom: bool,
     up_seconds: i64,
 ) -> String {
-    format!(
-        "{id}aaaaaaaa\t{status}\t{restarts}\t{exit_code}\t{oom}\t{}\t{}\n",
-        seconds_ago(up_seconds),
-        seconds_ago(up_seconds + 1),
-    )
+    json_lines([json!({
+        "id": format!("{id}aaaaaaaa"),
+        "status": status,
+        "restart_count": restarts,
+        "exit_code": exit_code,
+        "oom_killed": oom,
+        "started_at": seconds_ago(up_seconds),
+        "finished_at": seconds_ago(up_seconds + 1),
+    })])
 }
 
 async fn crashes_reported(runner: Arc<FakeRunner>, temp: &TempDir) -> Vec<CrashedWorkloadDetail> {
@@ -3950,7 +4084,7 @@ async fn crashes_with_config(
 fn is_crash_inspect(spec: &CommandSpec) -> bool {
     spec.args
         .iter()
-        .any(|argument| argument.to_string_lossy().contains("{{.Id}}"))
+        .any(|argument| argument.to_string_lossy().contains(".Id}}"))
 }
 
 fn is_events(spec: &CommandSpec) -> bool {
@@ -3965,9 +4099,15 @@ async fn restarting_workload_is_crashed_with_the_state_docker_still_holds() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps(listed("oomed123", "Restarting (137) 5 seconds ago"))
-            .with_crash_inspect(
-                "oomed123aaaaaaaa\trestarting\t3\t137\ttrue\t2026-11-05T14:28:30.5Z\t2026-11-05T14:28:41.612483825Z\n",
-            ),
+            .with_crash_inspect(json_lines([json!({
+                "id": "oomed123aaaaaaaa",
+                "status": "restarting",
+                "restart_count": 3,
+                "exit_code": 137,
+                "oom_killed": true,
+                "started_at": "2026-11-05T14:28:30.5Z",
+                "finished_at": "2026-11-05T14:28:41.612483825Z",
+            })])),
     );
 
     let crashed = crashes_reported(runner.clone(), &temp).await;
@@ -3993,7 +4133,10 @@ async fn slow_crash_loop_stays_crashed_between_crashes_with_its_last_exit() {
             .with_docker_ps(listed("slowloop", "Up 3 seconds"))
             // Docker reports exit 0 for a running container whatever the last exit was.
             .with_crash_inspect(crash_state("slowloop", "running", 4, 0, false, 3))
-            .with_events("slowloopaaaaaaaa\tdie\t7\nslowloopaaaaaaaa\tdie\t3\n"),
+            .with_events(json_lines([
+                exit_event("slowloopaaaaaaaa", "die", "7"),
+                exit_event("slowloopaaaaaaaa", "die", "3"),
+            ])),
     );
 
     let crashed = crashes_reported(runner.clone(), &temp).await;
@@ -4028,7 +4171,10 @@ async fn oom_describes_the_last_exit_and_not_the_current_run() {
         FakeRunner::new(true)
             .with_docker_ps(listed("oomed123", "Up 3 seconds"))
             .with_crash_inspect(crash_state("oomed123", "running", 3, 0, false, 3))
-            .with_events("oomed123aaaaaaaa\toom\t<no value>\noomed123aaaaaaaa\tdie\t137\n"),
+            .with_events(json_lines([
+                exit_event("oomed123aaaaaaaa", "oom", ""),
+                exit_event("oomed123aaaaaaaa", "die", "137"),
+            ])),
     );
     let crashed = crashes_reported(runner, &temp).await;
     assert_eq!(crashed[0].exit_code, Some(137));
@@ -4040,12 +4186,12 @@ async fn oom_describes_the_last_exit_and_not_the_current_run() {
         FakeRunner::new(true)
             .with_docker_ps(listed("mixed123", "Up 3 seconds"))
             .with_crash_inspect(crash_state("mixed123", "running", 3, 0, true, 3))
-            .with_events(concat!(
-                "mixed123aaaaaaaa\toom\t<no value>\n",
-                "mixed123aaaaaaaa\tdie\t137\n",
-                "mixed123aaaaaaaa\tdie\t1\n",
-                "mixed123aaaaaaaa\toom\t<no value>\n",
-            )),
+            .with_events(json_lines([
+                exit_event("mixed123aaaaaaaa", "oom", ""),
+                exit_event("mixed123aaaaaaaa", "die", "137"),
+                exit_event("mixed123aaaaaaaa", "die", "1"),
+                exit_event("mixed123aaaaaaaa", "oom", ""),
+            ])),
     );
     let crashed = crashes_reported(runner, &temp).await;
     assert_eq!(crashed[0].exit_code, Some(1));
@@ -4057,7 +4203,10 @@ async fn oom_describes_the_last_exit_and_not_the_current_run() {
         FakeRunner::new(true)
             .with_docker_ps(listed("racing12", "Restarting (137) 1 second ago"))
             .with_crash_inspect(crash_state("racing12", "restarting", 1, 137, false, 3))
-            .with_events("racing12aaaaaaaa\toom\t<no value>\nracing12aaaaaaaa\tdie\t137\n"),
+            .with_events(json_lines([
+                exit_event("racing12aaaaaaaa", "oom", ""),
+                exit_event("racing12aaaaaaaa", "die", "137"),
+            ])),
     );
     let crashed = crashes_reported(runner, &temp).await;
     assert_eq!(crashed[0].exit_code, Some(137));
@@ -4246,7 +4395,10 @@ async fn crash_report_uses_one_batched_inspect_and_one_batched_history_query() {
         FakeRunner::new(true)
             .with_docker_ps(rows)
             .with_crash_inspect(states)
-            .with_events("first123aaaaaaaa\tdie\t1\nthird678aaaaaaaa\tdie\t2\n"),
+            .with_events(json_lines([
+                exit_event("first123aaaaaaaa", "die", "1"),
+                exit_event("third678aaaaaaaa", "die", "2"),
+            ])),
     );
 
     let crashed = crashes_reported(runner.clone(), &temp).await;
@@ -4370,7 +4522,7 @@ async fn railpack_deployment_reports_analysis_before_the_build() {
 #[tokio::test]
 async fn a_failed_readiness_never_reports_that_routing_started() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REFUSED_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
@@ -4630,10 +4782,10 @@ async fn a_deployment_without_variables_adds_no_build_flags() {
 }
 
 fn managed_workload_row() -> String {
-    format!(
-        "running\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\t{}\t\t\t\n",
-        "b3c8cb55-3bc8-4725-a004-e69d9917d40b"
-    )
+    json_lines([extend(
+        route_lookup_row("running", "Up 1 minute"),
+        json!({"command_id": "b3c8cb55-3bc8-4725-a004-e69d9917d40b"}),
+    )])
 }
 
 #[tokio::test]
@@ -4642,7 +4794,7 @@ async fn a_recovered_log_follower_keeps_redacting_the_workload_environment() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps(
-                "running\tUp 1 minute\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
+                json_lines([identity_row("running", "Up 1 minute", PROJECT, DEPLOYMENT)]),
             )
             .with_workload_lookup(managed_workload_row())
             .with_container_env(format!(
@@ -4674,9 +4826,12 @@ async fn a_follower_still_starts_when_the_environment_cannot_be_read() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps(
-                "running\tUp 1 minute\tff66ed4a-6303-4be6-8ef4-63c28b112680\t4f1f21ef-730d-42d5-a46d-d965353cb993\n",
-            )
+            .with_docker_ps(json_lines([identity_row(
+                "running",
+                "Up 1 minute",
+                PROJECT,
+                DEPLOYMENT,
+            )]))
             .with_workload_lookup(managed_workload_row())
             .with_failed_env_inspect(),
     );
@@ -6173,7 +6328,7 @@ async fn stop_removes_the_project_network_once_only_the_router_uses_it() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps("stopping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n")
+            .with_docker_ps(route_lookup_line("stopping", "Up 1 minute"))
             .with_network_users(PROJECT_NETWORK, "sakala-caddy\n"),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -6202,7 +6357,7 @@ async fn stop_keeps_the_network_while_another_container_still_uses_it() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps("stopping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n")
+            .with_docker_ps(route_lookup_line("stopping", "Up 1 minute"))
             .with_network_users(
                 PROJECT_NETWORK,
                 "sakala-caddy\nsakala-app-ff66ed4a-sleeping\n",
@@ -6244,8 +6399,7 @@ async fn stopping_an_absent_workload_still_removes_its_leftover_network() {
 async fn sleep_keeps_the_network_the_stopped_container_needs_to_wake() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_docker_ps("sleeping\tUp 1 minute\tportfolio.run.sakala.localhost\t3000\n"),
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("sleeping", "Up 1 minute")),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -6289,9 +6443,10 @@ async fn a_failed_first_deployment_leaves_no_project_network() {
 #[tokio::test]
 async fn waking_a_workload_reconnects_the_router_before_probing_it() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "sleeping\tExited (0) 1 minute ago\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("sleeping", "Exited (0) 1 minute ago")),
+    );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     RuntimeExecutor::wake_project(
@@ -6329,9 +6484,14 @@ async fn startup_recovery_removes_unused_project_networks_and_reconnects_the_rou
     runner.project_networks_stdout = format!("{used}\n{attached}\n{empty}\nsakala-project-x\n");
     runner.router_networks_stdout = format!("sakala-runtime\n{attached}\n{empty}\n");
     // The router itself does not keep a network in use.
-    runner.container_networks_stdout = format!(
-        "sakala-app-11111111-a\t{used}\nsakala-app-22222222-b\t{attached}\nsakala-caddy\tsakala-runtime,{attached},{empty}\n"
-    );
+    runner.container_networks_stdout = json_lines([
+        network_user("sakala-app-11111111-a", used),
+        network_user("sakala-app-22222222-b", attached),
+        network_user(
+            "sakala-caddy",
+            &format!("sakala-runtime,{attached},{empty}"),
+        ),
+    ]);
     let runner = Arc::new(runner);
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -6421,7 +6581,7 @@ async fn periodic_reconcile_is_cheap_when_nothing_changed() {
     let mut runner = FakeRunner::new(true);
     runner.project_networks_stdout = format!("{a}\n");
     runner.router_networks_stdout = format!("sakala-runtime\n{a}\n");
-    runner.container_networks_stdout = format!("sakala-app-11111111-a\t{a}\n");
+    runner.container_networks_stdout = json_lines([network_user("sakala-app-11111111-a", a)]);
     let runner = Arc::new(runner);
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -6446,8 +6606,10 @@ async fn idle_periodic_reconcile_removes_a_network_no_container_uses() {
     let mut runner = FakeRunner::new(true);
     runner.project_networks_stdout = format!("{a}\n{empty}\n");
     runner.router_networks_stdout = format!("sakala-runtime\n{a}\n{empty}\n");
-    runner.container_networks_stdout =
-        format!("sakala-app-11111111-a\t{a}\nsakala-caddy\tsakala-runtime,{a},{empty}\n");
+    runner.container_networks_stdout = json_lines([
+        network_user("sakala-app-11111111-a", a),
+        network_user("sakala-caddy", &format!("sakala-runtime,{a},{empty}")),
+    ]);
     let runner = Arc::new(runner);
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -7228,16 +7390,143 @@ fn lifecycle_request() -> WorkloadLifecycleRequest {
 }
 
 // `docker inspect` output: status, restarts, exit code, OOM flag, HEALTHCHECK, memory bytes.
-const RUNNING_STATE: &str = "running\t0\t0\tfalse\tnone\t268435456\n";
-// Captured from `wget` in caddy:2.11.3-alpine (BusyBox v1.37.0) against real servers.
-const OK_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.3:3000)\n  HTTP/1.1 200 OK\n  Content-Length: 4\n  \nremote file exists\n";
-const NOT_FOUND_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.4:3000)\n  HTTP/1.1 404 Not Found\nwget: server returned error: HTTP/1.1 404 Not Found\n";
-const SERVER_ERROR_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.5:3000)\n  HTTP/1.1 500 Internal Server Error\nwget: server returned error: HTTP/1.1 500 Internal Server Error\n";
-const FORBIDDEN_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.4:3000)\n  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
+/// Output of a `--format` template the Agent builds: one JSON object per line.
+fn json_lines(rows: impl IntoIterator<Item = serde_json::Value>) -> String {
+    rows.into_iter().map(|row| format!("{row}\n")).collect()
+}
+
+/// `row` with the keys of `extra` added or replaced.
+fn extend(mut row: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    if let (Some(row), serde_json::Value::Object(extra)) = (row.as_object_mut(), extra) {
+        row.extend(extra);
+    }
+    row
+}
+
+/// What the capacity guard's `docker ps` prints for running containers of
+/// `projects`, none of them a one-off container.
+fn running_projects<'a>(projects: impl IntoIterator<Item = &'a str>) -> String {
+    json_lines(
+        projects
+            .into_iter()
+            .map(|project| json!({"project_id": project, "role": ""})),
+    )
+}
+
+/// A `docker ps` row of a managed container with its deployment identity.
+fn identity_row(id: &str, status: &str, project: &str, deployment: &str) -> serde_json::Value {
+    json!({"id": id, "status": status, "project_id": project, "deployment_id": deployment})
+}
+
+/// A workload lookup row of the tests' route, with its domain and port.
+fn route_lookup_row(id: &str, status: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "status": status,
+        "domain": "portfolio.run.sakala.localhost",
+        "port": "3000",
+    })
+}
+
+fn route_lookup_line(id: &str, status: &str) -> String {
+    json_lines([route_lookup_row(id, status)])
+}
+
+/// A workload lookup row with the command and log bound labels.
+fn bounded_lookup_line(id: &str, status: &str, command_id: impl std::fmt::Display) -> String {
+    json_lines([extend(
+        route_lookup_row(id, status),
+        json!({
+            "command_id": command_id.to_string(),
+            "log_max_line_length": "1024",
+            "log_max_batch_lines": "20",
+            "log_max_total_bytes": "65536",
+        }),
+    )])
+}
+
+/// What `docker inspect` prints of a container for the readiness check.
+/// `health` is the HEALTHCHECK status, `None` without one.
+fn container_state(
+    status: &str,
+    restarts: u32,
+    exit_code: i32,
+    oom_killed: bool,
+    health: Option<&str>,
+    memory: u64,
+) -> String {
+    json_lines([json!({
+        "status": status,
+        "restart_count": restarts,
+        "exit_code": exit_code,
+        "oom_killed": oom_killed,
+        "health": health.map(|status| json!({"Status": status})),
+        "memory": memory,
+    })])
+}
+
+/// What `docker inspect` prints of a container a deployment replaces.
+fn previous_container(running: bool, name: &str, process: &str, role: &str) -> String {
+    json_lines([json!({
+        "running": running,
+        "name": format!("/{name}"),
+        "process": process,
+        "role": role,
+    })])
+}
+
+/// What the fake prints for a previous container nothing else describes.
+const DEFAULT_PREVIOUS_CONTAINER: &str =
+    "{\"running\":true,\"name\":\"/running\",\"process\":\"\",\"role\":\"\"}\n";
+
+/// A `docker events` row of the crash report, which spans containers.
+fn exit_event(id: &str, action: &str, exit_code: &str) -> serde_json::Value {
+    json!({"id": id, "action": action, "exit_code": exit_code})
+}
+
+/// A `docker events` row of the readiness check, which filters on one container.
+fn health_event(action: &str, exit_code: &str) -> serde_json::Value {
+    json!({"action": action, "exit_code": exit_code})
+}
+
+/// A `docker container inspect` row of the image a container runs.
+fn image_user(image: &str, project: impl std::fmt::Display) -> serde_json::Value {
+    json!({"image": image, "project_id": project.to_string()})
+}
+
+/// A `docker ps` row of a container's names and networks.
+fn network_user(names: &str, networks: &str) -> serde_json::Value {
+    json!({"names": names, "networks": networks})
+}
+
+const RUNNING_STATE: &str = "{\"status\":\"running\",\"restart_count\":0,\"exit_code\":0,\"oom_killed\":false,\"health\":null,\"memory\":268435456}\n";
+// Exit code and stdout of the readiness request script, captured with `nc` in
+// caddy:2.11.9-alpine (BusyBox v1.37.0) against real servers.
+const OK_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok\r\n",
+);
+const NOT_FOUND_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+);
+const SERVER_ERROR_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+);
+const FORBIDDEN_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+);
 const VITE_PREVIEW_HOST_BLOCK: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked request. This host (\"portfolio.sakala.app\") is not allowed.\nTo allow this host, add \"portfolio.sakala.app\" to `preview.allowedHosts` in vite.config.js.";
-const REFUSED_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.3:3000)\nwget: can't connect to remote host (172.25.0.3): Connection refused\n";
-const REDIRECT_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.9:3000)\n  HTTP/1.1 302 Found\n  Location: http://outside.invalid/x\n  HTTP/1.1 302 Found\n  Location: http://outside.invalid/x\nwget: too many redirections\n";
-const BAD_ADDRESS_PROBE_STDERR: &str = "wget: bad address 'app:3000'\n";
+/// Refused, unreachable, or silent: the script exits 4 with nothing on stdout.
+const REFUSED_PROBE: (i32, &str) = (4, "");
+const REDIRECT_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 302 Found\r\nLocation: http://outside.invalid/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+);
+/// `getent` cannot resolve the workload: exit 3.
+const BAD_ADDRESS_PROBE: (i32, &str) = (3, "");
 
 fn is_sandbox(spec: &CommandSpec) -> bool {
     spec.program == "docker"
@@ -7295,20 +7584,40 @@ fn is_release_removal(spec: &CommandSpec) -> bool {
             ]
 }
 
-fn is_probe(spec: &CommandSpec) -> bool {
-    spec.program == "docker"
-        && spec.args.first().is_some_and(|argument| argument == "exec")
-        && spec.args.iter().any(|argument| argument == "wget")
-        && !spec.args.iter().any(|argument| argument == "--help")
+/// The request script of the readiness probe and the host check. Its
+/// arguments after the script are `sh`, `Host`, `Accept`, workload, port,
+/// seconds, and reply bytes.
+fn http_request_accept(spec: &CommandSpec) -> Option<String> {
+    let args = string_arguments(spec);
+    let script = args
+        .iter()
+        .position(|argument| argument.contains("| timeout \"$5\" nc"))?;
+    (spec.program == "docker" && args.first().is_some_and(|argument| argument == "exec"))
+        .then(|| args.get(script + 3).cloned())
+        .flatten()
 }
 
+/// `Host` header, then `workload:port`, of one request of the script.
+fn http_request_target(spec: &CommandSpec) -> (String, String) {
+    let args = string_arguments(spec);
+    let script = args
+        .iter()
+        .position(|argument| argument.contains("| timeout \"$5\" nc"))
+        .expect("request script");
+    (
+        args[script + 2].clone(),
+        format!("{}:{}", args[script + 4], args[script + 5]),
+    )
+}
+
+/// The readiness probe sends `Accept: */*`, as `wget` did.
+fn is_probe(spec: &CommandSpec) -> bool {
+    http_request_accept(spec).is_some_and(|accept| accept == "*/*")
+}
+
+/// The host check asks for HTML with the visitors' `Host`.
 fn is_host_check(spec: &CommandSpec) -> bool {
-    spec.program == "docker"
-        && spec.args.first().is_some_and(|argument| argument == "exec")
-        && spec
-            .args
-            .iter()
-            .any(|argument| argument.to_string_lossy().contains("| nc -w"))
+    http_request_accept(spec).is_some_and(|accept| accept.starts_with("text/html"))
 }
 
 fn is_app_logs(spec: &CommandSpec) -> bool {
@@ -7404,7 +7713,7 @@ struct FakeRunner {
     /// `docker ps --filter network=<name>` output, by network. Missing means unused.
     network_users: Mutex<HashMap<String, String>>,
     project_networks_stdout: String,
-    /// `docker ps --all --format '{{.Names}}\t{{.Networks}}'` output.
+    /// `docker ps --all` output of each container's names and networks.
     container_networks_stdout: String,
     router_networks_stdout: String,
     address_pools_stdout: String,
@@ -7474,10 +7783,11 @@ impl ProcessRunner for ReadinessAfterBuildsRunner {
                 .args
                 .first()
                 .is_some_and(|argument| argument == "inspect")
-            && spec
-                .args
-                .iter()
-                .any(|argument| argument.to_string_lossy().starts_with("{{.State.Status}}"));
+            && spec.args.iter().any(|argument| {
+                argument
+                    .to_string_lossy()
+                    .starts_with("{\"status\":{{json .State.Status}}")
+            });
         if readiness_check {
             let mut builds = self.builds_started.subscribe();
             tokio::time::timeout(
@@ -7530,14 +7840,13 @@ impl ProcessRunner for AdmissionRunner {
                 .lock()
                 .expect("command lock")
                 .push(spec.clone());
-            let stdout = self
-                .active
-                .lock()
-                .expect("capacity lock")
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stdout = running_projects(
+                self.active
+                    .lock()
+                    .expect("capacity lock")
+                    .iter()
+                    .map(String::as_str),
+            );
             return Ok(ProcessOutput {
                 success: true,
                 code: Some(0),
@@ -7801,16 +8110,16 @@ impl FakeRunner {
         self
     }
 
-    /// `wget` results, in order, as exit code and stderr. The last one repeats.
     fn with_host_check_reply(mut self, reply: &str) -> Self {
         self.host_check_reply = Some(reply.to_owned());
         self
     }
 
+    /// Probe results, in order, as exit code and stdout. The last one repeats.
     fn with_probe_results(self, results: &[(i32, &str)]) -> Self {
         *self.probe_results.lock().expect("probe lock") = results
             .iter()
-            .map(|(code, stderr)| (*code, (*stderr).to_owned()))
+            .map(|(code, stdout)| (*code, (*stdout).to_owned()))
             .collect();
         self
     }
@@ -7962,7 +8271,9 @@ impl FakeRunner {
             .collect();
         self.previous_containers = containers
             .iter()
-            .map(|(id, running, name)| ((*id).to_owned(), format!("{running}\t/{name}\n")))
+            .map(|(id, running, name)| {
+                ((*id).to_owned(), previous_container(*running, name, "", ""))
+            })
             .collect();
         self
     }
@@ -7977,14 +8288,26 @@ impl FakeRunner {
     fn with_images(mut self, images: &[(&str, Uuid, &str, u64)]) -> Self {
         self.image_list_stdout = images
             .iter()
-            .map(|(id, project, _, _)| format!("{id}\tsakala/project-{project}\t{id}-tag\n"))
+            .map(|(id, project, _, _)| {
+                json_lines([json!({
+                    "id": id,
+                    "repository": format!("sakala/project-{project}"),
+                    "tag": format!("{id}-tag"),
+                })])
+            })
             .collect();
         self.image_inspect_stdout = images
             .iter()
             .map(|(id, project, created, size)| {
-                format!(
-                    "{id}\t{created}\t{size}\t{{\"Labels\":{{\"dev.sakala.managed\":\"true\",\"dev.sakala.project-id\":\"{project}\"}}}}\n"
-                )
+                json_lines([json!({
+                    "id": id,
+                    "created": created,
+                    "size": size,
+                    "config": {"Labels": {
+                        "dev.sakala.managed": "true",
+                        "dev.sakala.project-id": project.to_string(),
+                    }},
+                })])
             })
             .collect();
         self
@@ -7997,17 +8320,22 @@ impl FakeRunner {
         for (id, names, created, size) in images {
             for name in *names {
                 let (repository, tag) = name.rsplit_once(':').expect("repository:tag");
-                self.unlabelled_image_list_stdout
-                    .push_str(&format!("{id}\t{repository}\t{tag}\n"));
+                self.unlabelled_image_list_stdout.push_str(&json_lines([
+                    json!({"id": id, "repository": repository, "tag": tag}),
+                ]));
             }
-            self.image_inspect_stdout
-                .push_str(&format!("{id}\t{created}\t{size}\t{{\"Cmd\":[\"sh\"]}}\n"));
+            self.image_inspect_stdout.push_str(&json_lines([json!({
+                "id": id,
+                "created": created,
+                "size": size,
+                "config": {"Cmd": ["sh"]},
+            })]));
         }
         self
     }
 
     /// What `docker container inspect` prints for the host's containers: the
-    /// image ID each runs and, after a tab, its project label.
+    /// image ID each runs and its project label.
     fn with_image_users(mut self, stdout: impl Into<String>) -> Self {
         self.image_users_stdout = stdout.into();
         self
@@ -8032,7 +8360,7 @@ impl FakeRunner {
     /// project is not orphaned and keeps the active-and-previous rule.
     fn with_project_container(self, project: Uuid) -> Self {
         self.with_docker_ps("project-container\n")
-            .with_image_users(format!("sha256:elsewhere\t{project}\n"))
+            .with_image_users(json_lines([image_user("sha256:elsewhere", project)]))
     }
 }
 
@@ -8282,7 +8610,7 @@ impl ProcessRunner for FakeRunner {
             });
         }
         if is_probe(spec) {
-            let (code, stderr) = {
+            let (code, stdout) = {
                 let mut results = self.probe_results.lock().expect("probe lock");
                 if results.len() > 1 {
                     results.pop_front().expect("probe result")
@@ -8290,14 +8618,14 @@ impl ProcessRunner for FakeRunner {
                     results
                         .front()
                         .cloned()
-                        .unwrap_or((0, OK_PROBE_STDERR.to_owned()))
+                        .unwrap_or((OK_PROBE.0, OK_PROBE.1.to_owned()))
                 }
             };
             return Ok(ProcessOutput {
                 success: code == 0,
                 code: Some(code),
-                stdout: String::new(),
-                stderr,
+                stdout,
+                stderr: String::new(),
             });
         }
         if let Some(delay) = self.validate_delay
@@ -8368,14 +8696,14 @@ impl ProcessRunner for FakeRunner {
             && spec.args.iter().any(|argument| {
                 argument
                     .to_string_lossy()
-                    .starts_with("{{.State.Running}}\t{{.Name}}")
+                    .starts_with("{\"running\":{{json .State.Running}},\"name\":")
             })
         {
             spec.args
                 .last()
                 .and_then(|id| self.previous_containers.get(id.to_string_lossy().as_ref()))
                 .or(self.previous_container_inspection.as_ref())
-                .map_or("true\t/running\n", String::as_str)
+                .map_or(DEFAULT_PREVIOUS_CONTAINER, String::as_str)
         } else if spec.program == "docker"
             && spec
                 .args
@@ -8385,10 +8713,11 @@ impl ProcessRunner for FakeRunner {
         {
             &self.image_inspect_stdout
         } else if spec.program == "docker"
-            && spec
-                .args
-                .iter()
-                .any(|argument| argument.to_string_lossy().starts_with("{{.Image}}"))
+            && spec.args.iter().any(|argument| {
+                argument
+                    .to_string_lossy()
+                    .starts_with("{\"image\":{{json .Image}}")
+            })
         {
             &self.image_users_stdout
         } else if spec.program == "docker" && spec.args.iter().any(|argument| argument == "inspect")
@@ -8398,7 +8727,7 @@ impl ProcessRunner for FakeRunner {
             } else if spec
                 .args
                 .iter()
-                .any(|argument| argument.to_string_lossy().contains("{{.Id}}"))
+                .any(|argument| argument.to_string_lossy().contains(".Id}}"))
             {
                 &self.crash_inspect_stdout
             } else if let Some(state) = spec.args.last().and_then(|container| {
@@ -8477,7 +8806,7 @@ impl FakeRunner {
             return Some(ok(users.get(network).map_or("", String::as_str)));
         }
         if args.first().is_some_and(|arg| arg == "ps")
-            && args.iter().any(|arg| arg.contains("{{.Networks}}"))
+            && args.iter().any(|arg| arg.contains("{{json .Networks}}"))
         {
             return Some(ok(&self.container_networks_stdout));
         }
@@ -8688,9 +9017,15 @@ fn replica_names(count: u32) -> Vec<String> {
 
 /// A workload lookup row of one replica, with its name and replica labels.
 fn replica_row(index: u32, count: u32, status: &str) -> String {
-    format!(
-        "replica{index}\t{status}\tportfolio.run.sakala.localhost\t3000\tb3c8cb55-3bc8-4725-a004-e69d9917d40b\t\t\t\t{BASE_NAME}-r{index}\t{index}\t{count}\n"
-    )
+    json_lines([extend(
+        route_lookup_row(&format!("replica{index}"), status),
+        json!({
+            "command_id": "b3c8cb55-3bc8-4725-a004-e69d9917d40b",
+            "names": format!("{BASE_NAME}-r{index}"),
+            "replica": index.to_string(),
+            "replicas": count.to_string(),
+        }),
+    )])
 }
 
 fn replica_rows(count: u32, status: &str) -> String {
@@ -8765,20 +9100,10 @@ async fn three_replicas_start_labelled_containers_behind_one_balanced_route() {
         .expect("command lock")
         .iter()
         .filter(|command| is_probe(command))
-        .map(|command| {
-            command
-                .args
-                .last()
-                .expect("url")
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|command| http_request_target(command).1)
         .collect::<Vec<_>>();
     for name in replica_names(3) {
-        assert!(
-            probes.contains(&format!("http://{name}:3000/")),
-            "{probes:?}"
-        );
+        assert!(probes.contains(&format!("{name}:3000")), "{probes:?}");
     }
     assert_eq!(
         fs::read_to_string(route_file(&config)).expect("route"),
@@ -8875,7 +9200,7 @@ async fn more_replicas_than_the_node_allows_fail_before_anything_runs() {
 async fn capacity_counts_every_new_replica_but_not_the_ones_they_replace() {
     const OTHER: &str = "11111111-1111-4111-8111-111111111111";
     // Two containers of another project and three of this one are running.
-    let listing = format!("{OTHER}\n{OTHER}\n{PROJECT}\n{PROJECT}\n{PROJECT}\n");
+    let listing = running_projects([OTHER, OTHER, PROJECT, PROJECT, PROJECT]);
     for (replicas, maximum, admitted) in [(3, 4, false), (2, 4, true), (3, 5, true)] {
         let temp = TempDir::new().expect("temp directory should be available");
         let runner = Arc::new(FakeRunner::new(true).with_docker_ps(listing.clone()));
@@ -8908,10 +9233,7 @@ async fn capacity_counts_every_new_replica_but_not_the_ones_they_replace() {
 async fn one_replica_failing_readiness_fails_the_deploy_and_keeps_the_old_route() {
     let temp = TempDir::new().expect("temp directory should be available");
     // The first replica answers; the second never does.
-    let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_probe_results(&[(0, OK_PROBE_STDERR), (1, REFUSED_PROBE_STDERR)]),
-    );
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[OK_PROBE, REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let previous = format!(
@@ -9072,7 +9394,7 @@ async fn a_wake_needs_room_for_every_replica() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_workload_lookup(replica_rows(3, "Exited (0) 1 minute ago"))
-            .with_docker_ps(format!("{OTHER}\n{OTHER}\n")),
+            .with_docker_ps(running_projects([OTHER, OTHER])),
     );
     let mut config = runtime_config(&temp);
     config.max_active_containers = 4;
@@ -9250,7 +9572,7 @@ async fn a_deployment_is_crashed_only_when_every_replica_is() {
                 crash_state("rep0aaaa", "restarting", 6, 1, false, 30),
                 crash_state("rep1aaaa", "running", 4, 0, false, 2),
             ))
-            .with_events("rep1aaaaaaaaaaaa\tdie\t1\n"),
+            .with_events(json_lines([exit_event("rep1aaaaaaaaaaaa", "die", "1")])),
     );
     let crashed = crashes_reported(wholly, &temp).await;
     assert_eq!(crashed.len(), 1, "one entry per deployment: {crashed:?}");
@@ -9266,9 +9588,12 @@ async fn health_snapshot_carries_the_replica_count_of_each_deployment() {
         listed("legacy12", "Up 2 minutes"),
     );
     // A container of an older Agent has no replica labels at all.
-    rows.push_str(&format!(
-        "older123\tUp 1 minute\t{CRASHED_PROJECT}\t00000000-0000-4000-8000-000000000009\n"
-    ));
+    rows.push_str(&json_lines([identity_row(
+        "older123",
+        "Up 1 minute",
+        CRASHED_PROJECT,
+        "00000000-0000-4000-8000-000000000009",
+    )]));
     let runner = Arc::new(FakeRunner::new(true).with_docker_ps(rows));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
@@ -9288,9 +9613,12 @@ async fn health_snapshot_carries_the_replica_count_of_each_deployment() {
 #[tokio::test]
 async fn traffic_lists_a_deployment_once_whatever_its_replica_count() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let rows = format!(
-        "r0\tUp 3 minutes\t{PROJECT}\t{DEPLOYMENT}\tportfolio.run.sakala.localhost\nr1\tUp 3 minutes\t{PROJECT}\t{DEPLOYMENT}\tportfolio.run.sakala.localhost\n"
-    );
+    let rows = json_lines(["r0", "r1"].map(|id| {
+        extend(
+            identity_row(id, "Up 3 minutes", PROJECT, DEPLOYMENT),
+            json!({"domain": "portfolio.run.sakala.localhost"}),
+        )
+    }));
     let runner = Arc::new(CounterRunner::new(
         FakeRunner::new(true).with_docker_ps(rows),
         Some(
@@ -9396,10 +9724,17 @@ impl ProcessRunner for ReplicaRestoreRunner {
                         .iter()
                         .enumerate()
                         .map(|(index, status)| {
-                            format!(
-                                "{}\t{status}\tportfolio.run.sakala.localhost\t3000\t\t\t\t\tsakala-app-ff66ed4a-{RESTORE_DEPLOYMENT}-r{index}\t{index}\t3",
-                                Self::container_id(index)
+                            extend(
+                                route_lookup_row(&Self::container_id(index), status),
+                                json!({
+                                    "names": format!(
+                                        "sakala-app-ff66ed4a-{RESTORE_DEPLOYMENT}-r{index}"
+                                    ),
+                                    "replica": index.to_string(),
+                                    "replicas": "3",
+                                }),
                             )
+                            .to_string()
                         })
                         .collect::<Vec<_>>()
                         .join("\n"),
@@ -9411,26 +9746,31 @@ impl ProcessRunner for ReplicaRestoreRunner {
                     .iter()
                     .enumerate()
                     .map(|(index, status)| {
-                        format!(
-                            "{}\t{status}\t{RESTORE_PROJECT}\t{RESTORE_DEPLOYMENT}\t{index}\t3",
-                            Self::container_id(index)
+                        extend(
+                            identity_row(
+                                &Self::container_id(index),
+                                status,
+                                RESTORE_PROJECT,
+                                RESTORE_DEPLOYMENT,
+                            ),
+                            json!({"replica": index.to_string(), "replicas": "3"}),
                         )
+                        .to_string()
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
             Some("ps") => {
                 // The capacity probe: project IDs of running containers.
-                let mut lines = statuses
+                let mut projects = statuses
                     .iter()
                     .filter(|status| status.starts_with("Up"))
-                    .map(|_| RESTORE_PROJECT.to_owned())
+                    .map(|_| RESTORE_PROJECT)
                     .collect::<Vec<_>>();
-                lines.extend(
-                    (0..self.other_running)
-                        .map(|_| "0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001".to_owned()),
+                projects.extend(
+                    (0..self.other_running).map(|_| "0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001"),
                 );
-                success(lines.join("\n"))
+                success(running_projects(projects))
             }
             Some("start") => {
                 let index = (0..3)
@@ -9987,8 +10327,8 @@ async fn release_containers_of_other_projects_take_a_slot_while_they_run() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps("0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001\n")
-            .with_release_ps("0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d002\n"),
+            .with_docker_ps(running_projects(["0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001"]))
+            .with_release_ps(running_projects(["0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d002"])),
     );
     let config = DockerRuntimeConfig {
         max_active_containers: 2,
@@ -10016,8 +10356,8 @@ async fn the_projects_own_release_container_does_not_take_a_slot_from_it() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_docker_ps("0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001\n")
-            .with_release_ps("ff66ed4a-6303-4be6-8ef4-63c28b112680\n"),
+            .with_docker_ps(running_projects(["0b5b3f43-8a43-4b8e-9a67-8d1ab0e1d001"]))
+            .with_release_ps(running_projects(["ff66ed4a-6303-4be6-8ef4-63c28b112680"])),
     );
     let config = DockerRuntimeConfig {
         max_active_containers: 2,
@@ -10070,9 +10410,10 @@ async fn startup_removes_release_containers_an_interrupted_agent_left_behind() {
 #[tokio::test]
 async fn lifecycle_commands_never_run_a_release_command() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let sleeping = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "sleeping\tExited (0) 1 minute ago\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let sleeping = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("sleeping", "Exited (0) 1 minute ago")),
+    );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), sleeping.clone());
     RuntimeExecutor::wake_project(
         &executor,
@@ -10082,10 +10423,9 @@ async fn lifecycle_commands_never_run_a_release_command() {
     .await
     .expect("wake");
 
-    let running =
-        Arc::new(FakeRunner::new(true).with_docker_ps(
-            "running\tUp 1 minute (healthy)\tportfolio.run.sakala.localhost\t3000\n",
-        ));
+    let running = Arc::new(
+        FakeRunner::new(true).with_docker_ps(route_lookup_line("running", "Up 1 minute (healthy)")),
+    );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), running.clone());
     RuntimeExecutor::restart_project(
         &executor,
@@ -10150,7 +10490,7 @@ async fn lifecycle_commands_never_run_a_release_command() {
 }
 
 /// What the agent asks `docker container inspect` for after a cutover.
-const PROJECT_CONTAINER_FORMAT: &str = "{{.Name}}\t{{.Image}}\t{{.State.Running}}\t{{.Created}}\t{{index .Config.Labels \"dev.sakala.role\"}}";
+const PROJECT_CONTAINER_FORMAT: &str = r#"{"name":{{json .Name}},"image":{{json .Image}},"running":{{json .State.Running}},"created":{{json .Created}},"role":{{json (index .Config.Labels "dev.sakala.role")}}}"#;
 
 fn previous_reference() -> String {
     format!("sakala/project-{PROJECT}:previous")
@@ -10165,9 +10505,22 @@ fn image_tags(runner: &FakeRunner) -> Vec<Vec<String>> {
 
 /// The new replica runs `sha256:new`; the one it replaced ran `replaced`.
 fn after_cutover(replaced: &str) -> String {
-    format!(
-        "/{BASE_NAME}\tsha256:new\ttrue\t2026-11-23T01:00:00Z\n/old-name\t{replaced}\ttrue\t2026-11-22T01:00:00Z\n"
-    )
+    json_lines([
+        json!({
+            "name": format!("/{BASE_NAME}"),
+            "image": "sha256:new",
+            "running": true,
+            "created": "2026-11-23T01:00:00Z",
+            "role": "",
+        }),
+        json!({
+            "name": "/old-name",
+            "image": replaced,
+            "running": true,
+            "created": "2026-11-22T01:00:00Z",
+            "role": "",
+        }),
+    ])
 }
 
 #[tokio::test]
@@ -10183,7 +10536,7 @@ async fn a_deployment_tags_the_replaced_image_previous_and_prunes_the_rest() {
                 ("sha256:stale-previous", project, "2020-01-02T00:00:00Z", 20),
                 ("sha256:replaced", project, "2020-01-03T00:00:00Z", 30),
             ])
-            .with_image_users(format!("sha256:new\t{project}\n")),
+            .with_image_users(json_lines([image_user("sha256:new", project)])),
     );
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -10296,9 +10649,8 @@ async fn a_failed_deployment_never_moves_the_previous_tag() {
 async fn restart_starts_a_crashed_workload_again() {
     for status in ["Exited (1) 1 minute ago", "Restarting (1) 5 seconds ago"] {
         let temp = TempDir::new().expect("temp directory should be available");
-        let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-            "crashed\t{status}\tportfolio.run.sakala.localhost\t3000\n"
-        )));
+        let runner =
+            Arc::new(FakeRunner::new(true).with_docker_ps(route_lookup_line("crashed", status)));
         let config = runtime_config(&temp);
         let route = route_path(&config, PROJECT);
         let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
@@ -10324,9 +10676,10 @@ async fn restart_starts_a_crashed_workload_again() {
 #[tokio::test]
 async fn restart_refuses_a_sleeping_workload() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(
-        "asleep\tExited (143) 2 hours ago\tportfolio.run.sakala.localhost\t3000\n",
-    ));
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_docker_ps(route_lookup_line("asleep", "Exited (143) 2 hours ago")),
+    );
     let config = runtime_config(&temp);
     let route = write_route(&config, PROJECT, &sleeping_route(PROJECT, DEPLOYMENT));
     let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
@@ -10362,9 +10715,10 @@ async fn image_gc_leaves_alone_a_project_whose_command_runs() {
                 ("sha256:idle-new", idle, "2020-01-02T00:00:00Z", 1),
             ])
             .with_docker_ps("container\n")
-            .with_image_users(format!(
-                "sha256:elsewhere\t{busy}\nsha256:elsewhere\t{idle}\n"
-            )),
+            .with_image_users(json_lines([
+                image_user("sha256:elsewhere", busy),
+                image_user("sha256:elsewhere", idle),
+            ])),
     );
     let executor = Arc::new(DockerRuntimeExecutor::with_runner(
         runtime_config(&temp),
@@ -10465,9 +10819,17 @@ fn lookup_row(id: &str, status: &str, name: &str, process: Option<&str>) -> Stri
         Some(process) => ("worker", process),
         None => ("web", ""),
     };
-    format!(
-        "{id}\t{status}\tportfolio.run.sakala.localhost\t3000\tb3c8cb55-3bc8-4725-a004-e69d9917d40b\t\t\t\t{name}\t0\t1\t{kind}\t{process}\n"
-    )
+    json_lines([extend(
+        route_lookup_row(id, status),
+        json!({
+            "command_id": "b3c8cb55-3bc8-4725-a004-e69d9917d40b",
+            "names": name,
+            "replica": "0",
+            "replicas": "1",
+            "workload_kind": kind,
+            "process": process,
+        }),
+    )])
 }
 
 fn web_and_worker_lookup(status: &str) -> String {
@@ -10655,10 +11017,10 @@ async fn workers_count_against_the_node_maximum_like_replicas() {
     let temp = TempDir::new().expect("temp directory should be available");
     let mut config = runtime_config(&temp);
     config.max_active_containers = 2;
-    let other_project = "11111111-1111-4111-8111-111111111111\n";
+    let other_project = running_projects(["11111111-1111-4111-8111-111111111111"]);
 
     // One container of another project, the web replica, and the worker: 3 > 2.
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(other_project));
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(other_project.clone()));
     let executor = DockerRuntimeExecutor::with_runner(config.clone(), runner);
     let error = dispatch(
         executor,
@@ -10689,16 +11051,16 @@ async fn a_worker_that_ends_before_the_route_switches_fails_the_deployment_and_k
  {
     for (state, expected) in [
         (
-            "restarting\t1\t1\tfalse\tnone\t268435456\n",
+            container_state("restarting", 1, 1, false, None, 268435456),
             "worker queue exited during start with exit code 1",
         ),
         // Code 0 too: a worker that is done before the route switches has not started.
         (
-            "running\t1\t0\tfalse\tnone\t268435456\n",
+            container_state("running", 1, 0, false, None, 268435456),
             "worker queue exited during start",
         ),
         (
-            "restarting\t1\t137\ttrue\tnone\t402653184\n",
+            container_state("restarting", 1, 137, true, None, 402653184),
             "worker queue ran out of memory (limit 384 MB)",
         ),
     ] {
@@ -10706,7 +11068,7 @@ async fn a_worker_that_ends_before_the_route_switches_fails_the_deployment_and_k
         let runner = Arc::new(
             FakeRunner::new(true)
                 .with_previous_containers(&[("previous-container", true, "sakala-app-previous")])
-                .with_container_state(QUEUE_WORKER, state),
+                .with_container_state(QUEUE_WORKER, &state),
         );
         let reporter = Arc::new(RecordingReporter::default());
         let config = runtime_config(&temp);
@@ -10835,7 +11197,7 @@ async fn a_redeploy_stops_the_previous_workers_with_their_own_grace() {
     let mut previous = runner.previous_containers.clone();
     previous.insert(
         "previous-worker".to_owned(),
-        "true\t/sakala-worker-previous-queue-r0\tqueue\n".to_owned(),
+        previous_container(true, "sakala-worker-previous-queue-r0", "queue", ""),
     );
     let runner = Arc::new(FakeRunner {
         previous_containers: previous,
@@ -11025,7 +11387,10 @@ async fn health_check_reports_the_web_replica_only() {
 
 /// A `docker ps` row of the health snapshot for a worker container.
 fn listed_worker(id: &str, status: &str, process: &str) -> String {
-    format!("{id}\t{status}\t{CRASHED_PROJECT}\t{DEPLOYMENT}\t0\t1\tworker\t{process}\n")
+    json_lines([extend(
+        identity_row(id, status, CRASHED_PROJECT, DEPLOYMENT),
+        json!({"replica": "0", "replicas": "1", "workload_kind": "worker", "process": process}),
+    )])
 }
 
 #[tokio::test]
@@ -11503,7 +11868,10 @@ async fn a_full_node_refuses_a_job_and_counts_running_jobs_for_deploys() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_reuse_image_labels(live_image_labels())
-            .with_docker_ps(format!("{PROJECT}\n11111111-1111-4111-8111-111111111111\n")),
+            .with_docker_ps(running_projects([
+                PROJECT,
+                "11111111-1111-4111-8111-111111111111",
+            ])),
     );
     let error = run_job(
         runner.clone(),
@@ -11517,9 +11885,10 @@ async fn a_full_node_refuses_a_job_and_counts_running_jobs_for_deploys() {
     assert_eq!(runner.count_commands(is_job_run), 0);
 
     // A job of the same project keeps its slot during that project's deploy.
-    let runner = Arc::new(FakeRunner::new(true).with_release_ps(format!(
-        "{PROJECT}\tjob\n11111111-1111-4111-8111-111111111111\tjob\n"
-    )));
+    let runner = Arc::new(FakeRunner::new(true).with_release_ps(json_lines([
+        json!({"project_id": PROJECT, "role": "job"}),
+        json!({"project_id": "11111111-1111-4111-8111-111111111111", "role": "job"}),
+    ])));
     let error = dispatch(
         DockerRuntimeExecutor::with_runner(config, runner),
         &deploy_command("auto"),
@@ -11561,7 +11930,13 @@ async fn startup_removes_job_containers_an_interrupted_agent_left() {
 /// inherits `dev.sakala.managed=true` from its image, so `docker ps` finds it
 /// next to the deployment's workloads, without a domain or port, with its role.
 fn one_off_lookup_row(id: &str, status: &str, name: &str, role: &str) -> String {
-    format!("{id}\t{status}\t\t\t{JOB_COMMAND_ID}\t\t\t\t{name}\t\t\t\t\t{role}\n")
+    json_lines([json!({
+        "id": id,
+        "status": status,
+        "command_id": JOB_COMMAND_ID,
+        "names": name,
+        "role": role,
+    })])
 }
 
 #[tokio::test]
@@ -11647,12 +12022,17 @@ async fn sleeping_a_project_leaves_its_running_job_alone() {
 #[tokio::test]
 async fn one_off_containers_are_never_listed_as_replicas_or_workloads() {
     let temp = TempDir::new().expect("temp directory should be available");
-    // The replica listing: ID, status, project, deployment, replica, replicas,
-    // kind, process, role.
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "webcontainer\tUp 2 minutes\t{PROJECT}\t{DEPLOYMENT}\t0\t1\tweb\t\t\n\
-         jobcontainer\tUp 3 seconds\t{PROJECT}\t{DEPLOYMENT}\t\t\t\t\tjob\n"
-    )));
+    // The replica listing.
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        extend(
+            identity_row("webcontainer", "Up 2 minutes", PROJECT, DEPLOYMENT),
+            json!({"replica": "0", "replicas": "1", "workload_kind": "web", "process": "", "role": ""}),
+        ),
+        extend(
+            identity_row("jobcontainer", "Up 3 seconds", PROJECT, DEPLOYMENT),
+            json!({"replica": "", "replicas": "", "workload_kind": "", "process": "", "role": "job"}),
+        ),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
     let snapshots = RuntimeExecutor::health_snapshot(&executor)
         .await
@@ -11660,12 +12040,21 @@ async fn one_off_containers_are_never_listed_as_replicas_or_workloads() {
     assert_eq!(snapshots.len(), 1, "{snapshots:?}");
     assert_eq!(snapshots[0].workload.container_id, "webcontainer");
 
-    // The orphan listing: ID, status, project, deployment, role.
-    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(format!(
-        "webcontainer\tUp 2 minutes\t{PROJECT}\t{DEPLOYMENT}\t\n\
-         jobcontainer\tUp 3 seconds\t{PROJECT}\t{DEPLOYMENT}\tjob\n\
-         createdjob\tCreated\t{PROJECT}\t{DEPLOYMENT}\tjob\n"
-    )));
+    // The orphan listing.
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(json_lines([
+        extend(
+            identity_row("webcontainer", "Up 2 minutes", PROJECT, DEPLOYMENT),
+            json!({"role": ""}),
+        ),
+        extend(
+            identity_row("jobcontainer", "Up 3 seconds", PROJECT, DEPLOYMENT),
+            json!({"role": "job"}),
+        ),
+        extend(
+            identity_row("createdjob", "Created", PROJECT, DEPLOYMENT),
+            json!({"role": "job"}),
+        ),
+    ])));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
     let report = RuntimeExecutor::reconcile(&executor)
         .await
@@ -11690,7 +12079,7 @@ async fn a_redeploy_leaves_a_running_job_of_the_project_alone() {
     let mut previous = runner.previous_containers.clone();
     previous.insert(
         "running-job".to_owned(),
-        format!("true\t/{JOB_CONTAINER}\t\tjob\n"),
+        previous_container(true, JOB_CONTAINER, "", "job"),
     );
     let runner = Arc::new(FakeRunner {
         previous_containers: previous,

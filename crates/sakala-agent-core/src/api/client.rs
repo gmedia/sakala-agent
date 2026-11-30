@@ -344,7 +344,7 @@ impl ApiClient {
     }
 
     /// Sends one report batch under one `Idempotency-Key`, retrying transient
-    /// outcomes with the bounded [`RetryPolicy`].
+    /// outcomes with the bounded [`RetryPolicy`] and honouring `Retry-After`.
     ///
     /// A `204` from an older control plane is accepted as delivered. A `200`
     /// must carry a valid acknowledgement envelope: a body that cannot be read
@@ -362,30 +362,34 @@ impl ApiClient {
     ) -> Result<ReportAcknowledgement, CoreError> {
         let idempotency_key = Uuid::new_v4().to_string();
         let attempts = self.retry.max_attempts.max(1);
-        let mut attempt = 0;
+        let mut backoff = self.retry.backoff();
+        let mut attempt: u32 = 1;
         loop {
-            let transient = match self
+            let (transient, retry_after) = match self
                 .report_attempt(endpoint, &idempotency_key, payload, item_count)
                 .await
             {
                 Ok(acknowledgement) => return Ok(acknowledgement),
                 Err(ReportAttemptError::Rejected(error)) => return Err(error),
-                Err(ReportAttemptError::Transient { detail, .. }) => detail,
+                Err(ReportAttemptError::Transient {
+                    detail,
+                    retry_after,
+                }) => (detail, retry_after),
             };
-            if attempt + 1 >= attempts {
+            let Some(step) = backoff.next() else {
                 return Err(CoreError::InvalidReportAcknowledgement(format!(
                     "report not acknowledged after {attempts} attempts: {transient}"
                 )));
-            }
-            let delay = self.retry.delay_after(attempt);
+            };
+            let delay = self.retry.delay(step, retry_after);
             warn!(
                 error = %transient,
-                attempt = attempt + 1,
+                attempt,
                 delay_ms = delay.as_millis(),
                 "control-plane report will be retried with the same idempotency key"
             );
             tokio::time::sleep(delay).await;
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -517,40 +521,50 @@ impl ApiClient {
     }
 
     /// Sends an idempotent request, retrying transport failures and
-    /// `408`/`429`/`5xx` responses with bounded exponential backoff. Any other
-    /// response is returned to the caller for status-specific handling.
+    /// `408`/`429`/`5xx` responses with bounded exponential backoff and
+    /// jitter, waiting at least as long as a `Retry-After` header asks (see
+    /// [`RetryPolicy::delay`]). Any other response is returned to the caller
+    /// for status-specific handling.
     async fn send_with_retry(
         &self,
         build: impl Fn() -> RequestBuilder,
     ) -> Result<Response, CoreError> {
-        let attempts = self.retry.max_attempts.max(1);
-        let mut attempt = 0;
+        let mut backoff = self.retry.backoff();
+        let mut attempt: u32 = 1;
         loop {
             let outcome = build().send().await;
             let retryable = match &outcome {
                 Ok(response) => is_retryable_status(response.status()),
                 Err(error) => is_retryable_transport_error(error),
             };
-            if !retryable || attempt + 1 >= attempts {
+            if !retryable {
                 return outcome.map_err(CoreError::Api);
             }
-            let delay = self.retry.delay_after(attempt);
+            let Some(step) = backoff.next() else {
+                return outcome.map_err(CoreError::Api);
+            };
             match &outcome {
-                Ok(response) => warn!(
-                    status = response.status().as_u16(),
-                    attempt = attempt + 1,
-                    delay_ms = delay.as_millis(),
-                    "control-plane request will be retried"
-                ),
-                Err(error) => warn!(
-                    %error,
-                    attempt = attempt + 1,
-                    delay_ms = delay.as_millis(),
-                    "control-plane request will be retried"
-                ),
+                Ok(response) => {
+                    let delay = self.retry.delay(step, retry_after(response.headers()));
+                    warn!(
+                        status = response.status().as_u16(),
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        "control-plane request will be retried"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        attempt,
+                        delay_ms = step.as_millis(),
+                        "control-plane request will be retried"
+                    );
+                    tokio::time::sleep(step).await;
+                }
             }
-            tokio::time::sleep(delay).await;
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
         }
     }
 }

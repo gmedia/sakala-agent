@@ -4,6 +4,13 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Fixed
+
+- Request ke control plane yang di-retry (report terminal, batch event, dan request lain yang gagal dengan `408`, `429`, atau `5xx`) kini memakai backoff eksponensial dengan jitter dari `backon`, sehingga node yang gagal bersamaan tidak retry serempak, dan menunggu paling tidak selama header `Retry-After` yang diminta server, dalam detik maupun tanggal HTTP. Penantian itu dibatasi jeda maksimum kebijakan retry supaya report tetap sampai sebelum lease command habis. Error klien lain tetap tidak di-retry.
+- Readiness probe deploy tidak lagi menebak hasil dari teks stderr BusyBox `wget`. Router mengirim request `GET /` mentah lewat `nc`, lalu Agent hanya membaca status line balasan (di-parse dengan `httparse`) dan exit code skrip. Redirect tetap tidak diikuti, dan klasifikasinya sama dengan probe sebelumnya untuk port yang menolak, tidak terjangkau, atau diam, balasan kosong atau bukan HTTP, nama yang tidak ter-resolve, serta status 200, 204, 302, 403, 404, 500, dan 503 (diverifikasi di `caddy:2.11.3-alpine` dan `2.11.9-alpine`). Host check memakai jalur request yang sama.
+- File route Caddy, file store Valkey, `resolv.conf` workload, serta file Caddy, snapshot route, dan `status.json` milik Sakala Edge kini ditulis lewat satu helper atomik yang juga melakukan fsync ke direktori, sehingga crash atau listrik padam menyisakan file lama atau file baru, tidak pernah file kosong atau terpotong.
+- Output Docker CLI dibaca sebagai satu objek JSON per baris lewat struct `serde`, bukan field berpisah tab yang dibaca per posisi. Label yang berisi tab atau koma tidak lagi menggeser field sesudahnya. Template hanya mencetak field yang dibaca Agent, jadi `Config.Env` container tidak pernah ikut terbaca. Hasil deploy, kode error, dan pesan tidak berubah.
+
 ## [0.20.0] - 2026-11-26
 
 ### Added

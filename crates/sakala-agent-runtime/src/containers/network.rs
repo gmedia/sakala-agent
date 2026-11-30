@@ -14,7 +14,10 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{CommandSpec, NullOutputSink, ProcessOutput, ProcessRunner, RuntimeError};
+use crate::{
+    CommandSpec, NullOutputSink, ProcessOutput, ProcessRunner, RuntimeError,
+    docker_json::{self, DockerRow, Go},
+};
 
 const NETWORK_PREFIX: &str = "sakala-project-";
 const PREFLIGHT_NETWORK: &str = "sakala-project-preflight";
@@ -25,6 +28,21 @@ const PROJECT_LABEL: &str = "dev.sakala.project-id";
 const AGENT_LABEL: &str = "dev.sakala.agent-id";
 const ROUTER_NETWORKS_FORMAT: &str =
     "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{\"\\n\"}}{{end}}";
+/// A container in `docker ps` with the networks it is on, joined by commas.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NetworkUserRow {
+    names: String,
+    networks: String,
+}
+
+impl DockerRow for NetworkUserRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("names", Go::Path(".Names")),
+        ("networks", Go::Path(".Networks")),
+    ];
+}
+
 /// What Docker hands out without `default-address-pools`: 172.17-19.0.0/16, three
 /// /14 split into /16, and 192.168.0.0/16 split into /20.
 const DOCKER_DEFAULT_POOL_NETWORKS: u64 = 31;
@@ -264,7 +282,7 @@ impl ProjectNetworks {
             .arg("ps")
             .arg("--all")
             .arg("--format")
-            .arg("{{.Names}}\t{{.Networks}}");
+            .arg(NetworkUserRow::template());
         let listed = self.docker(&list).await?;
         if !listed.success {
             return Err(RuntimeError::Container(format!(
@@ -272,12 +290,14 @@ impl ProjectNetworks {
                 crate::error::describe_exit(listed.code)
             )));
         }
-        Ok(listed
-            .stdout
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(name, _)| name.trim() != self.router)
-            .flat_map(|(_, networks)| networks.split(','))
+        // A line that is not such a row names no network.
+        let rows = docker_json::rows::<NetworkUserRow>(&listed.stdout)
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        Ok(rows
+            .iter()
+            .filter(|row| row.names.trim() != self.router)
+            .flat_map(|row| row.networks.split(','))
             .map(str::trim)
             .filter(|network| !network.is_empty())
             .map(str::to_owned)
@@ -513,7 +533,7 @@ fn first_line(stderr: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PoolCapacity, pool_capacity, project_network_name};
+    use super::{NetworkUserRow, PoolCapacity, docker_json, pool_capacity, project_network_name};
     use uuid::Uuid;
 
     #[test]
@@ -558,5 +578,24 @@ mod tests {
     fn unreadable_pools_are_unknown() {
         assert_eq!(pool_capacity(""), None);
         assert_eq!(pool_capacity("{{json"), None);
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `NetworkUserRow::template()` builds: Docker joins the networks of a
+    /// container with commas.
+    #[test]
+    fn reads_the_networks_docker_prints() {
+        docker_json::assert_template_keys::<NetworkUserRow>();
+
+        let row = docker_json::row::<NetworkUserRow>(
+            r#"{"names":"sakala-fixture-web","networks":"sakala-fixture-a,sakala-fixture-b"}"#,
+        )
+        .expect("network row");
+
+        assert_eq!(row.names, "sakala-fixture-web");
+        assert_eq!(
+            row.networks.split(',').collect::<Vec<_>>(),
+            ["sakala-fixture-a", "sakala-fixture-b"]
+        );
     }
 }

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     RuntimeError, RuntimeReporter,
+    atomic_file::{self, FileMode},
     routing::{
         CaddyReloader, KnownRoutes, ROUTER_PORT, RouteIdentity, RouteManager, RouteSpec,
         SleepingRouteSpec, site_addresses, sleeping_page,
@@ -298,8 +299,9 @@ fn route_path(sites_dir: &Path, project_id: Uuid) -> PathBuf {
     sites_dir.join(format!("{project_id}.Caddyfile"))
 }
 
-/// Replaces the project's route file through a rename, so Caddy never reads
-/// half of one, and keeps the previous content for a rollback.
+/// Replaces the project's route file atomically and durably, so neither Caddy
+/// nor a restart after a power cut reads half of one, and keeps the previous
+/// content for a rollback.
 async fn write_route(
     sites_dir: &Path,
     project_id: Uuid,
@@ -307,15 +309,13 @@ async fn write_route(
 ) -> Result<RouteSnapshot, RuntimeError> {
     fs::create_dir_all(sites_dir).await?;
     let path = route_path(sites_dir, project_id);
-    let temporary = sites_dir.join(format!(".{project_id}.Caddyfile.tmp"));
     let previous = match fs::read(&path).await {
         Ok(content) => Some(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
 
-    fs::write(&temporary, content).await?;
-    fs::rename(&temporary, &path).await?;
+    atomic_file::write(&path, content, FileMode::Umask).await?;
 
     Ok(RouteSnapshot {
         path,

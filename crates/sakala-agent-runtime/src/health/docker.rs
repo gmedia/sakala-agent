@@ -4,38 +4,45 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 use crate::{
     CommandSpec, NullOutputSink, ProcessOutput, ProcessRunner, RuntimeError,
+    docker_json::{self, DockerRow, Go},
     health::{
         HealthChecker, ReadinessRequest, StabilityRequest,
         host_check::{self, HOST_CHECK_STATUSES},
+        http_request::{
+            self, EXIT_DOCKER_EXEC_FAILED, EXIT_DONE, EXIT_NO_CONNECTION, EXIT_NOT_EXECUTABLE,
+            EXIT_TOOL_MISSING, EXIT_UNRESOLVED,
+        },
     },
 };
 
-const STATE_FORMAT: &str = "{{.State.Status}}\t{{.RestartCount}}\t{{.State.ExitCode}}\t{{.State.OOMKilled}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}\t{{.HostConfig.Memory}}";
-const EXIT_HISTORY_FORMAT: &str = "{{.Action}}\t{{.Actor.Attributes.exitCode}}";
+/// What [`ContainerState`] holds for a container without a HEALTHCHECK.
+const NO_HEALTHCHECK: &str = "none";
+/// The attribute of a `die` event that holds the exit code.
+const EXIT_CODE_ATTRIBUTE: &str = "exitCode";
 /// Exit code of a SIGKILL, which is what the kernel OOM killer sends.
 const SIGKILL_EXIT_CODE: i32 = 137;
 const FIRST_SERVER_ERROR: u16 = 500;
 const BYTES_PER_MB: u64 = 1_048_576;
 /// Slowest network read one probe attempt tolerates before trying again.
 const MAX_PROBE_READ_SECONDS: u64 = 5;
-/// Lets `wget` report its own timeout before the process is killed.
+/// Lets the request's own `timeout` end it before the process is killed.
 const PROBE_PROCESS_GRACE: Duration = Duration::from_secs(2);
 /// Every attempt gets this long even at the deadline, so a zero window still
 /// performs one complete check.
 const MIN_ATTEMPT: Duration = Duration::from_secs(1);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// `Accept` of the readiness probe, as BusyBox `wget` sent it before.
+const PROBE_ACCEPT: &str = "*/*";
 const EXIT_HISTORY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Decides readiness from Docker's state and an HTTP probe of the app.
-///
-/// The probe runs inside the router container because the host binary cannot
-/// reach container addresses under rootless Docker, and because that is the
-/// path the route will use.
+/// Decides readiness from Docker's state and an HTTP probe of the app, sent
+/// from the router container (see [`http_request`]).
 pub struct DockerHealthChecker {
     runner: Arc<dyn ProcessRunner>,
     router_container: String,
@@ -65,7 +72,7 @@ impl DockerHealthChecker {
         let command = CommandSpec::new("docker")
             .arg("inspect")
             .arg("--format")
-            .arg(STATE_FORMAT)
+            .arg(StateRow::template())
             .arg(container)
             .timeout(bound);
         let output = self.run_within(&command, bound).await?;
@@ -83,10 +90,12 @@ impl DockerHealthChecker {
     async fn probe(&self, request: &ReadinessRequest, remaining: Duration) -> ProbeOutcome {
         let read_seconds = probe_read_seconds(remaining);
         let bound = Duration::from_secs(read_seconds) + PROBE_PROCESS_GRACE;
-        let command = probe_command(
+        let command = http_request::command(
             &self.router_container,
             &request.container,
             request.port,
+            &format!("{}:{}", request.container, request.port),
+            PROBE_ACCEPT,
             read_seconds,
         )
         .timeout(bound);
@@ -100,8 +109,8 @@ impl DockerHealthChecker {
     }
 
     /// Asks once more with the visitors' `Host` and fails only when the reply is a
-    /// framework's host refusal. A request that cannot be made, for example on a
-    /// router image without `nc`, leaves readiness as the probe decided it.
+    /// framework's host refusal. A request that cannot be made leaves readiness
+    /// as the probe decided it.
     async fn check_host(
         &self,
         request: &ReadinessRequest,
@@ -212,7 +221,7 @@ impl DockerHealthChecker {
             .arg("--filter")
             .arg("event=oom")
             .arg("--format")
-            .arg(EXIT_HISTORY_FORMAT)
+            .arg(ExitEventRow::template())
             .timeout(EXIT_HISTORY_TIMEOUT);
         match self.run_within(&command, EXIT_HISTORY_TIMEOUT).await {
             Ok(output) if output.success => ExitHistory::parse(&output.stdout),
@@ -256,12 +265,10 @@ impl HealthChecker for DockerHealthChecker {
                         ("running", _) => {
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             match self.probe(request, remaining).await {
-                                ProbeOutcome::Answered(Some(status))
-                                    if status >= FIRST_SERVER_ERROR =>
-                                {
+                                ProbeOutcome::Answered(status) if status >= FIRST_SERVER_ERROR => {
                                     progress.last_server_error = Some(status);
                                 }
-                                ProbeOutcome::Answered(Some(status))
+                                ProbeOutcome::Answered(status)
                                     if HOST_CHECK_STATUSES.contains(&status) =>
                                 {
                                     let remaining =
@@ -335,33 +342,6 @@ fn probe_read_seconds(remaining: Duration) -> u64 {
         .clamp(1.0, MAX_PROBE_READ_SECONDS as f64) as u64
 }
 
-/// `wget` always follows a redirect and BusyBox has no flag to stop it. In proxy
-/// mode every request of the chain stays on the connection to `http_proxy`, so
-/// pointing that at the app keeps a `Location` from reaching anything else: the
-/// router must not fetch an address the app chose. The cost is an absolute-form
-/// request line, which HTTP servers are required to accept.
-fn probe_command(
-    router_container: &str,
-    container: &str,
-    port: u16,
-    read_seconds: u64,
-) -> CommandSpec {
-    let url = format!("http://{container}:{port}/");
-    CommandSpec::new("docker")
-        .arg("exec")
-        .arg("--env")
-        .arg(format!("http_proxy=http://{container}:{port}"))
-        .arg(router_container)
-        .arg("wget")
-        .arg("-Y")
-        .arg("on")
-        .arg("--server-response")
-        .arg("--spider")
-        .arg("-T")
-        .arg(read_seconds.to_string())
-        .arg(url)
-}
-
 #[derive(Debug, Default)]
 struct Progress {
     last_server_error: Option<u16>,
@@ -425,16 +405,48 @@ struct ContainerState {
     memory_bytes: u64,
 }
 
+/// What `docker inspect` prints of a container for [`ContainerState`].
+#[derive(Deserialize)]
+struct StateRow {
+    status: String,
+    restart_count: u32,
+    exit_code: i32,
+    oom_killed: bool,
+    /// `null` for a container without a HEALTHCHECK.
+    health: Option<HealthRow>,
+    memory: u64,
+}
+
+impl DockerRow for StateRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("status", Go::Path(".State.Status")),
+        ("restart_count", Go::Path(".RestartCount")),
+        ("exit_code", Go::Path(".State.ExitCode")),
+        ("oom_killed", Go::Path(".State.OOMKilled")),
+        ("health", Go::Path(".State.Health")),
+        ("memory", Go::Path(".HostConfig.Memory")),
+    ];
+}
+
+/// Docker's own health object; only its status is read, not the probe log.
+#[derive(Deserialize)]
+struct HealthRow {
+    #[serde(rename = "Status")]
+    status: String,
+}
+
 impl ContainerState {
     fn parse(stdout: &str) -> Option<Self> {
-        let mut fields = stdout.trim().split('\t');
+        let row = docker_json::row::<StateRow>(stdout).ok()?;
         Some(Self {
-            status: fields.next()?.to_owned(),
-            restart_count: fields.next()?.parse().ok()?,
-            exit_code: fields.next()?.parse().ok()?,
-            oom_killed: fields.next()? == "true",
-            health: fields.next()?.to_owned(),
-            memory_bytes: fields.next()?.parse().ok()?,
+            status: row.status,
+            restart_count: row.restart_count,
+            exit_code: row.exit_code,
+            oom_killed: row.oom_killed,
+            health: row
+                .health
+                .map_or_else(|| NO_HEALTHCHECK.to_owned(), |health| health.status),
+            memory_bytes: row.memory,
         })
     }
 
@@ -454,14 +466,29 @@ struct ExitHistory {
     oom_killed: bool,
 }
 
+/// One `die` or `oom` line of `docker events`. Only a `die` has an exit code.
+#[derive(Deserialize)]
+struct ExitEventRow {
+    action: String,
+    #[serde(default)]
+    exit_code: String,
+}
+
+impl DockerRow for ExitEventRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("action", Go::Path(".Action")),
+        ("exit_code", Go::event_attribute(EXIT_CODE_ATTRIBUTE)),
+    ];
+}
+
 impl ExitHistory {
+    /// A line that is not an event row is skipped, like any other action.
     fn parse(stdout: &str) -> Self {
         let mut history = Self::default();
-        for line in stdout.lines() {
-            let (action, exit_code) = line.split_once('\t').unwrap_or((line, ""));
-            match action.trim() {
+        for event in docker_json::rows::<ExitEventRow>(stdout).filter_map(Result::ok) {
+            match event.action.trim() {
                 "oom" => history.oom_killed = true,
-                "die" => history.exit_code = exit_code.trim().parse().ok(),
+                "die" => history.exit_code = event.exit_code.trim().parse().ok(),
                 _ => {}
             }
         }
@@ -471,203 +498,199 @@ impl ExitHistory {
 
 #[derive(Debug, Eq, PartialEq)]
 enum ProbeOutcome {
-    /// The app replied. `None` is a successful `wget` without a readable status.
-    Answered(Option<u16>),
+    /// The app replied with this status. The first reply to `/` is all that
+    /// matters: the goal is "the app answers", and a redirect is not followed.
+    Answered(u16),
     /// Nothing usable came back from the app's port.
     NoAnswer,
     /// The workload's name did not resolve from the router.
     Unresolved,
     /// The probe ended in a way this code does not recognise.
     Inconclusive,
-    /// The router container cannot run `wget` at all.
+    /// The router container cannot run the probe at all.
     RouterUnavailable(&'static str),
 }
 
 impl ProbeOutcome {
-    /// BusyBox `wget` exits with 1 both for a 4xx and for a refused connection,
-    /// so only its stderr tells them apart. The first status line is the app's
-    /// reply to `/`, which is all that matters: the goal is "the app answers".
-    /// Nothing from this output may reach a message, because the app wrote part
-    /// of it.
+    /// A status line on stdout is an answer, whatever the exit code: the reply
+    /// may have been cut off at its size limit or its time limit after the
+    /// status arrived. Otherwise the exit code of the request script decides.
+    /// The app wrote stdout, so nothing from it may reach a message.
     fn classify(output: &ProcessOutput) -> Self {
-        if let Some(status) = first_http_status(&output.stderr) {
-            return Self::Answered(Some(status));
+        if let Some(status) = http_request::status(&output.stdout) {
+            return Self::Answered(status);
         }
-        if output.success {
-            return Self::Answered(None);
+        match output.code {
+            // Connected, but no HTTP status line came back.
+            Some(EXIT_DONE | EXIT_NO_CONNECTION) => Self::NoAnswer,
+            Some(EXIT_UNRESOLVED) => Self::Unresolved,
+            Some(EXIT_TOOL_MISSING | EXIT_NOT_EXECUTABLE) => {
+                Self::RouterUnavailable("nc, getent, or timeout is missing from its image")
+            }
+            // The script never exits with 1, so only `docker exec` itself can.
+            // Its stderr tells a missing router from other Docker failures.
+            Some(EXIT_DOCKER_EXEC_FAILED)
+                if output
+                    .stderr
+                    .lines()
+                    .any(|line| line.starts_with("Error response from daemon")) =>
+            {
+                Self::RouterUnavailable("the container is missing or not running")
+            }
+            _ => Self::Inconclusive,
         }
-        let stderr = output.stderr.to_ascii_lowercase();
-        if matches!(output.code, Some(126 | 127)) || stderr.contains("executable file not found") {
-            return Self::RouterUnavailable("the wget command is missing from its image");
-        }
-        if stderr
-            .lines()
-            .any(|line| line.starts_with("error response from daemon"))
-        {
-            return Self::RouterUnavailable("the container is missing or not running");
-        }
-        if stderr.contains("wget: bad address") {
-            return Self::Unresolved;
-        }
-        if [
-            "wget: can't connect",
-            "wget: download timed out",
-            "wget: error getting response",
-        ]
-        .iter()
-        .any(|failure| stderr.contains(failure))
-        {
-            return Self::NoAnswer;
-        }
-        Self::Inconclusive
     }
-}
-
-/// Reads the first `--server-response` status line, printed as `  HTTP/1.1 404
-/// Not Found`. Header values come after it, so the app cannot spoof this line.
-fn first_http_status(stderr: &str) -> Option<u16> {
-    stderr.lines().find_map(|line| {
-        let mut words = line.strip_prefix("  ")?.split_whitespace();
-        words.next()?.strip_prefix("HTTP/")?;
-        words
-            .next()?
-            .parse()
-            .ok()
-            .filter(|status| (100..=999).contains(status))
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn failed(stderr: &str) -> ProcessOutput {
+    fn exited(code: i32, stdout: &str) -> ProcessOutput {
         ProcessOutput {
-            success: false,
-            code: Some(1),
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
+            success: code == 0,
+            code: Some(code),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
         }
     }
 
-    // The stderr samples below were captured from `wget` in
-    // caddy:2.11.3-alpine (BusyBox v1.37.0) against real servers.
-    #[test]
-    fn a_client_error_is_an_answer_although_wget_exits_with_one() {
-        let output = failed(
-            "Connecting to app:3000 (172.25.0.4:3000)\n  HTTP/1.1 404 Not Found\nwget: server returned error: HTTP/1.1 404 Not Found\n",
-        );
-
-        assert_eq!(
-            ProbeOutcome::classify(&output),
-            ProbeOutcome::Answered(Some(404))
-        );
-    }
-
-    #[test]
-    fn a_server_error_keeps_its_status() {
-        let output = failed(
-            "Connecting to app:3000 (172.25.0.5:3000)\n  HTTP/1.1 500 Internal Server Error\nwget: server returned error: HTTP/1.1 500 Internal Server Error\n",
-        );
-
-        assert_eq!(
-            ProbeOutcome::classify(&output),
-            ProbeOutcome::Answered(Some(500))
-        );
-    }
+    // Characterization of the probe against real servers, run on 2026-11-30
+    // from caddy:2.11.9-alpine and caddy:2.11.3-alpine (BusyBox v1.37.0) with
+    // the request script, next to the `wget` probe it replaced. Each case gives
+    // the exit code and stdout of the script, and the outcome `wget` produced
+    // for the same server.
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nServer: Caddy\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: http://outside.invalid/\r\nServer: Caddy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const FORBIDDEN: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nServer: Caddy\r\nContent-Length: 49\r\nConnection: close\r\n\r\nBlocked request. This host (\"x\") is not allowed.";
+    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nServer: Caddy\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope";
+    const SERVER_ERROR: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nServer: Caddy\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom";
+    /// A body past the size limit: `head` stops reading, `nc` dies of SIGPIPE,
+    /// and the script exits 4 after the status line arrived.
+    const CUT_OFF: &str = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 20001\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nxxxxxxxx";
 
     #[test]
-    fn a_redirect_is_judged_by_the_first_response_only() {
-        let output = failed(
-            "Connecting to app:3000 (172.25.0.8:3000)\n  HTTP/1.1 302 Found\n  Content-Type: text/plain\n  Location: http://outside.invalid/\n  HTTP/1.1 302 Found\n  Location: http://outside.invalid/\nwget: too many redirections\n",
-        );
-
-        assert_eq!(
-            ProbeOutcome::classify(&output),
-            ProbeOutcome::Answered(Some(302))
-        );
-    }
-
-    #[test]
-    fn a_header_value_cannot_spoof_the_status() {
-        let output = failed(
-            "Connecting to app:3000 (172.25.0.8:3000)\n  HTTP/1.1 503 Service Unavailable\n  X-Spoof: HTTP/1.1 200 OK\nwget: server returned error: HTTP/1.1 503 Service Unavailable\n",
-        );
-
-        assert_eq!(
-            ProbeOutcome::classify(&output),
-            ProbeOutcome::Answered(Some(503))
-        );
-    }
-
-    #[test]
-    fn connection_failures_are_no_answer() {
-        for stderr in [
-            "Connecting to app:9999 (172.25.0.3:9999)\nwget: can't connect to remote host (172.25.0.3): Connection refused\n",
-            "Connecting to app:3000 (172.25.0.13:3000)\nwget: download timed out\n",
-            "Connecting to app:3000 (172.25.0.14:3000)\nwget: error getting response: Connection reset by peer\n",
-            "Connecting to app:3000 (172.25.0.12:3000)\n  garbage\nwget: error getting response: Resource temporarily unavailable\n",
+    fn an_app_that_replies_is_an_answer_with_its_status() {
+        for (code, stdout, status) in [
+            (0, OK, 200),
+            (
+                0,
+                "HTTP/1.1 204 No Content\r\nServer: Caddy\r\nConnection: close\r\n\r\n",
+                204,
+            ),
+            // Not followed, as `wget` in proxy mode reported the first one.
+            (0, REDIRECT, 302),
+            (0, FORBIDDEN, 403),
+            (0, NOT_FOUND, 404),
+            (0, SERVER_ERROR, 500),
+            (
+                0,
+                "HTTP/1.1 503 Service Unavailable\r\nX-Spoof: HTTP/1.1 200 OK\r\n\r\n",
+                503,
+            ),
+            (4, CUT_OFF, 200),
+            // Headers sent, then the connection held open until `timeout`.
+            (4, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 200),
         ] {
             assert_eq!(
-                ProbeOutcome::classify(&failed(stderr)),
+                ProbeOutcome::classify(&exited(code, stdout)),
+                ProbeOutcome::Answered(status),
+                "{stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_reply_from_the_port_is_no_answer() {
+        for (code, stdout) in [
+            // Connection refused (`wget: can't connect to remote host`).
+            (4, ""),
+            // Accepted, then silent until `timeout` (`wget: download timed out`).
+            (4, ""),
+            // Unreachable address (`wget: download timed out`).
+            (4, ""),
+            // Accepted and closed without a reply (`wget: error getting response`).
+            (0, ""),
+            // Not HTTP (`wget: error getting response`).
+            (0, "garbage\n"),
+        ] {
+            assert_eq!(
+                ProbeOutcome::classify(&exited(code, stdout)),
                 ProbeOutcome::NoAnswer,
-                "{stderr}"
+                "{code} {stdout:?}"
             );
         }
     }
 
     #[test]
     fn an_unresolvable_name_is_not_blamed_on_the_app() {
-        let output = failed("wget: bad address 'app:3000'\n");
-
-        assert_eq!(ProbeOutcome::classify(&output), ProbeOutcome::Unresolved);
+        assert_eq!(
+            ProbeOutcome::classify(&exited(EXIT_UNRESOLVED, "")),
+            ProbeOutcome::Unresolved
+        );
     }
 
     #[test]
     fn a_broken_router_is_not_blamed_on_the_app() {
-        let missing_wget = ProcessOutput {
-            success: false,
-            code: Some(127),
-            stdout: String::new(),
-            stderr: "OCI runtime exec failed: exec failed: unable to start container process: exec: \"wget\": executable file not found in $PATH\n".to_owned(),
-        };
-        assert!(matches!(
-            ProbeOutcome::classify(&missing_wget),
-            ProbeOutcome::RouterUnavailable(_)
-        ));
+        for code in [EXIT_TOOL_MISSING, EXIT_NOT_EXECUTABLE] {
+            assert!(matches!(
+                ProbeOutcome::classify(&exited(code, "")),
+                ProbeOutcome::RouterUnavailable(_)
+            ));
+        }
 
+        // `docker exec` against a missing or stopped router, exit code 1.
         for stderr in [
             "Error response from daemon: No such container: router\n",
             "Error response from daemon: container a9b65f is not running\n",
         ] {
-            assert!(matches!(
-                ProbeOutcome::classify(&failed(stderr)),
-                ProbeOutcome::RouterUnavailable(_)
-            ));
+            let output = ProcessOutput {
+                success: false,
+                code: Some(EXIT_DOCKER_EXEC_FAILED),
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            };
+            assert_eq!(
+                ProbeOutcome::classify(&output),
+                ProbeOutcome::RouterUnavailable("the container is missing or not running")
+            );
         }
     }
 
     #[test]
     fn an_app_cannot_impersonate_a_docker_error() {
-        let output = failed(
-            "Connecting to app:3000 (172.25.0.12:3000)\n  Error response from daemon\nwget: error getting response: Resource temporarily unavailable\n",
-        );
+        let output = exited(0, "Error response from daemon\n");
 
         assert_eq!(ProbeOutcome::classify(&output), ProbeOutcome::NoAnswer);
     }
 
     #[test]
     fn unknown_probe_output_stays_inconclusive() {
-        assert_eq!(
-            ProbeOutcome::classify(&failed("something unexpected\n")),
-            ProbeOutcome::Inconclusive
-        );
+        for output in [
+            ProcessOutput {
+                success: false,
+                code: Some(EXIT_DOCKER_EXEC_FAILED),
+                stdout: String::new(),
+                stderr: "Cannot connect to the Docker daemon\n".to_owned(),
+            },
+            exited(2, ""),
+            ProcessOutput {
+                success: false,
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ] {
+            assert_eq!(ProbeOutcome::classify(&output), ProbeOutcome::Inconclusive);
+        }
     }
 
     #[test]
     fn parses_the_state_docker_prints_for_a_crash_loop() {
-        let state =
-            ContainerState::parse("restarting\t3\t137\ttrue\tnone\t16777216\n").expect("state");
+        let state = ContainerState::parse(
+            r#"{"status":"restarting","restart_count":3,"exit_code":137,"oom_killed":true,"health":null,"memory":16777216}"#,
+        )
+        .expect("state");
 
         assert!(state.has_exited());
         assert_eq!(state.exit_code, 137);
@@ -677,7 +700,10 @@ mod tests {
 
     #[test]
     fn a_container_without_a_memory_limit_has_none_to_report() {
-        let state = ContainerState::parse("running\t0\t0\tfalse\tnone\t0\n").expect("state");
+        let state = ContainerState::parse(
+            r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":null,"memory":0}"#,
+        )
+        .expect("state");
 
         assert!(!state.has_exited());
         assert_eq!(state.memory_limit_mb(), None);
@@ -686,14 +712,74 @@ mod tests {
     #[test]
     fn unknown_state_output_is_rejected() {
         assert_eq!(ContainerState::parse("running\n"), None);
+        assert_eq!(ContainerState::parse(r#"{"status":"running"}"#), None);
     }
 
     #[test]
     fn exit_history_keeps_the_last_exit_and_any_oom() {
         assert_eq!(
-            ExitHistory::parse("oom\t<no value>\ndie\t137\ndie\t3\n"),
+            ExitHistory::parse(
+                "{\"action\":\"oom\",\"exit_code\":\"\"}\n\
+                 {\"action\":\"die\",\"exit_code\":\"137\"}\n\
+                 {\"action\":\"die\",\"exit_code\":\"3\"}\n"
+            ),
             ExitHistory {
                 exit_code: Some(3),
+                oom_killed: true,
+            }
+        );
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `StateRow::template()` builds: a container without a HEALTHCHECK and a
+    /// 64 MiB limit, one with a passing HEALTHCHECK, and one the OOM killer
+    /// ended.
+    const CAPTURED_STATES: [&str; 3] = [
+        r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":null,"memory":67108864}"#,
+        r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":{"Status":"healthy","FailingStreak":0,"Log":[{"Start":"2026-11-30T19:27:55.805090636+07:00","End":"2026-11-30T19:27:55.880308441+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:56.881563262+07:00","End":"2026-11-30T19:27:56.957678921+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:57.958218723+07:00","End":"2026-11-30T19:27:58.04817398+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:59.049204993+07:00","End":"2026-11-30T19:27:59.132232473+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:28:00.132851386+07:00","End":"2026-11-30T19:28:00.217407993+07:00","ExitCode":0,"Output":""}]},"memory":0}"#,
+        r#"{"status":"exited","restart_count":0,"exit_code":137,"oom_killed":true,"health":null,"memory":8388608}"#,
+    ];
+
+    #[test]
+    fn every_template_prints_the_keys_its_row_reads() {
+        docker_json::assert_template_keys::<StateRow>();
+        docker_json::assert_template_keys::<ExitEventRow>();
+    }
+
+    #[test]
+    fn reads_the_states_docker_prints() {
+        let [plain, healthy, oom] = CAPTURED_STATES.map(ContainerState::parse);
+
+        assert_eq!(
+            plain,
+            Some(ContainerState {
+                status: "running".to_owned(),
+                restart_count: 0,
+                exit_code: 0,
+                oom_killed: false,
+                health: NO_HEALTHCHECK.to_owned(),
+                memory_bytes: 67_108_864,
+            })
+        );
+        assert_eq!(healthy.expect("healthy").health, "healthy");
+        let oom = oom.expect("oom");
+        assert!(oom.has_exited() && oom.oom_killed);
+        assert_eq!((oom.exit_code, oom.memory_limit_mb()), (137, Some(8)));
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `ExitEventRow::template()` builds: a container that exited with 3, then
+    /// one the OOM killer ended. An `oom` event has no exit code.
+    const CAPTURED_EVENTS: &str = "{\"action\":\"die\",\"exit_code\":\"3\"}\n\
+        {\"action\":\"oom\",\"exit_code\":\"\"}\n\
+        {\"action\":\"die\",\"exit_code\":\"137\"}\n";
+
+    #[test]
+    fn reads_the_exit_events_docker_prints() {
+        assert_eq!(
+            ExitHistory::parse(CAPTURED_EVENTS),
+            ExitHistory {
+                exit_code: Some(137),
                 oom_killed: true,
             }
         );

@@ -729,15 +729,16 @@ impl ProcessRunner for CrashingAppRunner {
         } else if spec.program == "df" {
             stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 10000000 1000 9999000 1% /\n".to_owned();
         } else if spec.program == "docker" && first == "inspect" && self.healthy_app {
-            stdout = "running\t0\t0\tfalse\tnone\t268435456\n".to_owned();
+            stdout = r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":null,"memory":268435456}"#.to_owned();
         } else if spec.program == "docker" && first == "inspect" {
-            stdout = "restarting\t2\t3\tfalse\tnone\t268435456\n".to_owned();
+            stdout = r#"{"status":"restarting","restart_count":2,"exit_code":3,"oom_killed":false,"health":null,"memory":268435456}"#.to_owned();
         } else if spec.program == "docker" && first == "exec" && self.healthy_app {
+            // The readiness probe reads the app's raw reply from `nc` on stdout.
             return Ok(ProcessOutput {
                 success: true,
                 code: Some(0),
-                stdout: String::new(),
-                stderr: "  HTTP/1.1 200 OK\n".to_owned(),
+                stdout: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                stderr: String::new(),
             });
         } else if spec.program == "docker"
             && first == "logs"
