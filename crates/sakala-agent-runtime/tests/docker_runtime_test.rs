@@ -3205,7 +3205,7 @@ async fn repeated_redeploy_soak_keeps_runtime_artifacts_bounded() {
 #[tokio::test]
 async fn app_listening_on_the_wrong_port_fails_as_not_listening() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REFUSED_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3227,9 +3227,9 @@ async fn app_listening_on_the_wrong_port_fails_as_not_listening() {
 async fn app_that_starts_listening_late_passes_within_the_deadline() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[
-        (1, REFUSED_PROBE_STDERR),
-        (1, REFUSED_PROBE_STDERR),
-        (0, OK_PROBE_STDERR),
+        REFUSED_PROBE,
+        REFUSED_PROBE,
+        OK_PROBE,
     ]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
@@ -3247,7 +3247,7 @@ async fn app_that_starts_listening_late_passes_within_the_deadline() {
 #[tokio::test]
 async fn root_returning_404_passes_because_the_app_answers() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, NOT_FOUND_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[NOT_FOUND_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3266,7 +3266,7 @@ async fn a_vite_host_block_fails_the_deployment_instead_of_serving_403() {
     let temp = TempDir::new().expect("temp directory should be available");
     let runner = Arc::new(
         FakeRunner::new(true)
-            .with_probe_results(&[(1, FORBIDDEN_PROBE_STDERR)])
+            .with_probe_results(&[FORBIDDEN_PROBE])
             .with_host_check_reply(VITE_PREVIEW_HOST_BLOCK),
     );
     let reporter = Arc::new(RecordingReporter::default());
@@ -3302,7 +3302,7 @@ async fn a_403_that_is_not_a_host_block_still_counts_as_an_answer() {
         let temp = TempDir::new().expect("temp directory should be available");
         let runner = Arc::new(
             FakeRunner::new(true)
-                .with_probe_results(&[(1, FORBIDDEN_PROBE_STDERR)])
+                .with_probe_results(&[FORBIDDEN_PROBE])
                 .with_host_check_reply(reply),
         );
         let config = runtime_config(&temp);
@@ -3324,11 +3324,11 @@ async fn a_403_that_is_not_a_host_block_still_counts_as_an_answer() {
 
 #[tokio::test]
 async fn statuses_no_host_check_uses_skip_the_second_request() {
-    for stderr in [OK_PROBE_STDERR, NOT_FOUND_PROBE_STDERR] {
+    for result in [OK_PROBE, NOT_FOUND_PROBE] {
         let temp = TempDir::new().expect("temp directory should be available");
         let runner = Arc::new(
             FakeRunner::new(true)
-                .with_probe_results(&[(1, stderr)])
+                .with_probe_results(&[result])
                 .with_host_check_reply(VITE_PREVIEW_HOST_BLOCK),
         );
         let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
@@ -3341,15 +3341,14 @@ async fn statuses_no_host_check_uses_skip_the_second_request() {
         .await
         .expect("deployment completes");
 
-        assert_eq!(runner.count_commands(is_host_check), 0, "{stderr}");
+        assert_eq!(runner.count_commands(is_host_check), 0, "{result:?}");
     }
 }
 
 #[tokio::test]
 async fn root_returning_500_fails_as_unhealthy_with_the_last_status() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner =
-        Arc::new(FakeRunner::new(true).with_probe_results(&[(1, SERVER_ERROR_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[SERVER_ERROR_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let route = route_file(&config);
@@ -3373,7 +3372,7 @@ async fn root_returning_500_fails_as_unhealthy_with_the_last_status() {
 #[tokio::test]
 async fn redirect_is_judged_by_the_first_response_and_stays_on_the_app() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REDIRECT_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REDIRECT_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3386,20 +3385,23 @@ async fn redirect_is_judged_by_the_first_response_and_stays_on_the_app() {
         .iter()
         .find(|command| is_probe(command))
         .expect("probe");
-    let arguments = probe
-        .args
-        .iter()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
     let host = "sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000";
-    assert!(
-        arguments.contains(&format!("http_proxy=http://{host}")),
-        "proxy mode keeps every redirect on the app's connection: {arguments:?}"
+    // One raw request to the app: `nc` sends it and never follows the
+    // `Location`, so the router fetches nothing the app chose.
+    assert_eq!(
+        http_request_target(probe),
+        (host.to_owned(), host.to_owned())
     );
-    assert!(arguments.windows(2).any(|pair| pair == ["-Y", "on"]));
-    assert!(arguments.contains(&"--spider".to_owned()));
-    assert_eq!(arguments.last(), Some(&format!("http://{host}/")));
-    assert!(arguments.iter().any(|argument| argument == "sakala-caddy"));
+    assert!(
+        !string_arguments(probe)
+            .iter()
+            .any(|argument| argument == "wget")
+    );
+    assert!(
+        string_arguments(probe)
+            .iter()
+            .any(|argument| argument == "sakala-caddy")
+    );
 }
 
 #[tokio::test]
@@ -3594,7 +3596,7 @@ async fn running_app_killed_by_oom_that_never_answers_reports_out_of_memory() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_inspect_states(&["running\t0\t0\ttrue\tnone\t268435456\n"])
-            .with_probe_results(&[(1, REFUSED_PROBE_STDERR)]),
+            .with_probe_results(&[REFUSED_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3651,10 +3653,8 @@ async fn declared_healthcheck_is_honoured_before_probing() {
 #[tokio::test]
 async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(
-        127,
-        "OCI runtime exec failed: exec failed: unable to start container process: exec: \"wget\": executable file not found in $PATH\n",
-    )]));
+    // The script exits 127 when nc, getent, or timeout is missing.
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(127, "")]));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     let error = dispatch(
@@ -3666,7 +3666,10 @@ async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     .expect_err("readiness cannot be proven without the probe");
 
     assert_eq!(error.code(), "runtime_dependency_failed");
-    assert!(error.to_string().contains("wget"), "{error}");
+    assert!(
+        error.to_string().contains("nc, getent, or timeout"),
+        "{error}"
+    );
     assert_eq!(
         runner.count_commands(is_probe),
         1,
@@ -3674,8 +3677,7 @@ async fn a_router_that_cannot_probe_is_not_blamed_on_the_app() {
     );
 
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner =
-        Arc::new(FakeRunner::new(true).with_probe_results(&[(1, BAD_ADDRESS_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[BAD_ADDRESS_PROBE]));
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
     let error = dispatch(
@@ -3843,7 +3845,7 @@ async fn explicit_health_check_shares_the_http_readiness_semantics() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps(workload)
-            .with_probe_results(&[(1, SERVER_ERROR_PROBE_STDERR)]),
+            .with_probe_results(&[SERVER_ERROR_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3868,7 +3870,7 @@ async fn explicit_health_check_shares_the_http_readiness_semantics() {
     let runner = Arc::new(
         FakeRunner::new(true)
             .with_docker_ps(workload)
-            .with_probe_results(&[(1, NOT_FOUND_PROBE_STDERR)]),
+            .with_probe_results(&[NOT_FOUND_PROBE]),
     );
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone());
 
@@ -3889,8 +3891,8 @@ async fn explicit_health_check_shares_the_http_readiness_semantics() {
         .find(|command| is_probe(command))
         .expect("probe");
     assert_eq!(
-        probe.args.last().expect("url").to_string_lossy(),
-        "http://sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000/",
+        http_request_target(probe).1,
+        "sakala-app-ff66ed4a-4f1f21ef-730d-42d5-a46d-d965353cb993:3000",
         "the probe must use the name the route uses, not the container id"
     );
 }
@@ -4370,7 +4372,7 @@ async fn railpack_deployment_reports_analysis_before_the_build() {
 #[tokio::test]
 async fn a_failed_readiness_never_reports_that_routing_started() {
     let temp = TempDir::new().expect("temp directory should be available");
-    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[(1, REFUSED_PROBE_STDERR)]));
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner);
 
@@ -7229,15 +7231,33 @@ fn lifecycle_request() -> WorkloadLifecycleRequest {
 
 // `docker inspect` output: status, restarts, exit code, OOM flag, HEALTHCHECK, memory bytes.
 const RUNNING_STATE: &str = "running\t0\t0\tfalse\tnone\t268435456\n";
-// Captured from `wget` in caddy:2.11.3-alpine (BusyBox v1.37.0) against real servers.
-const OK_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.3:3000)\n  HTTP/1.1 200 OK\n  Content-Length: 4\n  \nremote file exists\n";
-const NOT_FOUND_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.4:3000)\n  HTTP/1.1 404 Not Found\nwget: server returned error: HTTP/1.1 404 Not Found\n";
-const SERVER_ERROR_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.5:3000)\n  HTTP/1.1 500 Internal Server Error\nwget: server returned error: HTTP/1.1 500 Internal Server Error\n";
-const FORBIDDEN_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.4:3000)\n  HTTP/1.1 403 Forbidden\nwget: server returned error: HTTP/1.1 403 Forbidden\n";
+// Exit code and stdout of the readiness request script, captured with `nc` in
+// caddy:2.11.9-alpine (BusyBox v1.37.0) against real servers.
+const OK_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok\r\n",
+);
+const NOT_FOUND_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+);
+const SERVER_ERROR_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+);
+const FORBIDDEN_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+);
 const VITE_PREVIEW_HOST_BLOCK: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked request. This host (\"portfolio.sakala.app\") is not allowed.\nTo allow this host, add \"portfolio.sakala.app\" to `preview.allowedHosts` in vite.config.js.";
-const REFUSED_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.3:3000)\nwget: can't connect to remote host (172.25.0.3): Connection refused\n";
-const REDIRECT_PROBE_STDERR: &str = "Connecting to app:3000 (172.25.0.9:3000)\n  HTTP/1.1 302 Found\n  Location: http://outside.invalid/x\n  HTTP/1.1 302 Found\n  Location: http://outside.invalid/x\nwget: too many redirections\n";
-const BAD_ADDRESS_PROBE_STDERR: &str = "wget: bad address 'app:3000'\n";
+/// Refused, unreachable, or silent: the script exits 4 with nothing on stdout.
+const REFUSED_PROBE: (i32, &str) = (4, "");
+const REDIRECT_PROBE: (i32, &str) = (
+    0,
+    "HTTP/1.1 302 Found\r\nLocation: http://outside.invalid/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+);
+/// `getent` cannot resolve the workload: exit 3.
+const BAD_ADDRESS_PROBE: (i32, &str) = (3, "");
 
 fn is_sandbox(spec: &CommandSpec) -> bool {
     spec.program == "docker"
@@ -7295,20 +7315,40 @@ fn is_release_removal(spec: &CommandSpec) -> bool {
             ]
 }
 
-fn is_probe(spec: &CommandSpec) -> bool {
-    spec.program == "docker"
-        && spec.args.first().is_some_and(|argument| argument == "exec")
-        && spec.args.iter().any(|argument| argument == "wget")
-        && !spec.args.iter().any(|argument| argument == "--help")
+/// The request script of the readiness probe and the host check. Its
+/// arguments after the script are `sh`, `Host`, `Accept`, workload, port,
+/// seconds, and reply bytes.
+fn http_request_accept(spec: &CommandSpec) -> Option<String> {
+    let args = string_arguments(spec);
+    let script = args
+        .iter()
+        .position(|argument| argument.contains("| timeout \"$5\" nc"))?;
+    (spec.program == "docker" && args.first().is_some_and(|argument| argument == "exec"))
+        .then(|| args.get(script + 3).cloned())
+        .flatten()
 }
 
+/// `Host` header, then `workload:port`, of one request of the script.
+fn http_request_target(spec: &CommandSpec) -> (String, String) {
+    let args = string_arguments(spec);
+    let script = args
+        .iter()
+        .position(|argument| argument.contains("| timeout \"$5\" nc"))
+        .expect("request script");
+    (
+        args[script + 2].clone(),
+        format!("{}:{}", args[script + 4], args[script + 5]),
+    )
+}
+
+/// The readiness probe sends `Accept: */*`, as `wget` did.
+fn is_probe(spec: &CommandSpec) -> bool {
+    http_request_accept(spec).is_some_and(|accept| accept == "*/*")
+}
+
+/// The host check asks for HTML with the visitors' `Host`.
 fn is_host_check(spec: &CommandSpec) -> bool {
-    spec.program == "docker"
-        && spec.args.first().is_some_and(|argument| argument == "exec")
-        && spec
-            .args
-            .iter()
-            .any(|argument| argument.to_string_lossy().contains("| nc -w"))
+    http_request_accept(spec).is_some_and(|accept| accept.starts_with("text/html"))
 }
 
 fn is_app_logs(spec: &CommandSpec) -> bool {
@@ -7801,16 +7841,16 @@ impl FakeRunner {
         self
     }
 
-    /// `wget` results, in order, as exit code and stderr. The last one repeats.
     fn with_host_check_reply(mut self, reply: &str) -> Self {
         self.host_check_reply = Some(reply.to_owned());
         self
     }
 
+    /// Probe results, in order, as exit code and stdout. The last one repeats.
     fn with_probe_results(self, results: &[(i32, &str)]) -> Self {
         *self.probe_results.lock().expect("probe lock") = results
             .iter()
-            .map(|(code, stderr)| (*code, (*stderr).to_owned()))
+            .map(|(code, stdout)| (*code, (*stdout).to_owned()))
             .collect();
         self
     }
@@ -8282,7 +8322,7 @@ impl ProcessRunner for FakeRunner {
             });
         }
         if is_probe(spec) {
-            let (code, stderr) = {
+            let (code, stdout) = {
                 let mut results = self.probe_results.lock().expect("probe lock");
                 if results.len() > 1 {
                     results.pop_front().expect("probe result")
@@ -8290,14 +8330,14 @@ impl ProcessRunner for FakeRunner {
                     results
                         .front()
                         .cloned()
-                        .unwrap_or((0, OK_PROBE_STDERR.to_owned()))
+                        .unwrap_or((OK_PROBE.0, OK_PROBE.1.to_owned()))
                 }
             };
             return Ok(ProcessOutput {
                 success: code == 0,
                 code: Some(code),
-                stdout: String::new(),
-                stderr,
+                stdout,
+                stderr: String::new(),
             });
         }
         if let Some(delay) = self.validate_delay
@@ -8765,20 +8805,10 @@ async fn three_replicas_start_labelled_containers_behind_one_balanced_route() {
         .expect("command lock")
         .iter()
         .filter(|command| is_probe(command))
-        .map(|command| {
-            command
-                .args
-                .last()
-                .expect("url")
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|command| http_request_target(command).1)
         .collect::<Vec<_>>();
     for name in replica_names(3) {
-        assert!(
-            probes.contains(&format!("http://{name}:3000/")),
-            "{probes:?}"
-        );
+        assert!(probes.contains(&format!("{name}:3000")), "{probes:?}");
     }
     assert_eq!(
         fs::read_to_string(route_file(&config)).expect("route"),
@@ -8908,10 +8938,7 @@ async fn capacity_counts_every_new_replica_but_not_the_ones_they_replace() {
 async fn one_replica_failing_readiness_fails_the_deploy_and_keeps_the_old_route() {
     let temp = TempDir::new().expect("temp directory should be available");
     // The first replica answers; the second never does.
-    let runner = Arc::new(
-        FakeRunner::new(true)
-            .with_probe_results(&[(0, OK_PROBE_STDERR), (1, REFUSED_PROBE_STDERR)]),
-    );
+    let runner = Arc::new(FakeRunner::new(true).with_probe_results(&[OK_PROBE, REFUSED_PROBE]));
     let reporter = Arc::new(RecordingReporter::default());
     let config = runtime_config(&temp);
     let previous = format!(

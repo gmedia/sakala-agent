@@ -1733,6 +1733,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "globset",
+ "httparse",
  "ipnet",
  "nix",
  "oci-spec",

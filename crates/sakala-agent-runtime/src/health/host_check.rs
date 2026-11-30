@@ -9,13 +9,14 @@
 
 use std::fmt;
 
-use crate::CommandSpec;
+use crate::{
+    CommandSpec,
+    health::http_request::{self, MAX_REPLY_BYTES},
+};
 
 /// Statuses that the frameworks below use for a refused host. Only these pay for
 /// the second request.
 pub(crate) const HOST_CHECK_STATUSES: [u16; 2] = [400, 403];
-/// Enough for the status line, headers, and the start of any of the bodies below.
-pub(crate) const MAX_REPLY_BYTES: usize = 4096;
 const VITE_STATUS: u16 = 403;
 const DJANGO_STATUS: u16 = 400;
 /// Vite 6 and later (`packages/vite/src/node/server/middlewares/hostCheck.ts`),
@@ -31,11 +32,8 @@ const VITE_SERVER_SETTING: &str = "server.allowedHosts";
 /// that names no cause, so it is not recognised.
 const DJANGO_INVALID_HOST: &str = "Invalid HTTP_HOST header";
 const DJANGO_ALLOWED_HOSTS: &str = "ALLOWED_HOSTS";
-/// Sends one request with the visitors' `Host` and prints at most
-/// `MAX_REPLY_BYTES` of the reply. BusyBox `wget` prints no body for a 4xx, so
-/// this uses BusyBox `nc` from the same router image. The values arrive as
-/// positional parameters, never as part of the script.
-const REQUEST_SCRIPT: &str = "printf 'GET / HTTP/1.1\\r\\nHost: %s\\r\\nUser-Agent: sakala-agent-readiness\\r\\nAccept: text/html,*/*\\r\\nConnection: close\\r\\n\\r\\n' \"$1\" | nc -w \"$4\" \"$2\" \"$3\" | head -c \"$5\"";
+/// `Accept` of the second request, so a framework shows its HTML error page.
+const HOST_CHECK_ACCEPT: &str = "text/html,*/*";
 
 /// A framework setting that refuses the project's domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,18 +79,14 @@ pub(crate) fn request_command(
     host: &str,
     read_seconds: u64,
 ) -> CommandSpec {
-    CommandSpec::new("docker")
-        .arg("exec")
-        .arg(router_container)
-        .arg("sh")
-        .arg("-c")
-        .arg(REQUEST_SCRIPT)
-        .arg("sh")
-        .arg(host)
-        .arg(container)
-        .arg(port.to_string())
-        .arg(read_seconds.to_string())
-        .arg(MAX_REPLY_BYTES.to_string())
+    http_request::command(
+        router_container,
+        container,
+        port,
+        host,
+        HOST_CHECK_ACCEPT,
+        read_seconds,
+    )
 }
 
 /// Which host check refused the request, judged from the raw reply. Anything
@@ -101,7 +95,7 @@ pub(crate) fn request_command(
 /// nothing from it reaches a message.
 pub(crate) fn refused_by(reply: &str) -> Option<HostCheck> {
     let reply = &reply[..floor_char_boundary(reply, MAX_REPLY_BYTES)];
-    let status = status_of(reply)?;
+    let status = http_request::status(reply)?;
     if status == VITE_STATUS && reply.contains(VITE_BLOCKED) && reply.contains(VITE_NOT_ALLOWED) {
         if reply.contains(VITE_PREVIEW_SETTING) {
             return Some(HostCheck::VitePreview);
@@ -120,13 +114,6 @@ pub(crate) fn refused_by(reply: &str) -> Option<HostCheck> {
         return Some(HostCheck::Django);
     }
     None
-}
-
-/// The status of an `HTTP/1.x 403 Forbidden` status line.
-fn status_of(reply: &str) -> Option<u16> {
-    let mut words = reply.lines().next()?.split_whitespace();
-    words.next()?.strip_prefix("HTTP/")?;
-    words.next()?.parse().ok()
 }
 
 fn floor_char_boundary(text: &str, index: usize) -> usize {
@@ -208,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_reaches_the_script_only_as_a_parameter() {
+    fn the_host_and_html_accept_reach_the_request_as_parameters() {
         let command = request_command("sakala-caddy", "sakala-app-1", 3000, "a.sakala.app", 5);
         let arguments = command
             .args
@@ -216,13 +203,15 @@ mod tests {
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(
-            arguments[..5],
-            ["exec", "sakala-caddy", "sh", "-c", REQUEST_SCRIPT]
+            arguments[6..],
+            [
+                "a.sakala.app",
+                "text/html,*/*",
+                "sakala-app-1",
+                "3000",
+                "5",
+                "4096"
+            ]
         );
-        assert_eq!(
-            arguments[5..],
-            ["sh", "a.sakala.app", "sakala-app-1", "3000", "5", "4096"]
-        );
-        assert!(!REQUEST_SCRIPT.contains("a.sakala.app"));
     }
 }

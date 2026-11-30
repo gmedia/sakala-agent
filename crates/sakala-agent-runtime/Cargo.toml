@@ -30,6 +30,7 @@ url = "2.5.8"
 uuid.workspace = true
 yaml-rust2 = { version = "0.13.0", default-features = false }
 ipnet = { version = "2.12.2", features = ["serde"] }
+httparse = "1.10.1"
 
 [lints]
 workspace = true
