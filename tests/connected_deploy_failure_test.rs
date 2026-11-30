@@ -733,11 +733,12 @@ impl ProcessRunner for CrashingAppRunner {
         } else if spec.program == "docker" && first == "inspect" {
             stdout = r#"{"status":"restarting","restart_count":2,"exit_code":3,"oom_killed":false,"health":null,"memory":268435456}"#.to_owned();
         } else if spec.program == "docker" && first == "exec" && self.healthy_app {
+            // The readiness probe reads the app's raw reply from `nc` on stdout.
             return Ok(ProcessOutput {
                 success: true,
                 code: Some(0),
-                stdout: String::new(),
-                stderr: "  HTTP/1.1 200 OK\n".to_owned(),
+                stdout: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                stderr: String::new(),
             });
         } else if spec.program == "docker"
             && first == "logs"
