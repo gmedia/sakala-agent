@@ -22,13 +22,15 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use serde::Deserialize;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
     RuntimeError,
     builders::image_labels::{DEPLOYMENT_ID_LABEL, PROJECT_ID_LABEL},
-    containers::OneOffRole,
+    containers::{OneOffRole, docker::ROLE_LABEL_KEY},
+    docker_json::{self, DockerRow, Go},
 };
 
 /// Tag, in the project's repository, of the image the last successful
@@ -53,14 +55,45 @@ pub fn previous_image_reference(project_id: Uuid) -> String {
 
 /// `docker image ls --no-trunc` prints one row per tag, and `<none>` for a
 /// dangling image.
-pub(crate) const IMAGE_LIST_FORMAT: &str = "{{.ID}}\t{{.Repository}}\t{{.Tag}}";
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ImageListRow {
+    id: String,
+    repository: String,
+    tag: String,
+}
+
+impl DockerRow for ImageListRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".ID")),
+        ("repository", Go::Path(".Repository")),
+        ("tag", Go::Path(".Tag")),
+    ];
+}
+
 /// `docker image ls` has no field for labels, so they come from inspect: the
-/// whole config as JSON, last on the line, since JSON escapes tabs and
-/// newlines. Not `.Config.Labels`: when one `docker image inspect` names
+/// whole config. Not `.Config.Labels`: when one `docker image inspect` names
 /// several images, Docker 29.10 fails the whole command with `map has no entry
 /// for key "Labels"` for an image without any label, such as a Railpack image
 /// of an earlier Agent, whether the field is read with `index` or `json`.
-pub(crate) const IMAGE_INSPECT_FORMAT: &str = "{{.Id}}\t{{.Created}}\t{{.Size}}\t{{json .Config}}";
+#[derive(Deserialize)]
+pub(crate) struct ImageInspectRow {
+    id: String,
+    created: String,
+    #[serde(default)]
+    size: Option<u64>,
+    /// Read on its own, so an unreadable config keeps its own message.
+    config: serde_json::Value,
+}
+
+impl DockerRow for ImageInspectRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".Id")),
+        ("created", Go::Path(".Created")),
+        ("size", Go::Path(".Size")),
+        ("config", Go::Path(".Config")),
+    ];
+}
 /// Every label of one image as a JSON object, or `null` when it has none. JSON,
 /// because a label value may hold a tab or a newline.
 pub(crate) const IMAGE_LABELS_FORMAT: &str = "{{json .Config.Labels}}";
@@ -68,9 +101,20 @@ pub(crate) const IMAGE_LABELS_FORMAT: &str = "{{json .Config.Labels}}";
 /// node has no image under.
 pub(crate) const NO_SUCH_IMAGE: &str = "no such image";
 /// The image ID a container runs, whatever tag it was started with, and the
-/// project the container belongs to. A missing label prints `<no value>`.
-pub(crate) const CONTAINER_IMAGE_FORMAT: &str =
-    "{{.Image}}\t{{index .Config.Labels \"dev.sakala.project-id\"}}";
+/// project the container belongs to, `""` without the label.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ContainerImageRow {
+    image: String,
+    project_id: String,
+}
+
+impl DockerRow for ContainerImageRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("image", Go::Path(".Image")),
+        ("project_id", Go::config_label(PROJECT_ID_LABEL)),
+    ];
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListedImage {
@@ -110,27 +154,30 @@ pub(crate) struct ContainerUsage {
     pub projects: HashSet<Uuid>,
 }
 
+/// Reads the [`ContainerImageRow`] lines. A line that is not such a row
+/// holds on to nothing.
 pub(crate) fn parse_container_usage(stdout: &str) -> ContainerUsage {
     let mut usage = ContainerUsage::default();
-    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
-        let mut fields = line.split('\t').map(str::trim);
-        if let Some(image) = fields.next().filter(|image| !image.is_empty()) {
+    for row in docker_json::rows::<ContainerImageRow>(stdout).filter_map(Result::ok) {
+        let image = row.image.trim();
+        if !image.is_empty() {
             usage.images.insert(image.to_owned());
         }
-        if let Some(project) = fields.next().and_then(|value| Uuid::parse_str(value).ok()) {
+        if let Ok(project) = Uuid::parse_str(row.project_id.trim()) {
             usage.projects.insert(project);
         }
     }
     usage
 }
 
+/// Reads the [`ImageListRow`] lines. A line that is not such a row is skipped
+/// like one without an ID.
 pub(crate) fn parse_image_list(stdout: &str) -> Vec<ListedImage> {
     let mut images: Vec<ListedImage> = Vec::new();
-    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
-        let mut fields = line.split('\t');
-        let id = fields.next().unwrap_or_default().trim().to_owned();
-        let repository = fields.next().unwrap_or_default().trim();
-        let tag = fields.next().unwrap_or_default().trim();
+    for row in docker_json::rows::<ImageListRow>(stdout).filter_map(Result::ok) {
+        let id = row.id.trim().to_owned();
+        let repository = row.repository.trim();
+        let tag = row.tag.trim();
         if id.is_empty() {
             continue;
         }
@@ -161,13 +208,15 @@ pub(crate) fn parse_image_labels(stdout: &str) -> Result<BTreeMap<String, String
 
 /// The labels in what `{{json .Config}}` prints. An image without labels has
 /// no `Labels` key, or `null`.
-fn parse_config_labels(config: &str) -> Result<BTreeMap<String, String>, RuntimeError> {
-    #[derive(serde::Deserialize)]
+fn parse_config_labels(
+    config: serde_json::Value,
+) -> Result<BTreeMap<String, String>, RuntimeError> {
+    #[derive(Deserialize)]
     struct Config {
         #[serde(rename = "Labels", default)]
         labels: Option<BTreeMap<String, String>>,
     }
-    serde_json::from_str::<Config>(config)
+    serde_json::from_value::<Config>(config)
         .map(|config| config.labels.unwrap_or_default())
         .map_err(|error| {
             RuntimeError::Container(format!(
@@ -176,35 +225,34 @@ fn parse_config_labels(config: &str) -> Result<BTreeMap<String, String>, Runtime
         })
 }
 
+/// Reads the [`ImageInspectRow`] lines. Any line that is not such a row
+/// fails the whole inspection.
 pub(crate) fn parse_image_inspect(stdout: &str) -> Result<Vec<InspectedImage>, RuntimeError> {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let fields = line.splitn(4, '\t').map(str::trim).collect::<Vec<_>>();
-            let [id, created, size, config] = fields[..] else {
-                return Err(RuntimeError::Container(
+    docker_json::rows::<ImageInspectRow>(stdout)
+        .map(|row| {
+            let row = row.map_err(|_| {
+                RuntimeError::Container(
                     "docker image inspect returned an unknown format".to_owned(),
-                ));
-            };
-            let created = OffsetDateTime::parse(created, &Rfc3339).map_err(|error| {
+                )
+            })?;
+            let created = OffsetDateTime::parse(row.created.trim(), &Rfc3339).map_err(|error| {
                 RuntimeError::Container(format!(
                     "Docker returned an invalid image creation timestamp: {error}"
                 ))
             })?;
-            let labels = parse_config_labels(config)?;
+            let labels = parse_config_labels(row.config)?;
             let uuid = |key: &str| {
                 labels
                     .get(key)
                     .and_then(|value| Uuid::parse_str(value).ok())
             };
             Ok(InspectedImage {
-                id: id.to_owned(),
+                id: row.id.trim().to_owned(),
                 project_id: uuid(PROJECT_ID_LABEL),
                 unlabelled: !labels.contains_key(PROJECT_ID_LABEL),
                 deployment_id: uuid(DEPLOYMENT_ID_LABEL),
                 created,
-                size_bytes: size.parse().unwrap_or(0),
+                size_bytes: row.size.unwrap_or(0),
             })
         })
         .collect()
@@ -378,40 +426,50 @@ pub(crate) struct ProjectContainer {
 }
 
 /// `docker container inspect` of every container of a project, for
-/// [`parse_project_containers`]. The one-off role comes last, empty for a
-/// workload.
-pub(crate) const PROJECT_CONTAINER_FORMAT: &str = "{{.Name}}\t{{.Image}}\t{{.State.Running}}\t{{.Created}}\t{{index .Config.Labels \"dev.sakala.role\"}}";
+/// [`parse_project_containers`]. The one-off role is empty for a workload.
+#[derive(Deserialize)]
+pub(crate) struct ProjectContainerRow {
+    name: String,
+    image: String,
+    running: bool,
+    created: String,
+    #[serde(default)]
+    role: String,
+}
 
+impl DockerRow for ProjectContainerRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("name", Go::Path(".Name")),
+        ("image", Go::Path(".Image")),
+        ("running", Go::Path(".State.Running")),
+        ("created", Go::Path(".Created")),
+        ("role", Go::config_label(ROLE_LABEL_KEY)),
+    ];
+}
+
+/// Reads the [`ProjectContainerRow`] lines. Any line that is not such a row
+/// fails the whole inspection.
 pub(crate) fn parse_project_containers(
     stdout: &str,
 ) -> Result<Vec<ProjectContainer>, RuntimeError> {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let fields = line.split('\t').map(str::trim).collect::<Vec<_>>();
-            let (name, image, running, created, role) = match fields[..] {
-                [name, image, running, created] => (name, image, running, created, None),
-                [name, image, running, created, role] => {
-                    (name, image, running, created, Some(role))
-                }
-                _ => {
-                    return Err(RuntimeError::Container(
-                        "docker container inspect returned an unknown format".to_owned(),
-                    ));
-                }
-            };
-            let created = OffsetDateTime::parse(created, &Rfc3339).map_err(|error| {
+    docker_json::rows::<ProjectContainerRow>(stdout)
+        .map(|row| {
+            let row = row.map_err(|_| {
+                RuntimeError::Container(
+                    "docker container inspect returned an unknown format".to_owned(),
+                )
+            })?;
+            let created = OffsetDateTime::parse(row.created.trim(), &Rfc3339).map_err(|error| {
                 RuntimeError::Container(format!(
                     "Docker returned an invalid container creation timestamp: {error}"
                 ))
             })?;
             Ok(ProjectContainer {
-                name: name.trim_start_matches('/').to_owned(),
-                image: image.to_owned(),
-                running: running == "true",
+                name: row.name.trim().trim_start_matches('/').to_owned(),
+                image: row.image.trim().to_owned(),
+                running: row.running,
                 created,
-                one_off: OneOffRole::is_labelled(role),
+                one_off: OneOffRole::is_labelled(Some(&row.role)),
             })
         })
         .collect()
@@ -527,6 +585,21 @@ mod tests {
         OffsetDateTime::parse(timestamp, &Rfc3339).expect("timestamp")
     }
 
+    /// One JSON row per line, as the templates of this module print them.
+    fn lines(rows: &[serde_json::Value]) -> String {
+        rows.iter().map(|row| format!("{row}\n")).collect()
+    }
+
+    /// An [`ImageInspectRow`] line.
+    fn inspect_row(
+        id: &str,
+        created: &str,
+        size: u64,
+        config: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({"id": id, "created": created, "size": size, "config": config})
+    }
+
     #[test]
     fn reads_image_labels_including_none_at_all() {
         let labels = parse_image_labels(
@@ -539,15 +612,29 @@ mod tests {
         assert!(parse_image_labels("<no value>").is_err());
     }
 
-    /// Captured from Docker 29.9.3 (containerd image store) with the formats above.
+    /// The values Docker 29.9.3 (containerd image store) printed with the
+    /// earlier tab-separated formats, as the JSON rows of this module.
     #[test]
     fn parses_what_docker_prints() {
-        let listed = parse_image_list(
-            "sha256:f03e71043c3b79a782101af9f6721ea5c8a5d13c4cd6000a16149f975471536d\tsakala-agentfix/gc\tnolabel\n\
-             sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df\tsakala/project-11111111-1111-4111-8111-111111111111\t0123456789ab-22222222\n\
-             sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df\tsakala/project-11111111-1111-4111-8111-111111111111\tother\n\
-             sha256:aa\t<none>\t<none>\n",
-        );
+        let row = |id: &str, repository: &str, tag: &str| serde_json::json!({"id": id, "repository": repository, "tag": tag});
+        let listed = parse_image_list(&lines(&[
+            row(
+                "sha256:f03e71043c3b79a782101af9f6721ea5c8a5d13c4cd6000a16149f975471536d",
+                "sakala-agentfix/gc",
+                "nolabel",
+            ),
+            row(
+                "sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df",
+                "sakala/project-11111111-1111-4111-8111-111111111111",
+                "0123456789ab-22222222",
+            ),
+            row(
+                "sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df",
+                "sakala/project-11111111-1111-4111-8111-111111111111",
+                "other",
+            ),
+            row("sha256:aa", "<none>", "<none>"),
+        ]));
         assert_eq!(listed.len(), 3);
         assert_eq!(listed[1].references.len(), 2);
         assert!(listed[2].references.is_empty());
@@ -555,11 +642,30 @@ mod tests {
         // Shaped like what Docker 29.10 (containerd image store) prints for
         // one command naming three images: a Sakala image, an image with only
         // other labels, and one without any label at all.
-        let inspected = parse_image_inspect(
-            "sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df\t2026-11-11T07:06:15.079750824+07:00\t243473312\t{\"Cmd\":[\"sh\"],\"Labels\":{\"dev.sakala.deployment-id\":\"22222222-2222-4222-8222-222222222222\",\"dev.sakala.managed\":\"true\",\"dev.sakala.project-id\":\"11111111-1111-4111-8111-111111111111\"}}\n\
-             sha256:86deaf5e3d3408a6ccec08fbb79989783dd26e206ae10bcf78a801dc8c9ab794\t2026-05-12T21:45:14.04652884Z\t88649265\t{\"Env\":[\"A=b\\tc\"],\"Labels\":{\"org.opencontainers.image.title\":\"Caddy\"}}\n\
-             sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec\t2024-09-26T21:31:42Z\t6767335\t{\"Cmd\":[\"sh\"],\"Env\":[\"PATH=/bin\"]}\n",
-        )
+        let inspected = parse_image_inspect(&lines(&[
+            inspect_row(
+                "sha256:09828b7b816011b44621fb15f0d96a8d9df465225684dc33059a5a9ba87691df",
+                "2026-11-11T07:06:15.079750824+07:00",
+                243_473_312,
+                serde_json::json!({"Cmd": ["sh"], "Labels": {
+                    "dev.sakala.deployment-id": "22222222-2222-4222-8222-222222222222",
+                    "dev.sakala.managed": "true",
+                    "dev.sakala.project-id": "11111111-1111-4111-8111-111111111111",
+                }}),
+            ),
+            inspect_row(
+                "sha256:86deaf5e3d3408a6ccec08fbb79989783dd26e206ae10bcf78a801dc8c9ab794",
+                "2026-05-12T21:45:14.04652884Z",
+                88_649_265,
+                serde_json::json!({"Env": ["A=b\tc"], "Labels": {"org.opencontainers.image.title": "Caddy"}}),
+            ),
+            inspect_row(
+                "sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
+                "2024-09-26T21:31:42Z",
+                6_767_335,
+                serde_json::json!({"Cmd": ["sh"], "Env": ["PATH=/bin"]}),
+            ),
+        ]))
         .expect("inspect output");
         assert_eq!(
             inspected[0].project_id,
@@ -576,8 +682,105 @@ mod tests {
             .map(|image| (image.project_id.is_some(), image.unlabelled))
             .collect::<Vec<_>>();
         assert_eq!(unlabelled, [(true, false), (false, true), (false, true)]);
-        assert!(parse_image_inspect("sha256:x\tonly-two-fields\n").is_err());
-        assert!(parse_image_inspect("sha256:x\t2026-01-01T00:00:00Z\t1\t<no value>\n").is_err());
+        assert!(parse_image_inspect(r#"{"id":"sha256:x","created":"only-two-fields"}"#).is_err());
+        assert!(
+            parse_image_inspect(
+                r#"{"id":"sha256:x","created":"2026-01-01T00:00:00Z","size":1,"config":null}"#
+            )
+            .is_err()
+        );
+        assert!(parse_image_inspect("sha256:x\t2026-01-01T00:00:00Z\t1\t{}\n").is_err());
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the templates this
+    /// module builds: a committed Sakala-labelled image and `caddy:2-alpine`.
+    const CAPTURED_IMAGE_LIST: &str = "{\"id\":\"sha256:244237a4d8bfc58326ca7a7aa3fea13d234333f76975d280b5a4e56df52b786c\",\"repository\":\"sakala-fixture/project-ff66ed4a-6303-4be6-8ef4-63c28b112680\",\"tag\":\"fixture-tag\"}\n\
+        {\"id\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"repository\":\"caddy\",\"tag\":\"2-alpine\"}\n";
+    const CAPTURED_IMAGE_INSPECT: [&str; 2] = [
+        r#"{"id":"sha256:244237a4d8bfc58326ca7a7aa3fea13d234333f76975d280b5a4e56df52b786c","created":"2026-11-30T19:27:57.912359484+07:00","size":91673744,"config":{"Cmd":["300"],"Entrypoint":["sleep"],"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","CADDY_VERSION=v2.11.9","XDG_CONFIG_HOME=/config","XDG_DATA_HOME=/data"],"ExposedPorts":{"2019/tcp":{},"443/tcp":{},"443/udp":{},"80/tcp":{}},"Labels":{"dev.sakala.command-id":"b3c8cb55-3bc8-4725-a004-e69d9917d40b","dev.sakala.deployment-id":"4f1f21ef-730d-42d5-a46d-d965353cb993","dev.sakala.domain":"portfolio.run.sakala.localhost","dev.sakala.log-max-batch-lines":"20","dev.sakala.log-max-line-length":"1024","dev.sakala.log-max-total-bytes":"65536","dev.sakala.managed":"true","dev.sakala.port":"3000","dev.sakala.project-id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","dev.sakala.replica":"1","dev.sakala.replicas":"3","org.opencontainers.image.description":"a powerful, enterprise-ready, open source web server with automatic HTTPS written in Go","org.opencontainers.image.documentation":"https://caddyserver.com/docs","org.opencontainers.image.licenses":"Apache-2.0","org.opencontainers.image.source":"https://github.com/caddyserver/caddy-docker","org.opencontainers.image.title":"Caddy","org.opencontainers.image.url":"https://caddyserver.com","org.opencontainers.image.vendor":"Light Code Labs","org.opencontainers.image.version":"v2.11.9"},"WorkingDir":"/srv"}}"#,
+        r#"{"id":"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0","created":"2026-11-05T19:37:08.620385055Z","size":91673747,"config":{"Cmd":["caddy","run","--config","/etc/caddy/Caddyfile","--adapter","caddyfile"],"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","CADDY_VERSION=v2.11.9","XDG_CONFIG_HOME=/config","XDG_DATA_HOME=/data"],"ExposedPorts":{"2019/tcp":{},"443/tcp":{},"443/udp":{},"80/tcp":{}},"Labels":{"org.opencontainers.image.description":"a powerful, enterprise-ready, open source web server with automatic HTTPS written in Go","org.opencontainers.image.documentation":"https://caddyserver.com/docs","org.opencontainers.image.licenses":"Apache-2.0","org.opencontainers.image.source":"https://github.com/caddyserver/caddy-docker","org.opencontainers.image.title":"Caddy","org.opencontainers.image.url":"https://caddyserver.com","org.opencontainers.image.vendor":"Light Code Labs","org.opencontainers.image.version":"v2.11.9"},"WorkingDir":"/srv"}}"#,
+    ];
+
+    #[test]
+    fn every_template_prints_the_keys_its_row_reads() {
+        docker_json::assert_template_keys::<ImageListRow>();
+        docker_json::assert_template_keys::<ImageInspectRow>();
+        docker_json::assert_template_keys::<ContainerImageRow>();
+        docker_json::assert_template_keys::<ProjectContainerRow>();
+    }
+
+    #[test]
+    fn reads_the_images_docker_prints() {
+        let listed = parse_image_list(CAPTURED_IMAGE_LIST);
+        assert_eq!(
+            listed[0].references,
+            ["sakala-fixture/project-ff66ed4a-6303-4be6-8ef4-63c28b112680:fixture-tag"]
+        );
+        assert_eq!(listed[1].references, ["caddy:2-alpine"]);
+
+        let inspected =
+            parse_image_inspect(&CAPTURED_IMAGE_INSPECT.join("\n")).expect("inspect output");
+        assert_eq!(
+            inspected[0].project_id,
+            Uuid::parse_str("ff66ed4a-6303-4be6-8ef4-63c28b112680").ok()
+        );
+        assert_eq!(
+            inspected[0].deployment_id,
+            Uuid::parse_str("4f1f21ef-730d-42d5-a46d-d965353cb993").ok()
+        );
+        assert_eq!(inspected[0].created, at("2026-11-30T12:27:57.912359484Z"));
+        assert_eq!(inspected[0].size_bytes, 91_673_744);
+        assert_eq!(
+            (inspected[1].project_id, inspected[1].unlabelled),
+            (None, true)
+        );
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the templates this
+    /// module builds: a container with a project label, one without, a job,
+    /// and a stopped container.
+    const CAPTURED_CONTAINER_IMAGES: &str = "{\"image\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"project_id\":\"ff66ed4a-6303-4be6-8ef4-63c28b112680\"}\n\
+        {\"image\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"project_id\":\"\"}\n";
+    const CAPTURED_PROJECT_CONTAINERS: &str = "{\"name\":\"/sakala-fixture-web\",\"image\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"running\":true,\"created\":\"2026-11-30T12:27:37.810705632Z\",\"role\":\"\"}\n\
+        {\"name\":\"/sakala-fixture-job\",\"image\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"running\":true,\"created\":\"2026-11-30T12:27:39.797633267Z\",\"role\":\"job\"}\n\
+        {\"name\":\"/sakala-fixture-oom\",\"image\":\"sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\",\"running\":false,\"created\":\"2026-11-30T12:27:45.679656207Z\",\"role\":\"\"}\n";
+
+    #[test]
+    fn reads_the_containers_docker_prints() {
+        let usage = parse_container_usage(CAPTURED_CONTAINER_IMAGES);
+        assert_eq!(
+            usage,
+            ContainerUsage {
+                images: HashSet::from([
+                    "sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+                        .to_owned()
+                ]),
+                projects: HashSet::from([
+                    Uuid::parse_str("ff66ed4a-6303-4be6-8ef4-63c28b112680").expect("uuid")
+                ]),
+            }
+        );
+
+        let containers = parse_project_containers(CAPTURED_PROJECT_CONTAINERS).expect("containers");
+        let read = containers
+            .iter()
+            .map(|container| {
+                (
+                    container.name.as_str(),
+                    container.running,
+                    container.one_off,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                ("sakala-fixture-web", true, false),
+                ("sakala-fixture-job", true, true),
+                ("sakala-fixture-oom", false, false),
+            ]
+        );
+        assert_eq!(containers[0].created, at("2026-11-30T12:27:37.810705632Z"));
     }
 
     fn image(id: &str, project: &str, created: &str) -> InspectedImage {
@@ -629,7 +832,13 @@ mod tests {
     #[test]
     fn reads_the_image_and_project_of_every_container() {
         let usage = parse_container_usage(&format!(
-            "sha256:a\t{PROJECT}\nsha256:b\t<no value>\nsha256:c\t\nsha256:d\n\n"
+            "{}\n\nnot a row\n",
+            lines(&[
+                serde_json::json!({"image": "sha256:a", "project_id": PROJECT}),
+                serde_json::json!({"image": "sha256:b", "project_id": "not-a-uuid"}),
+                serde_json::json!({"image": "sha256:c", "project_id": ""}),
+                serde_json::json!({"image": "sha256:d"}),
+            ])
         ));
         assert_eq!(usage.images.len(), 4);
         assert_eq!(
@@ -873,8 +1082,11 @@ mod tests {
         tag_previous(&mut listed, "i1", PROJECT);
         // Two replicas of I4 running, and a sleeping (stopped) container of I2
         // that `docker ps --all` still lists.
-        let usage =
-            parse_container_usage(&format!("i4\t{PROJECT}\ni4\t{PROJECT}\ni2\t{PROJECT}\n"));
+        let usage = parse_container_usage(&lines(&[
+            serde_json::json!({"image": "i4", "project_id": PROJECT}),
+            serde_json::json!({"image": "i4", "project_id": PROJECT}),
+            serde_json::json!({"image": "i2", "project_id": PROJECT}),
+        ]));
         let stale = select_stale_images(
             &listed,
             &inspected,
@@ -938,10 +1150,20 @@ mod tests {
 
     #[test]
     fn reads_every_container_of_a_project() {
-        let containers = parse_project_containers(
-            "/sakala-app-11111111-a\tsha256:a\ttrue\t2026-11-23T01:02:03.456789Z\n\
-             /sakala-app-11111111-b\tsha256:b\tfalse\t2026-11-23T08:02:03+07:00\n",
-        )
+        let containers = parse_project_containers(&lines(&[
+            serde_json::json!({
+                "name": "/sakala-app-11111111-a",
+                "image": "sha256:a",
+                "running": true,
+                "created": "2026-11-23T01:02:03.456789Z",
+            }),
+            serde_json::json!({
+                "name": "/sakala-app-11111111-b",
+                "image": "sha256:b",
+                "running": false,
+                "created": "2026-11-23T08:02:03+07:00",
+            }),
+        ]))
         .expect("containers");
         assert_eq!(
             containers,
@@ -960,15 +1182,30 @@ mod tests {
                 ),
             ]
         );
-        assert!(parse_project_containers("/a\tsha256:a\ttrue\n").is_err());
+        assert!(
+            parse_project_containers(r#"{"name":"/a","image":"sha256:a","running":true}"#).is_err()
+        );
+        assert!(parse_project_containers("/a\tsha256:a\ttrue\t2026-11-23T01:02:03Z\n").is_err());
     }
 
     #[test]
     fn tells_a_one_off_container_from_a_workload() {
-        let containers = parse_project_containers(
-            "/sakala-app-11111111-a\tsha256:a\ttrue\t2026-11-23T01:02:03Z\t\n\
-             /sakala-job-11111111-b\tsha256:a\ttrue\t2026-11-23T01:02:04Z\tjob\n",
-        )
+        let containers = parse_project_containers(&lines(&[
+            serde_json::json!({
+                "name": "/sakala-app-11111111-a",
+                "image": "sha256:a",
+                "running": true,
+                "created": "2026-11-23T01:02:03Z",
+                "role": "",
+            }),
+            serde_json::json!({
+                "name": "/sakala-job-11111111-b",
+                "image": "sha256:a",
+                "running": true,
+                "created": "2026-11-23T01:02:04Z",
+                "role": "job",
+            }),
+        ]))
         .expect("containers");
         assert!(!containers[0].one_off);
         assert!(containers[1].one_off);
@@ -1095,12 +1332,28 @@ mod tests {
 
     #[test]
     fn reads_whether_an_image_has_a_project_label_at_all() {
-        let inspected = parse_image_inspect(&format!(
-            "sha256:a\t2026-01-01T00:00:00Z\t1\t{{\"Labels\":null}}\n\
-             sha256:b\t2026-01-01T00:00:00Z\t1\t{{\"Labels\":{{\"dev.sakala.managed\":\"true\"}}}}\n\
-             sha256:c\t2026-01-01T00:00:00Z\t1\t{{\"Labels\":{{\"dev.sakala.project-id\":\"not-a-uuid\"}}}}\n\
-             sha256:d\t2026-01-01T00:00:00Z\t1\t{{\"Labels\":{{\"dev.sakala.project-id\":\"{PROJECT}\"}}}}\n"
-        ))
+        let created = "2026-01-01T00:00:00Z";
+        let inspected = parse_image_inspect(&lines(&[
+            inspect_row("sha256:a", created, 1, serde_json::json!({"Labels": null})),
+            inspect_row(
+                "sha256:b",
+                created,
+                1,
+                serde_json::json!({"Labels": {"dev.sakala.managed": "true"}}),
+            ),
+            inspect_row(
+                "sha256:c",
+                created,
+                1,
+                serde_json::json!({"Labels": {"dev.sakala.project-id": "not-a-uuid"}}),
+            ),
+            inspect_row(
+                "sha256:d",
+                created,
+                1,
+                serde_json::json!({"Labels": {"dev.sakala.project-id": PROJECT}}),
+            ),
+        ]))
         .expect("inspect output");
         let unlabelled = inspected
             .iter()

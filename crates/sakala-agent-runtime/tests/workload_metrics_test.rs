@@ -104,13 +104,68 @@ fn stats_line(id: &str, cpu: &str, memory: &str) -> String {
 /// release container, which a managed-label listing never shows but which
 /// must be skipped even if it did.
 fn listing() -> String {
+    let row = |id: &str,
+               status: &str,
+               project: &str,
+               deployment: &str,
+               replica: &str,
+               replicas: &str,
+               role: &str| {
+        serde_json::json!({
+            "id": id,
+            "status": status,
+            "project_id": project,
+            "deployment_id": deployment,
+            "replica": replica,
+            "replicas": replicas,
+            "role": role,
+        })
+        .to_string()
+    };
     [
-        format!("aaaaaaaaaaaa\tUp 5 minutes\t{PROJECT}\t{DEPLOYMENT}\t1\t2\t"),
-        format!("bbbbbbbbbbbb\tUp 5 minutes\t{PROJECT}\t{DEPLOYMENT}\t0\t2\t"),
-        format!("cccccccccccc\tUp 2 hours (healthy)\t{OTHER_PROJECT}\t{OTHER_DEPLOYMENT}\t\t\t"),
-        format!("dddddddddddd\tUp 3 seconds\t{OTHER_PROJECT}\t{OTHER_DEPLOYMENT}\t\t\trelease"),
+        row(
+            "aaaaaaaaaaaa",
+            "Up 5 minutes",
+            PROJECT,
+            DEPLOYMENT,
+            "1",
+            "2",
+            "",
+        ),
+        row(
+            "bbbbbbbbbbbb",
+            "Up 5 minutes",
+            PROJECT,
+            DEPLOYMENT,
+            "0",
+            "2",
+            "",
+        ),
+        row(
+            "cccccccccccc",
+            "Up 2 hours (healthy)",
+            OTHER_PROJECT,
+            OTHER_DEPLOYMENT,
+            "",
+            "",
+            "",
+        ),
+        row(
+            "dddddddddddd",
+            "Up 3 seconds",
+            OTHER_PROJECT,
+            OTHER_DEPLOYMENT,
+            "",
+            "",
+            "release",
+        ),
     ]
     .join("\n")
+}
+
+/// What `docker inspect` prints of one container of a sample.
+fn inspected(id: &str, restart_count: u32, memory: u64) -> String {
+    serde_json::json!({"id": id, "restart_count": restart_count, "memory": memory}).to_string()
 }
 
 fn stats() -> String {
@@ -127,9 +182,9 @@ fn stats() -> String {
 
 fn inspect() -> String {
     [
-        format!("aaaaaaaaaaaa{}\t0\t268435456", "0".repeat(52)),
-        format!("bbbbbbbbbbbb{}\t3\t268435456", "0".repeat(52)),
-        format!("cccccccccccc{}\t0\t0", "0".repeat(52)),
+        inspected(&format!("aaaaaaaaaaaa{}", "0".repeat(52)), 0, 268_435_456),
+        inspected(&format!("bbbbbbbbbbbb{}", "0".repeat(52)), 3, 268_435_456),
+        inspected(&format!("cccccccccccc{}", "0".repeat(52)), 0, 0),
     ]
     .join("\n")
 }
@@ -245,7 +300,7 @@ async fn a_container_removed_during_the_sample_is_left_out() {
     let runner = ScriptedRunner::new(Script {
         listing: listing(),
         stats: Some(stats()),
-        inspect: format!("cccccccccccc{}\t0\t0", "0".repeat(52)),
+        inspect: inspected(&format!("cccccccccccc{}", "0".repeat(52)), 0, 0),
         inspect_stderr: "Error: No such object: aaaaaaaaaaaa".to_owned(),
     });
     let (executor, _temp) = executor(runner);

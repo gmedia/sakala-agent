@@ -4,11 +4,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 use crate::{
     CommandSpec, NullOutputSink, ProcessOutput, ProcessRunner, RuntimeError,
+    docker_json::{self, DockerRow, Go},
     health::{
         HealthChecker, ReadinessRequest, StabilityRequest,
         host_check::{self, HOST_CHECK_STATUSES},
@@ -19,8 +21,10 @@ use crate::{
     },
 };
 
-const STATE_FORMAT: &str = "{{.State.Status}}\t{{.RestartCount}}\t{{.State.ExitCode}}\t{{.State.OOMKilled}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}\t{{.HostConfig.Memory}}";
-const EXIT_HISTORY_FORMAT: &str = "{{.Action}}\t{{.Actor.Attributes.exitCode}}";
+/// What [`ContainerState`] holds for a container without a HEALTHCHECK.
+const NO_HEALTHCHECK: &str = "none";
+/// The attribute of a `die` event that holds the exit code.
+const EXIT_CODE_ATTRIBUTE: &str = "exitCode";
 /// Exit code of a SIGKILL, which is what the kernel OOM killer sends.
 const SIGKILL_EXIT_CODE: i32 = 137;
 const FIRST_SERVER_ERROR: u16 = 500;
@@ -68,7 +72,7 @@ impl DockerHealthChecker {
         let command = CommandSpec::new("docker")
             .arg("inspect")
             .arg("--format")
-            .arg(STATE_FORMAT)
+            .arg(StateRow::template())
             .arg(container)
             .timeout(bound);
         let output = self.run_within(&command, bound).await?;
@@ -217,7 +221,7 @@ impl DockerHealthChecker {
             .arg("--filter")
             .arg("event=oom")
             .arg("--format")
-            .arg(EXIT_HISTORY_FORMAT)
+            .arg(ExitEventRow::template())
             .timeout(EXIT_HISTORY_TIMEOUT);
         match self.run_within(&command, EXIT_HISTORY_TIMEOUT).await {
             Ok(output) if output.success => ExitHistory::parse(&output.stdout),
@@ -401,16 +405,48 @@ struct ContainerState {
     memory_bytes: u64,
 }
 
+/// What `docker inspect` prints of a container for [`ContainerState`].
+#[derive(Deserialize)]
+struct StateRow {
+    status: String,
+    restart_count: u32,
+    exit_code: i32,
+    oom_killed: bool,
+    /// `null` for a container without a HEALTHCHECK.
+    health: Option<HealthRow>,
+    memory: u64,
+}
+
+impl DockerRow for StateRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("status", Go::Path(".State.Status")),
+        ("restart_count", Go::Path(".RestartCount")),
+        ("exit_code", Go::Path(".State.ExitCode")),
+        ("oom_killed", Go::Path(".State.OOMKilled")),
+        ("health", Go::Path(".State.Health")),
+        ("memory", Go::Path(".HostConfig.Memory")),
+    ];
+}
+
+/// Docker's own health object; only its status is read, not the probe log.
+#[derive(Deserialize)]
+struct HealthRow {
+    #[serde(rename = "Status")]
+    status: String,
+}
+
 impl ContainerState {
     fn parse(stdout: &str) -> Option<Self> {
-        let mut fields = stdout.trim().split('\t');
+        let row = docker_json::row::<StateRow>(stdout).ok()?;
         Some(Self {
-            status: fields.next()?.to_owned(),
-            restart_count: fields.next()?.parse().ok()?,
-            exit_code: fields.next()?.parse().ok()?,
-            oom_killed: fields.next()? == "true",
-            health: fields.next()?.to_owned(),
-            memory_bytes: fields.next()?.parse().ok()?,
+            status: row.status,
+            restart_count: row.restart_count,
+            exit_code: row.exit_code,
+            oom_killed: row.oom_killed,
+            health: row
+                .health
+                .map_or_else(|| NO_HEALTHCHECK.to_owned(), |health| health.status),
+            memory_bytes: row.memory,
         })
     }
 
@@ -430,14 +466,29 @@ struct ExitHistory {
     oom_killed: bool,
 }
 
+/// One `die` or `oom` line of `docker events`. Only a `die` has an exit code.
+#[derive(Deserialize)]
+struct ExitEventRow {
+    action: String,
+    #[serde(default)]
+    exit_code: String,
+}
+
+impl DockerRow for ExitEventRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("action", Go::Path(".Action")),
+        ("exit_code", Go::event_attribute(EXIT_CODE_ATTRIBUTE)),
+    ];
+}
+
 impl ExitHistory {
+    /// A line that is not an event row is skipped, like any other action.
     fn parse(stdout: &str) -> Self {
         let mut history = Self::default();
-        for line in stdout.lines() {
-            let (action, exit_code) = line.split_once('\t').unwrap_or((line, ""));
-            match action.trim() {
+        for event in docker_json::rows::<ExitEventRow>(stdout).filter_map(Result::ok) {
+            match event.action.trim() {
                 "oom" => history.oom_killed = true,
-                "die" => history.exit_code = exit_code.trim().parse().ok(),
+                "die" => history.exit_code = event.exit_code.trim().parse().ok(),
                 _ => {}
             }
         }
@@ -636,8 +687,10 @@ mod tests {
 
     #[test]
     fn parses_the_state_docker_prints_for_a_crash_loop() {
-        let state =
-            ContainerState::parse("restarting\t3\t137\ttrue\tnone\t16777216\n").expect("state");
+        let state = ContainerState::parse(
+            r#"{"status":"restarting","restart_count":3,"exit_code":137,"oom_killed":true,"health":null,"memory":16777216}"#,
+        )
+        .expect("state");
 
         assert!(state.has_exited());
         assert_eq!(state.exit_code, 137);
@@ -647,7 +700,10 @@ mod tests {
 
     #[test]
     fn a_container_without_a_memory_limit_has_none_to_report() {
-        let state = ContainerState::parse("running\t0\t0\tfalse\tnone\t0\n").expect("state");
+        let state = ContainerState::parse(
+            r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":null,"memory":0}"#,
+        )
+        .expect("state");
 
         assert!(!state.has_exited());
         assert_eq!(state.memory_limit_mb(), None);
@@ -656,14 +712,74 @@ mod tests {
     #[test]
     fn unknown_state_output_is_rejected() {
         assert_eq!(ContainerState::parse("running\n"), None);
+        assert_eq!(ContainerState::parse(r#"{"status":"running"}"#), None);
     }
 
     #[test]
     fn exit_history_keeps_the_last_exit_and_any_oom() {
         assert_eq!(
-            ExitHistory::parse("oom\t<no value>\ndie\t137\ndie\t3\n"),
+            ExitHistory::parse(
+                "{\"action\":\"oom\",\"exit_code\":\"\"}\n\
+                 {\"action\":\"die\",\"exit_code\":\"137\"}\n\
+                 {\"action\":\"die\",\"exit_code\":\"3\"}\n"
+            ),
             ExitHistory {
                 exit_code: Some(3),
+                oom_killed: true,
+            }
+        );
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `StateRow::template()` builds: a container without a HEALTHCHECK and a
+    /// 64 MiB limit, one with a passing HEALTHCHECK, and one the OOM killer
+    /// ended.
+    const CAPTURED_STATES: [&str; 3] = [
+        r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":null,"memory":67108864}"#,
+        r#"{"status":"running","restart_count":0,"exit_code":0,"oom_killed":false,"health":{"Status":"healthy","FailingStreak":0,"Log":[{"Start":"2026-11-30T19:27:55.805090636+07:00","End":"2026-11-30T19:27:55.880308441+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:56.881563262+07:00","End":"2026-11-30T19:27:56.957678921+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:57.958218723+07:00","End":"2026-11-30T19:27:58.04817398+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:27:59.049204993+07:00","End":"2026-11-30T19:27:59.132232473+07:00","ExitCode":0,"Output":""},{"Start":"2026-11-30T19:28:00.132851386+07:00","End":"2026-11-30T19:28:00.217407993+07:00","ExitCode":0,"Output":""}]},"memory":0}"#,
+        r#"{"status":"exited","restart_count":0,"exit_code":137,"oom_killed":true,"health":null,"memory":8388608}"#,
+    ];
+
+    #[test]
+    fn every_template_prints_the_keys_its_row_reads() {
+        docker_json::assert_template_keys::<StateRow>();
+        docker_json::assert_template_keys::<ExitEventRow>();
+    }
+
+    #[test]
+    fn reads_the_states_docker_prints() {
+        let [plain, healthy, oom] = CAPTURED_STATES.map(ContainerState::parse);
+
+        assert_eq!(
+            plain,
+            Some(ContainerState {
+                status: "running".to_owned(),
+                restart_count: 0,
+                exit_code: 0,
+                oom_killed: false,
+                health: NO_HEALTHCHECK.to_owned(),
+                memory_bytes: 67_108_864,
+            })
+        );
+        assert_eq!(healthy.expect("healthy").health, "healthy");
+        let oom = oom.expect("oom");
+        assert!(oom.has_exited() && oom.oom_killed);
+        assert_eq!((oom.exit_code, oom.memory_limit_mb()), (137, Some(8)));
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `ExitEventRow::template()` builds: a container that exited with 3, then
+    /// one the OOM killer ended. An `oom` event has no exit code.
+    const CAPTURED_EVENTS: &str = "{\"action\":\"die\",\"exit_code\":\"3\"}\n\
+        {\"action\":\"oom\",\"exit_code\":\"\"}\n\
+        {\"action\":\"die\",\"exit_code\":\"137\"}\n";
+
+    #[test]
+    fn reads_the_exit_events_docker_prints() {
+        assert_eq!(
+            ExitHistory::parse(CAPTURED_EVENTS),
+            ExitHistory {
+                exit_code: Some(137),
                 oom_killed: true,
             }
         );

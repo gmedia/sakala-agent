@@ -21,16 +21,14 @@ use uuid::Uuid;
 
 use crate::{
     RuntimeError,
-    containers::{OneOffRole, replicas::ReplicaSlot, workers::process_from_labels},
+    containers::{
+        OneOffRole, docker::ListedRow, replicas::ReplicaSlot, workers::process_from_labels,
+    },
+    docker_json::{self, DockerRow, Go},
 };
 
 /// `docker stats` format: one JSON object per container.
 pub(crate) const STATS_FORMAT: &str = "{{json .}}";
-
-/// `docker inspect` format of a sample: full ID, `RestartCount`, and the
-/// memory limit in bytes that Docker was given, 0 when there is none.
-pub(crate) const METRICS_INSPECT_FORMAT: &str =
-    "{{.Id}}\t{{.RestartCount}}\t{{.HostConfig.Memory}}";
 
 /// What Docker prints instead of a value it could not read.
 const UNAVAILABLE_VALUE: &str = "--";
@@ -82,7 +80,25 @@ pub(crate) struct StatsUsage {
     pub memory_bytes: u64,
 }
 
-/// One line of [`METRICS_INSPECT_FORMAT`].
+/// What `docker inspect` prints of one container of a sample: full ID,
+/// `RestartCount`, and the memory limit in bytes that Docker was given, 0
+/// when there is none.
+#[derive(Deserialize)]
+pub(crate) struct MetricsInspectRow {
+    id: String,
+    restart_count: u32,
+    memory: i64,
+}
+
+impl DockerRow for MetricsInspectRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".Id")),
+        ("restart_count", Go::Path(".RestartCount")),
+        ("memory", Go::Path(".HostConfig.Memory")),
+    ];
+}
+
+/// One container of [`MetricsInspectRow`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InspectedState {
     pub restart_count: u32,
@@ -99,29 +115,23 @@ struct StatsLine {
     memory_usage: String,
 }
 
-/// Reads one line of the metrics listing: ID, status, project, deployment,
-/// replica index, replica count, role, workload kind, and process. A container
-/// with a role, a release or job container, is not a workload, and only a
-/// container Docker shows as up is sampled: a restarting one has no usage to
-/// report.
+/// Reads one [`ListedRow`] of the metrics listing. A container with a role,
+/// a release or job container, is not a workload, and only a container Docker
+/// shows as up is sampled: a restarting one has no usage to report. A line
+/// that is not such a row is left out.
 pub(crate) fn parse_metrics_target(line: &str) -> Option<MetricsTarget> {
-    let fields = line.split('\t').collect::<Vec<_>>();
-    let container_id = fields
-        .first()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty())?;
-    let running = fields
-        .get(1)
-        .is_some_and(|status| status.trim().to_ascii_lowercase().starts_with("up"));
-    if !running || OneOffRole::is_labelled(fields.get(6).copied()) {
+    let row = docker_json::row::<ListedRow>(line).ok()?;
+    let container_id = Some(row.id.trim()).filter(|id| !id.is_empty())?;
+    let running = row.status.trim().to_ascii_lowercase().starts_with("up");
+    if !running || OneOffRole::is_labelled(Some(&row.role)) {
         return None;
     }
     Some(MetricsTarget {
         container_id: container_id.to_owned(),
-        project_id: Uuid::parse_str(fields.get(2)?.trim()).ok()?,
-        deployment_id: Uuid::parse_str(fields.get(3)?.trim()).ok()?,
-        replica: ReplicaSlot::from_labels(fields.get(4).copied(), fields.get(5).copied()),
-        process: process_from_labels(fields.get(7).copied(), fields.get(8).copied()),
+        project_id: Uuid::parse_str(row.project_id.trim()).ok()?,
+        deployment_id: Uuid::parse_str(row.deployment_id.trim()).ok()?,
+        replica: ReplicaSlot::from_labels(Some(&row.replica), Some(&row.replicas)),
+        process: process_from_labels(Some(&row.workload_kind), Some(&row.process)),
     })
 }
 
@@ -193,21 +203,21 @@ pub(crate) fn parse_size(value: &str) -> Option<u64> {
     Some(bytes.round() as u64)
 }
 
-/// Reads `docker inspect --format` [`METRICS_INSPECT_FORMAT`], by full ID.
+/// Reads the [`MetricsInspectRow`] lines, by full ID. A line that is not
+/// such a row is left out.
 pub(crate) fn parse_inspected_states(stdout: &str) -> HashMap<String, InspectedState> {
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let id = fields.next()?.trim();
-            let restart_count = fields.next()?.trim().parse::<u32>().ok()?;
-            let memory = fields.next()?.trim().parse::<i64>().ok()?;
+    docker_json::rows::<MetricsInspectRow>(stdout)
+        .filter_map(Result::ok)
+        .filter_map(|row| {
+            let id = row.id.trim();
             (!id.is_empty()).then(|| {
                 (
                     id.to_owned(),
                     InspectedState {
-                        restart_count,
-                        memory_limit_bytes: u64::try_from(memory).ok().filter(|bytes| *bytes > 0),
+                        restart_count: row.restart_count,
+                        memory_limit_bytes: u64::try_from(row.memory)
+                            .ok()
+                            .filter(|bytes| *bytes > 0),
                     },
                 )
             })
@@ -296,6 +306,25 @@ mod tests {
     /// (Docker 29): a running container and one that had just stopped.
     const RUNNING_LINE: &str = r#"{"BlockIO":"1.04GB / 133MB","CPUPerc":"0.11%","Container":"ae8627102703","ID":"ae8627102703","MemPerc":"0.30%","MemUsage":"35.8MiB / 11.68GiB","Name":"karsa-mcp-gateway-agentgateway-1","NetIO":"132MB / 129MB","PIDs":"21"}"#;
     const STOPPED_LINE: &str = r#"{"BlockIO":"0B / 0B","CPUPerc":"0.00%","Container":"f9877f3da824","ID":"f9877f3da824","MemPerc":"0.00%","MemUsage":"0B / 0B","Name":"bkk-lab-php","NetIO":"0B / 0B","PIDs":"0"}"#;
+
+    /// One [`ListedRow`] line with the identity of the tests' deployment.
+    fn listed(id: &str, status: &str, replica: &str, replicas: &str, role: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "status": status,
+            "project_id": PROJECT,
+            "deployment_id": DEPLOYMENT,
+            "replica": replica,
+            "replicas": replicas,
+            "role": role,
+        })
+        .to_string()
+    }
+
+    /// One [`MetricsInspectRow`] line.
+    fn inspected(id: &str, restart_count: u32, memory: i64) -> String {
+        serde_json::json!({"id": id, "restart_count": restart_count, "memory": memory}).to_string()
+    }
 
     fn target(id: &str, index: u32, count: u32) -> MetricsTarget {
         MetricsTarget {
@@ -387,24 +416,87 @@ mod tests {
 
     #[test]
     fn listing_keeps_running_workloads_only() {
-        let up = format!("abc\tUp 3 minutes\t{PROJECT}\t{DEPLOYMENT}\t1\t3\t");
+        let up = listed("abc", "Up 3 minutes", "1", "3", "");
         assert_eq!(parse_metrics_target(&up), Some(target("abc", 1, 3)));
-        let single = format!("abc\tUp 1 second (healthy)\t{PROJECT}\t{DEPLOYMENT}\t\t\t");
+        let single = listed("abc", "Up 1 second (healthy)", "", "", "");
         assert_eq!(parse_metrics_target(&single), Some(target("abc", 0, 1)));
 
-        let release = format!("abc\tUp 3 seconds\t{PROJECT}\t{DEPLOYMENT}\t\t\trelease");
-        let restarting =
-            format!("abc\tRestarting (1) 2 seconds ago\t{PROJECT}\t{DEPLOYMENT}\t\t\t");
-        let unlabelled = "abc\tUp 3 minutes\t\t\t\t\t";
-        for line in [release.as_str(), restarting.as_str(), unlabelled, ""] {
+        let release = listed("abc", "Up 3 seconds", "", "", "release");
+        let restarting = listed("abc", "Restarting (1) 2 seconds ago", "", "", "");
+        let unlabelled = r#"{"id":"abc","status":"Up 3 minutes","project_id":"","deployment_id":"","replica":"","replicas":"","workload_kind":"","process":"","role":""}"#;
+        for line in [
+            release.as_str(),
+            restarting.as_str(),
+            unlabelled,
+            "",
+            "abc\tUp",
+        ] {
             assert_eq!(parse_metrics_target(line), None, "{line:?}");
         }
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `ListedRow::template()` builds: a web replica, a worker whose process
+    /// label holds a comma and a tab, a job, and a container without any
+    /// Sakala label.
+    const CAPTURED_LISTING: [&str; 4] = [
+        r#"{"id":"efd2714c7811","status":"Up 20 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"1","replicas":"3","workload_kind":"","process":"","role":""}"#,
+        r#"{"id":"cbb701f7ffc1","status":"Up 19 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"","replicas":"","workload_kind":"worker","process":"queue,high\tpriority","role":""}"#,
+        r#"{"id":"3a5855dbf5cf","status":"Up 19 seconds","project_id":"ff66ed4a-6303-4be6-8ef4-63c28b112680","deployment_id":"4f1f21ef-730d-42d5-a46d-d965353cb993","replica":"","replicas":"","workload_kind":"","process":"","role":"job"}"#,
+        r#"{"id":"8bbf49496461","status":"Up 18 seconds (healthy)","project_id":"","deployment_id":"","replica":"","replicas":"","workload_kind":"","process":"","role":""}"#,
+    ];
+
+    #[test]
+    fn the_inspect_template_prints_the_keys_its_row_reads() {
+        docker_json::assert_template_keys::<MetricsInspectRow>();
+    }
+
+    #[test]
+    fn reads_the_listing_docker_prints() {
+        let [web, worker, job, unlabelled] = CAPTURED_LISTING.map(parse_metrics_target);
+
+        assert_eq!(web, Some(target("efd2714c7811", 1, 3)));
+        assert_eq!(
+            worker,
+            Some(MetricsTarget {
+                process: Some("queue,high\tpriority".to_owned()),
+                ..target("cbb701f7ffc1", 0, 1)
+            })
+        );
+        assert_eq!((job, unlabelled), (None, None));
+    }
+
+    /// Captured from Docker 29.10.0 on 2026-11-30 with the template
+    /// `MetricsInspectRow::template()` builds: a container with a 64 MiB limit
+    /// and one without a limit.
+    const CAPTURED_INSPECT: &str = "{\"id\":\"efd2714c781126cc53db877a7889d752836d6e14e3c6537f307ea913c5265283\",\"restart_count\":0,\"memory\":67108864}\n\
+        {\"id\":\"cbb701f7ffc1046f58c9eb50092ddefab9465f9ce7d3267550c69b0508b09974\",\"restart_count\":0,\"memory\":0}\n";
+
+    #[test]
+    fn reads_the_inspection_docker_prints() {
+        let states = parse_inspected_states(CAPTURED_INSPECT);
+
+        assert_eq!(
+            states.get("efd2714c781126cc53db877a7889d752836d6e14e3c6537f307ea913c5265283"),
+            Some(&InspectedState {
+                restart_count: 0,
+                memory_limit_bytes: Some(67_108_864),
+            })
+        );
+        assert_eq!(
+            states
+                .get("cbb701f7ffc1046f58c9eb50092ddefab9465f9ce7d3267550c69b0508b09974")
+                .map(|state| state.memory_limit_bytes),
+            Some(None)
+        );
     }
 
     #[test]
     fn inspect_states_read_the_restart_count_and_a_missing_limit_as_null() {
         let states = parse_inspected_states(&format!(
-            "{FULL_ID}\t4\t268435456\nbbbb\t0\t0\nbroken line\n"
+            "{}\n{}\nbroken line\n",
+            inspected(FULL_ID, 4, 268_435_456),
+            inspected("bbbb", 0, 0)
         ));
 
         assert_eq!(
@@ -428,7 +520,7 @@ mod tests {
     fn a_sample_joins_short_and_full_ids_and_skips_containers_gone_in_between() {
         let sampled_at = OffsetDateTime::UNIX_EPOCH;
         let readings = parse_stats(RUNNING_LINE).expect("stats");
-        let states = parse_inspected_states(&format!("{FULL_ID}\t2\t268435456\n"));
+        let states = parse_inspected_states(&inspected(FULL_ID, 2, 268_435_456));
 
         let metrics = join_sample(
             &[target("ae8627102703", 1, 2), target("0123456789ab", 0, 2)],
@@ -460,7 +552,7 @@ mod tests {
             r#"{"CPUPerc":"0.00%","ID":"ae8627102703","MemUsage":"0B / 0B","Name":"x"}"#,
         )
         .expect("stats");
-        let states = parse_inspected_states(&format!("{FULL_ID}\t0\t268435456\n"));
+        let states = parse_inspected_states(&inspected(FULL_ID, 0, 268_435_456));
 
         assert!(
             join_sample(
