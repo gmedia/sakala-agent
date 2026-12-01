@@ -4,6 +4,10 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Security
+
+- Redaksi log kini menyamarkan seluruh credential di header `Authorization`, `Proxy-Authorization`, dan `X-Authorization`, apa pun skemanya. Sebelumnya hanya `Bearer` yang dikenali, sehingga `Authorization: Basic <credential>` terkirim sebagai `Authorization: [REDACTED] <credential>` dengan credential-nya tetap terbaca, begitu juga `Token` dan skema lain. Sekarang skemanya tetap terlihat dan credential-nya disamarkan (`Authorization: Basic [REDACTED]`), nilai tanpa skema disamarkan utuh, dan parameter `Digest` disamarkan sampai akhir nilai, termasuk di dalam JSON yang di-escape. Bentuk ini sama dengan yang disimpan sakala-api, dan nilai yang sudah `[REDACTED]` atau `<skema> [REDACTED]` dibiarkan, jadi redaksi dua kali tidak mengubah apa pun. Bentuk `Bearer` juga berubah: `Authorization: Bearer x` kini menjadi `Authorization: Bearer [REDACTED]` (sebelumnya `Authorization: [REDACTED]`), di header maupun di JSON.
+
 ### Fixed
 
 - Request ke control plane yang di-retry (report terminal, batch event, dan request lain yang gagal dengan `408`, `429`, atau `5xx`) kini memakai backoff eksponensial dengan jitter dari `backon`, sehingga node yang gagal bersamaan tidak retry serempak, dan menunggu paling tidak selama header `Retry-After` yang diminta server, dalam detik maupun tanggal HTTP. Penantian itu dibatasi jeda maksimum kebijakan retry supaya report tetap sampai sebelum lease command habis. Error klien lain tetap tidak di-retry.

@@ -24,6 +24,6 @@ fn structured_and_bearer_secrets_are_redacted_case_insensitively() {
 
     assert_eq!(
         redact_line(line),
-        r#"authorization: [REDACTED] {"access_token":"[REDACTED]"} Api_Key='[REDACTED]' [REDACTED]"#
+        r#"authorization: Bearer [REDACTED] {"access_token":"[REDACTED]"} Api_Key='[REDACTED]' [REDACTED]"#
     );
 }
