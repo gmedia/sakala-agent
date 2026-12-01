@@ -7,7 +7,7 @@ Dokumen ini berlaku bagi AI agents, Codex CLI, automation tools, dan contributor
 - Project: **Sakala Agent**
 - Product: **Sakala**
 - Project stewardship: **Sakala Maintainers**
-- Founding sponsor: **PT Media Sarana Data / GMEDIA**
+- Founding sponsor: **GMEDIA - PT Media Sarana Data**
 - License: **Apache License 2.0**
 - Documentation language: **Bahasa Indonesia**
 - Rust identifiers and API field names: **English**

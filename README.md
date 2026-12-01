@@ -1,6 +1,6 @@
 # Sakala Agent
 
-**Sakala Agent** adalah runtime executor untuk **Sakala**, project deployment open-source yang didukung **PT Media Sarana Data / GMEDIA** sebagai founding sponsor dan infrastructure supporter. Agent dirancang berjalan pada compute/runtime node, mengambil command dari `sakala-api`, menjalankan operasi runtime, lalu melaporkan status, event, log, dan heartbeat kembali ke API.
+**Sakala Agent** adalah runtime executor untuk **Sakala**, project deployment open-source yang didukung **GMEDIA - PT Media Sarana Data** sebagai founding sponsor dan infrastructure supporter. Agent dirancang berjalan pada compute/runtime node, mengambil command dari `sakala-api`, menjalankan operasi runtime, lalu melaporkan status, event, log, dan heartbeat kembali ke API.
 
 GMEDIA menyediakan dukungan awal berupa domain, infrastruktur, ruang eksperimen, dan dukungan teknis. Dukungan ini tidak mengubah prinsip Sakala sebagai project open-source dengan roadmap, dokumentasi, issue, dan kontribusi yang dikembangkan secara terbuka.
 
