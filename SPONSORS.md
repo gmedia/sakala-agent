@@ -4,7 +4,7 @@ Sakala is an open-source project supported by organizations and individuals who 
 
 ## Founding Sponsor
 
-### GMEDIA / PT Media Sarana Data
+### GMEDIA - PT Media Sarana Data
 
 GMEDIA is the founding sponsor and initial infrastructure supporter of Sakala.
 
