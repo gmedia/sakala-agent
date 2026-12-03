@@ -9036,7 +9036,7 @@ fn replica_rows(count: u32, status: &str) -> String {
 
 /// The lines every serving route carries: the client address the router
 /// resolved, as the only forwarded address, and host-only upstream cookies.
-const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n";
+const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\t\theader_down -Sakala-Sleeping\n";
 
 fn balanced_route(upstreams: &[String]) -> String {
     let upstreams = upstreams

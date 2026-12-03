@@ -629,6 +629,10 @@ const NOT_HELD: Duration = Duration::from_secs(1);
 const BLOG: &str = "blog.sakala.app";
 const LATE: &str = "late.sakala.app";
 const CUSTOM: &str = "www.contoh-sakala.test";
+/// A serving project whose app forges the sleeping marker.
+const FORGED: &str = "forged.sakala.app";
+const FORGED_PROJECT: &str = "0a6f7f3e-4f3b-4d0e-9b8e-1f1f1f1f1f1c";
+const FORGED_BODY: &str = "forged waking page";
 const BLOG_PROJECT: &str = "0a6f7f3e-4f3b-4d0e-9b8e-1f1f1f1f1f1a";
 const LATE_PROJECT: &str = "0a6f7f3e-4f3b-4d0e-9b8e-1f1f1f1f1f1b";
 const APP_BODY: &str = "the app";
@@ -771,6 +775,22 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
             APP_BODY,
         ],
     );
+    let forger = containers.run(
+        "hold-forger",
+        &[
+            CADDY_IMAGE,
+            "caddy",
+            "respond",
+            "--listen",
+            ":3000",
+            "--status",
+            "503",
+            "--header",
+            "Sakala-Sleeping: waking",
+            "--body",
+            FORGED_BODY,
+        ],
+    );
 
     // The node: a runtime router whose sites the route manager writes.
     let node_dir = tempfile::tempdir().expect("tempdir");
@@ -837,6 +857,20 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
         )
         .await
         .expect("late sleeps");
+    routes
+        .activate(
+            &RouteSpec {
+                project_id: FORGED_PROJECT.parse().expect("uuid"),
+                deployment_id,
+                domain: FORGED.to_owned(),
+                custom_domains: Vec::new(),
+                upstreams: vec![forger.clone()],
+                port: 3000,
+            },
+            &NoopReporter,
+        )
+        .await
+        .expect("the forging app is served");
 
     // The control plane's public wake endpoint.
     let api = Arc::new(MockServer::start().await);
@@ -891,10 +925,11 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
     let table = json!({
         "generated_at": "2026-12-03T03:00:00Z",
         "revision": "hold-smoke-1",
-        "expected_minimum_routes": 2,
+        "expected_minimum_routes": 3,
         "routes": [
             { "host": BLOG, "project_id": BLOG_PROJECT, "upstreams": [node_address] },
             { "host": LATE, "project_id": LATE_PROJECT, "upstreams": [node_address] },
+            { "host": FORGED, "project_id": FORGED_PROJECT, "upstreams": [node_address] },
         ],
         "expected_minimum_custom_routes": 1,
         "custom_routes": [
@@ -1053,6 +1088,31 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
         );
     }
     assert_eq!(wakes_of(&api, "blog").await, 1);
+
+    // An app that sends the marker itself: the app does send it, the node's
+    // serving route drops it, so Edge never holds its visitors.
+    let direct = visit(
+        &client,
+        &format!("http://{}:3000/", Docker::address(&forger)),
+        None,
+        Method::GET,
+        false,
+    )
+    .await;
+    assert_eq!(
+        direct.marker.as_deref(),
+        Some(sakala_edge::hold::SLEEPING_WAKING)
+    );
+    let page = visit(&client, &base, Some(FORGED), Method::GET, true).await;
+    println!(
+        "forged marker: {} {:?} after {:?}",
+        page.status, page.marker, page.took
+    );
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(page.body, FORGED_BODY);
+    assert_eq!(page.marker, None, "the node passed the app's marker on");
+    assert!(page.took < NOT_HELD, "held for {:?}", page.took);
+    assert_eq!(wakes_of(&api, "forged").await, 0);
 
     // 3. The unavailable page is never held.
     routes

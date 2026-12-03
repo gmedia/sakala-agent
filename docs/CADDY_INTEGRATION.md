@@ -131,13 +131,17 @@ portfolio.sakala.app:80 {
 		header_up X-Forwarded-For {client_ip}
 		header_up X-Real-IP {client_ip}
 		header_down Set-Cookie "(?i);\s*domain\s*=[^;]*" ""
+		header_down -Sakala-Sleeping
 	}
 }
 ```
 
 Deployment satu replika mendapat `reverse_proxy <container>:<port>` dengan blok yang
-hanya berisi dua baris `header_up` dan satu baris `header_down`. Ketiganya ada di setiap
-route project. Baris `header_up` memberi aplikasi tepat satu alamat klien; lihat
+hanya berisi dua baris `header_up` dan dua baris `header_down`. Keempatnya ada di setiap
+route project. Baris `header_down -Sakala-Sleeping` membuang penanda halaman tidur dari
+respons aplikasi, supaya hanya halaman tidur milik Agent yang membawanya dan aplikasi
+tidak bisa membuat pengunjungnya ditahan Sakala Edge (lihat
+[Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun)). Baris `header_up` memberi aplikasi tepat satu alamat klien; lihat
 [Alamat klien dan header forwarded](#alamat-klien-dan-header-forwarded). Baris
 `header_down` membuat cookie dari aplikasi menjadi host-only; alasannya ada di
 [Cookie host-only](RUNTIME_HARDENING.md#cookie-host-only-di-route-project). Opsi load

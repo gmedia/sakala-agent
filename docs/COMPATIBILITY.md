@@ -530,6 +530,7 @@ gain one response header, which only `sakala-edge` reads.
 | Capability | Agent decision | Notes |
 | --- | --- | --- |
 | Response header `Sakala-Sleeping` on sleeping routes | Sent by the router on every sleeping route the Agent writes. | `waking` on the waking page, `unavailable` on the unavailable page. A route written by an older Agent has no header until the project sleeps again. Names are `SLEEPING_HEADER`, `SLEEPING_WAKING`, and `SLEEPING_UNAVAILABLE` in `sakala_agent_runtime::routing`. |
+| `header_down -Sakala-Sleeping` on every serving route | Written by the router on every project route the Agent writes. | An app cannot forge the marker. A route written by an older Agent gets the line after its project is deployed, restarted, woken, or its route refreshed; restarting the Agent alone does not rewrite routes. |
 | `sakala-edge` setting `SAKALA_EDGE_HOLD_ENABLED` | Off by default. | When `true`, `routes.caddy` and `custom-domains.caddy` send a `GET` page navigation that gets a 503 with `Sakala-Sleeping: waking` to a hold handler on a unix socket, which wakes the project through the public wake endpoint and answers 204 once no node shows the waking page, or after `SAKALA_EDGE_HOLD_TIMEOUT_SECONDS`. When `false`, both files are byte for byte the same as before. See [Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun). |
 
 Either side can go first. A new Agent behind an older Edge, or with no Edge, sends a
