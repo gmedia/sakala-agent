@@ -2,7 +2,7 @@
 
 `sakala-edge` adalah service kecil yang menjaga Caddy di host Edge tetap melayani tabel route terbaru dari `sakala-api`, dan tetap melayani tabel terakhir yang baik saat API tidak bisa dihubungi. Sakala Edge terdiri dari Caddy (data plane) dan service ini, sesuai tahap 2 [ADR-019](https://sakala.dev/docs/proyek/adr/): Edge menarik tabel route dengan kredensialnya sendiri, menyimpan salinan terakhir yang baik, dan tabel yang basi tetap melayani, bukan gagal tertutup.
 
-Edge tidak menjalankan kode tenant, tidak membuka port jaringan sendiri, dan tokennya hanya bisa membaca tabel route. Traefik sempat dipertimbangkan, tetapi ditolak karena tidak menyimpan konfigurasi hasil polling ke disk: restart saat API mati berarti semua route hilang.
+Edge tidak menjalankan kode tenant dan tidak membuka port TCP. Satu-satunya listener-nya adalah unix socket handler tahan, dan itu hanya ada kalau [fitur tahan](#menahan-navigasi-sampai-aplikasi-bangun) dinyalakan. Tokennya hanya bisa membaca tabel route. Traefik sempat dipertimbangkan, tetapi ditolak karena tidak menyimpan konfigurasi hasil polling ke disk: restart saat API mati berarti semua route hilang.
 
 ```txt
 start
@@ -201,6 +201,12 @@ Semua variabel juga bisa diberikan sebagai flag CLI (`--api-url`, `--edge-token`
 | `SAKALA_EDGE_CADDY_VALIDATE_CMD` | `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` | Lihat [Validate dan reload](#validate-dan-reload). |
 | `SAKALA_EDGE_CADDY_RELOAD_CMD` | `systemctl reload caddy` | Lihat [Validate dan reload](#validate-dan-reload). |
 | `SAKALA_EDGE_LOG_LEVEL` | `info` | Filter `tracing`, log berformat JSON. |
+| `SAKALA_EDGE_HOLD_ENABLED` | `false` | `true` menyalakan [fitur tahan](#menahan-navigasi-sampai-aplikasi-bangun). Selain `true` dan `false` ditolak. Selama `false`, variabel `HOLD_*` lain tidak dibaca sama sekali, dan `routes.caddy` serta `custom-domains.caddy` sama byte per byte dengan versi tanpa fitur ini. |
+| `SAKALA_EDGE_HOLD_WAKE_URL` | kosong | Endpoint wake publik dengan `{label}` tepat sekali di path, misalnya `https://api.sakala.dev/api/v1/public/projects/{label}/wake`. `http` atau `https`, tanpa kredensial, query, atau fragment. Kalau kosong, navigasi tetap ditahan tetapi tidak ada yang membangunkan project (untuk upstream yang bukan node Sakala), dan Edge mencatat peringatan saat start. |
+| `SAKALA_EDGE_HOLD_TIMEOUT_SECONDS` | `30` | Lama tahanan paling lama, 1 sampai 60 detik. |
+| `SAKALA_EDGE_HOLD_MAX_PER_PROJECT` | `50` | Tahanan bersamaan per project, 1 sampai 2000. |
+| `SAKALA_EDGE_HOLD_MAX_TOTAL` | `500` | Tahanan bersamaan untuk semua project, minimal sebesar nilai per project dan paling banyak 2000. Batas atas itu, ditambah 64 koneksi cadangan dan socket lain milik Edge, tetap jauh di bawah `LimitNOFILE=4096` di unit. |
+| `SAKALA_EDGE_HOLD_SOCKET` | `/run/sakala-edge/hold.sock` | Unix socket handler tahan. Path absolut, hanya `[A-Za-z0-9/._-]`, karena ditulis ke `routes.caddy`. |
 
 Edge tidak membaca file `.env` sendiri; systemd memberikannya lewat `EnvironmentFile`. Contoh ada di [`examples/edge/sakala-edge.env.example`](../examples/edge/sakala-edge.env.example).
 
@@ -212,7 +218,7 @@ Snapshot yang tidak lolos aturan, misalnya setelah suffix atau CIDR dipersempit,
 
 ## Monitoring
 
-Edge tidak membuka port. Kondisinya dibaca dari `status.json`, yang ditulis setelah setiap percobaan:
+Edge tidak membuka port TCP. Kondisinya dibaca dari `status.json`, yang ditulis setelah setiap percobaan:
 
 ```json
 {
@@ -383,11 +389,112 @@ Rollback `sakala-edge` ke versi tanpa custom domain tidak mengosongkan file ini,
 site lama tetap dilayani dan tidak pernah berubah. Tulis file kosong lalu reload Caddy
 sebelum rollback.
 
+## Menahan navigasi sampai aplikasi bangun
+
+Tanpa fitur ini, pengunjung project yang tidur mendapat halaman "sedang dinyalakan" dari router node. Halaman itu memanggil endpoint wake lewat JavaScript, lalu me-reload dirinya setiap 3 detik. Dengan `SAKALA_EDGE_HOLD_ENABLED=true`, Edge menahan navigasi halaman itu sendiri sampai aplikasinya bangun, jadi pengunjung langsung mendapat aplikasinya setelah menunggu beberapa detik, tanpa melihat halaman tunggu.
+
+Halaman tidur dari runtime membawa header `Sakala-Sleeping`: `waking` di halaman yang membangunkan project, `unavailable` di halaman project yang tidak boleh dibangunkan (misalnya suspended). Hanya `waking` yang ditahan. Di halaman tidur, nilainya selalu salah satu dari dua itu. Aplikasi yang menjawab 503 sendiri, misalnya Laravel dengan `artisan down --retry`, tidak membawa header ini dan tidak ditahan.
+
+Aplikasi tidak bisa memalsukan penanda ini. Route serving di router node membuang `Sakala-Sleeping` dari setiap respons aplikasi (`header_down -Sakala-Sleeping`), jadi hanya halaman tidur milik Agent yang membawanya. Tanpa itu, aplikasi yang mengirim `503` dengan `Sakala-Sleeping: waking` akan membuat pengunjungnya ditahan sampai timeout, dan tahanan palsu itu ikut memakai slot `SAKALA_EDGE_HOLD_MAX_TOTAL` yang dipakai bersama semua project. Route yang ditulis Agent versi sebelumnya belum punya baris ini sampai project-nya dideploy, di-restart, dibangunkan, atau route-nya di-refresh; selama itu risikonya tetap ada untuk project tersebut. Dibuktikan di smoke test: aplikasi yang mengirim penanda itu sampai ke Edge tanpa penanda dan tidak ditahan.
+
+Alurnya:
+
+```txt
+GET + Sec-Fetch-Mode: navigate
+-> Caddy proxy ke node seperti biasa
+   -> bukan 503 dengan Sakala-Sleeping: waking: jawaban node diteruskan
+   -> 503 waking: request asli dikirim ke handler tahan lewat unix socket
+      -> handler: wake lewat endpoint publik, cek node setiap 500 ms
+      -> handler menjawab 204 saat node tidak lagi menjawab waking, waktu habis, atau Edge berhenti
+   -> Caddy proxy request asli ke node sekali lagi
+      -> aplikasi sudah naik: pengunjung mendapat aplikasinya
+      -> belum: pengunjung mendapat halaman tunggu seperti tanpa fitur ini
+```
+
+Yang ditahan hanya `GET` dengan `Sec-Fetch-Mode: navigate`, yaitu browser yang membuka halaman. `fetch` dari SPA, `HEAD`, metode lain, upgrade WebSocket, dan bot yang tidak mengirim header itu langsung mendapat halaman tunggu.
+
+### Handler tahan
+
+- **Admission**, berurutan: project yang sedang cooldown langsung dilepas tanpa wake; kalau semua slot (`SAKALA_EDGE_HOLD_MAX_TOTAL`) penuh, request dilepas, tetapi project tetap dibangunkan paling banyak sekali per 15 detik; kalau slot project penuh (`SAKALA_EDGE_HOLD_MAX_PER_PROJECT`), request dilepas. Host yang tidak ada di tabel yang sedang dilayani, dan host tanpa label project saat wake URL diisi, langsung dilepas.
+- **Wake.** Tahanan pertama sebuah project memulai satu loop untuk project itu: `POST` tanpa body dan tanpa kredensial ke `SAKALA_EDGE_HOLD_WAKE_URL` dengan `{label}` diganti, segera lalu setiap 15 detik selama masih ada tahanan, dengan `User-Agent: sakala-edge/<versi>`, timeout 5 detik, dan tanpa mengikuti redirect. Itu paling banyak 4 wake per menit per project, di bawah batas API 6 per menit. Batas itu juga berlaku lintas tahanan: Edge mengingat kapan project terakhir dibangunkan, jadi loop baru, misalnya dari navigasi yang berulang kali dibuka lalu dibatalkan, baru mengirim wake setelah wake sebelumnya berumur 15 detik. Label host project adalah label pertama host-nya (`blog` untuk `blog.sakala.app`); custom domain memakai label route project yang `project_id`-nya sama. 2xx, 408, 429, 5xx, redirect, dan error jaringan: tetap menunggu, cek node yang menentukan. 409 (misalnya workspace penuh): semua tahanan project itu dilepas dan cooldown dimulai. 4xx lain, misalnya 404 (wake URL salah) atau 403 (pemeriksaan bot di depan API menolak Edge): mengulang tidak akan membantu, jadi tahanan dilepas, cooldown dimulai, dan Edge mencatat peringatan sekali; halaman tunggu tetap bisa membangunkan project dari browser pengunjung.
+- **Cek node.** Setiap 500 ms, Edge mengirim `HEAD /` dengan `Host` host yang ditahan ke setiap upstream route itu (timeout 2 detik, tanpa redirect). Project dianggap siap kalau tidak ada upstream yang menjawab dengan `Sakala-Sleeping: waking`. Error transport dihitung sebagai "tanpa penanda": tahanan dilepas dan proxy Caddy yang memutuskan jawabannya.
+- **Selesai.** Setiap tahanan menunggu sampai project siap, waktunya habis (`SAKALA_EDGE_HOLD_TIMEOUT_SECONDS`), wake ditolak, atau Edge berhenti, lalu mendapat 204. Handler tidak pernah menjawab selain 204. Tahanan yang waktunya habis membuat project masuk cooldown 120 detik, supaya reload halaman tunggu tidak ditahan berulang-ulang.
+
+Setiap tahanan yang dilepas menulis satu baris log `hold released` dengan `project_id`, `host`, `outcome`, dan `waited_ms`. Nilai `outcome`: `ready`, `timeout`, `over_project_cap`, `over_total_cap`, `cooldown`, `cannot_wake`, `no_wake_target`, `unknown_host`, `shutdown`, dan `cancelled` saat Caddy menutup koneksi sebelum tahanan selesai, misalnya karena pengunjung pergi. Setiap wake menulis `hold wake requested` dengan status dan `latency_ms`, atau `hold wake request failed`.
+
+Handler membaca daftar host dari tabel yang terakhir diterima Caddy, bukan dari respons API yang belum diterapkan. Saat start, socket lama (hanya kalau memang socket) dihapus, socket baru di-bind sebelum sync pertama, lalu diberi mode `0666` supaya Caddy yang berjalan sebagai user lain bisa terhubung. Direktorinya (`RuntimeDirectory=sakala-edge`, `0755`) yang menjaga file itu tidak bisa diganti orang lain. Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket, lalu semua tahanan dilepas dengan 204 dan koneksi yang menganggur ditutup.
+
+### Blok di `routes.caddy`
+
+Setiap route mendapat blok tahan sebelum blok biasanya. Contoh untuk satu node, dengan timeout 30 detik:
+
+```caddyfile
+# Project 0a6f7f3e-4f3b-4d0e-9b8e-1f1f1f1f1f1a
+@sakala_hold_blog_sakala_app {
+	host blog.sakala.app
+	method GET
+	header Sec-Fetch-Mode navigate
+}
+handle @sakala_hold_blog_sakala_app {
+	reverse_proxy 10.0.47.201:8180 {
+		@sakala_edge_waking {
+			status 503
+			header Sakala-Sleeping waking
+		}
+		handle_response @sakala_edge_waking {
+			reverse_proxy unix//run/sakala-edge/hold.sock 10.0.47.201:8180 {
+				lb_policy first
+				lb_try_duration 35s
+				lb_try_interval 100ms
+				fail_duration 5s
+				transport http {
+					response_header_timeout 32s
+					keepalive 10s
+				}
+				@sakala_edge_released status 204
+				handle_response @sakala_edge_released {
+				}
+			}
+			reverse_proxy 10.0.47.201:8180
+		}
+	}
+}
+@sakala_edge_blog_sakala_app host blog.sakala.app
+handle @sakala_edge_blog_sakala_app {
+	reverse_proxy 10.0.47.201:8180
+}
+```
+
+Route dengan beberapa node memakai opsi balancing yang sama dengan blok biasanya di kedua `reverse_proxy` ke node. Matcher blok tahan memakai awalan `@sakala_hold_`, bukan `@sakala_edge_`, supaya namanya tidak pernah sama dengan matcher route host lain. Site custom domain yang punya node mendapat blok yang sama dengan matcher `@sakala_hold` tanpa baris `host`, sebelum `reverse_proxy`-nya.
+
+Perilaku Caddy yang menjadi dasar blok ini dibuktikan dengan Caddy 2.11.3 sungguhan (`real_caddy_holds_a_navigation_until_the_node_wakes`):
+
+- `handle_response` yang kosong meneruskan request ke handler berikutnya, yaitu `reverse_proxy` kedua ke node.
+- Node adalah upstream kedua proxy handler (`lb_policy first`). Socket yang tidak ada atau yang ditinggal handler mati membuat request jatuh ke node dalam sekitar 0,1 detik, dan pengunjung mendapat halaman tunggu, bukan 502.
+- Handler yang mati di tengah tahanan juga jatuh ke node, karena `lb_try_duration` sama dengan timeout ditambah 5 detik. Dengan jendela 1 detik, handler yang mati 3 detik setelah tahanan mulai menghasilkan 502. `response_header_timeout` (timeout ditambah 2 detik) memastikan handler yang macet tidak menahan pengunjung lebih lama dari itu.
+- `caddy reload` saat ada tahanan selesai dalam sekitar 0,3 detik, dan request yang sedang ditahan selesai di konfigurasi lama.
+
+Setelah socket gagal sekali, Caddy tidak memakainya selama 5 detik (`fail_duration`), jadi selama Edge restart, navigasi mendapat halaman tunggu seperti tanpa fitur ini.
+
+Handler menerima paling banyak `SAKALA_EDGE_HOLD_MAX_TOTAL` ditambah 64 koneksi sekaligus; koneksi di atas itu langsung ditutup dan Caddy mengirim request-nya ke node. Handler menutup koneksi yang 30 detik tidak mengirim kepala request. Di hyper 1.9 batas ini juga berlaku untuk koneksi keep-alive yang menganggur menunggu request berikutnya, jadi blok tahan memberi transport Caddy `keepalive 10s`: Caddy selalu menutup koneksi yang menganggur lebih dulu, dan tidak pernah mengirim request ke koneksi yang sedang ditutup handler (Caddy akan menghitungnya sebagai handler gagal dan menghindari socket selama `fail_duration`). Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket sebelum menunggu tahanan selesai, jadi navigasi baru langsung jatuh ke node, tidak menunggu di antrean koneksi.
+
+### Kompatibilitas dan rollback
+
+| Kombinasi | Hasil |
+| --- | --- |
+| Agent tanpa header `Sakala-Sleeping` dengan Edge ini | Tidak ada penanda, jadi tidak ada yang ditahan. |
+| Project yang sudah tidur sebelum Agent di-upgrade | File route lamanya tidak berpenanda; baru ditahan setelah tidur berikutnya. |
+| Agent baru dengan Edge lama atau tanpa Edge | Header tambahan tidak berpengaruh. |
+| `SAKALA_EDGE_HOLD_ENABLED=false` | Render identik byte per byte dengan versi tanpa fitur ini, jadi tidak ada reload Caddy. |
+| Rollback Edge ke versi sebelumnya | Render biasa. Tahanan yang sedang berjalan jatuh ke node dan mendapat halaman tunggu. |
+
+Untuk mematikan fitur, set `SAKALA_EDGE_HOLD_ENABLED=false` lalu restart `sakala-edge`. Sync pertamanya menulis ulang kedua file tanpa blok tahan dan me-reload Caddy.
+
 ## Instalasi dengan systemd
 
 Repository deployment yang akan memasang Edge. Bahan contohnya ada di [`examples/edge/`](../examples/edge/):
 
-- `sakala-edge.service`: unit dengan user `sakala-edge`, `StateDirectory=sakala-edge` (mode `0755` supaya Caddy bisa membaca), dan hardening systemd. Service berhenti dengan SIGTERM; fetch yang sedang berjalan dibatalkan, tetapi penulisan dan rollback yang sedang berjalan diselesaikan dulu.
+- `sakala-edge.service`: unit dengan user `sakala-edge`, `StateDirectory=sakala-edge` (mode `0755` supaya Caddy bisa membaca), `RuntimeDirectory=sakala-edge` (mode `0755`, tempat socket handler tahan), `LimitNOFILE=4096` (setiap tahanan memakai satu koneksi), dan hardening systemd. Service berhenti dengan SIGTERM; fetch yang sedang berjalan dibatalkan, tetapi penulisan dan rollback yang sedang berjalan diselesaikan dulu, dan tahanan dilepas dengan 204.
 - `sakala-edge.polkit.rules`: mengizinkan user `sakala-edge` menjalankan `systemctl reload caddy`, tidak ada unit atau aksi lain.
 - `sakala-edge.env.example`: environment file, dipasang `root:sakala-edge 0640` karena memuat token.
 - `Caddyfile.example`: Caddyfile host.
@@ -401,4 +508,6 @@ cargo test -p sakala-edge
 cargo test -p sakala-edge --test edge_caddy_smoke_test -- --ignored --nocapture
 ```
 
-Test kedua opt-in karena butuh Docker dan `caddy:2.11.3-alpine`. Test pertamanya menjalankan Caddy sungguhan dengan Caddyfile statis yang mengimport file hasil Edge (satu site HTTP dan satu site `tls internal`), memvalidasi dan me-reload lewat `docker exec`, lalu memastikan request terbagi ke dua upstream, host tanpa route mendapat 404, dan mematikan satu upstream tidak menggagalkan request berikutnya. Test keduanya mendefinisikan snippet `sakala_custom_domain_tls` dengan `tls internal`, menerapkan tabel dengan dua custom domain, lalu memastikan lewat HTTPS dengan SNI masing-masing bahwa domain dengan upstream sampai ke aplikasi dengan `Host` asli, `X-Forwarded-Proto: https`, dan `X-Forwarded-For` buatan pengunjung ditimpa, domain tanpa upstream menjawab 404 dari snippet `sakala_not_found` beserta header-nya, HTTP diarahkan ke HTTPS, dan route project tetap jalan.
+`cargo test -p sakala-edge` juga menjalankan `edge_hold_test`, yang mengirim request HTTP/1.1 mentah ke socket handler tahan dengan wiremock sebagai endpoint wake dan node: tahanan dilepas setelah node berhenti menjawab waking, wake dikirim tanpa kredensial dan body dengan `User-Agent` Edge, cek node memakai `Host` apa adanya, 409 melepas tahanan dan memulai cooldown, 403 melepas tahanan seketika, host yang tidak dikenal langsung dilepas, shutdown menjawab semua tahanan dan menghapus socket, serta bind hanya mengganti socket lama, bukan file lain. Unit test registry berjalan dengan jam yang dijeda (cap per project dan total, timeout lalu cooldown, 409, 404, wake yang diulang dan dibagi bersama, lepas saat cek pertama tanpa penanda, shutdown).
+
+Test kedua opt-in karena butuh Docker dan `caddy:2.11.3-alpine`. Test pertamanya menjalankan Caddy sungguhan dengan Caddyfile statis yang mengimport file hasil Edge (satu site HTTP dan satu site `tls internal`), memvalidasi dan me-reload lewat `docker exec`, lalu memastikan request terbagi ke dua upstream, host tanpa route mendapat 404, dan mematikan satu upstream tidak menggagalkan request berikutnya. Test keduanya mendefinisikan snippet `sakala_custom_domain_tls` dengan `tls internal`, menerapkan tabel dengan dua custom domain, lalu memastikan lewat HTTPS dengan SNI masing-masing bahwa domain dengan upstream sampai ke aplikasi dengan `Host` asli, `X-Forwarded-Proto: https`, dan `X-Forwarded-For` buatan pengunjung ditimpa, domain tanpa upstream menjawab 404 dari snippet `sakala_not_found` beserta header-nya, HTTP diarahkan ke HTTPS, dan route project tetap jalan. Test ketiganya, `real_caddy_holds_a_navigation_until_the_node_wakes`, menjalankan router node sungguhan yang melayani halaman tidur asli dari runtime, handler tahan di proses test, dan Caddy Edge dengan blok tahan, lalu membuktikan: navigasi mendapat 200 setelah node bangun; GET tanpa `Sec-Fetch-Mode`, POST, dan HEAD langsung mendapat 503; halaman unavailable tidak ditahan; reload Caddy saat tahanan berjalan tidak menunggu tahanan itu dan tahanannya tetap mendapat aplikasi; custom domain ditahan lewat HTTPS dan membangunkan project lewat label route project-nya; timeout menghasilkan halaman tunggu dan navigasi berikutnya tidak ditahan; socket yang tidak ada, socket basi, dan handler yang mati di tengah tahanan menghasilkan halaman tunggu, bukan 502; serta dengan fitur mati kedua file sama persis dengan render tanpa fitur ini dan tidak ada yang ditahan.

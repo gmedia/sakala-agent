@@ -6,12 +6,20 @@ use sakala_edge::{
     caddy::{COMMAND_TIMEOUT, CaddyControl},
     config,
     files::EdgeFiles,
+    hold::{
+        HoldIndex,
+        registry::{HttpBackend, Registry},
+        server::HoldListener,
+    },
     source::RouteSource,
     sync::EdgeSync,
 };
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -36,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
         config.validate_command,
         config.reload_command,
     );
-    let sync = EdgeSync::new(
+    let mut sync = EdgeSync::new(
         source,
         config.policy,
         caddy,
@@ -45,11 +53,50 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let shutdown = CancellationToken::new();
+    let mut hold_worker = None;
+    if let Some(hold) = config.hold {
+        info!(
+            socket = %hold.socket.display(),
+            wake_url = hold.wake_url.as_ref().map(tracing::field::display),
+            timeout_seconds = hold.limits.timeout.as_secs(),
+            max_per_project = hold.limits.max_per_project,
+            max_total = hold.limits.max_total,
+            "holding navigations to waking projects"
+        );
+        if hold.wake_url.is_none() {
+            warn!(
+                "{} is not set: navigations are held until the nodes answer, but nothing wakes the project",
+                config::HOLD_WAKE_URL
+            );
+        }
+        // Bound before the first sync renders routes that point at it.
+        let listener = HoldListener::bind(&hold.socket).with_context(|| {
+            format!(
+                "failed to listen on the hold socket {}",
+                hold.socket.display()
+            )
+        })?;
+        let (index, served) = watch::channel(HoldIndex::default());
+        sync = sync.with_hold(hold.render(), index);
+        let registry = Registry::new(
+            HttpBackend::new(hold.wake_url).context("failed to build the hold HTTP client")?,
+            hold.limits,
+            shutdown.clone(),
+        );
+        hold_worker = Some(tokio::spawn(listener.serve(
+            registry,
+            served,
+            shutdown.clone(),
+        )));
+    }
     let worker = tokio::spawn(sync.run(shutdown.clone()));
     wait_for_shutdown_signal().await?;
     info!("shutdown signal received");
     shutdown.cancel();
     worker.await.context("route sync task failed")?;
+    if let Some(hold_worker) = hold_worker {
+        hold_worker.await.context("hold handler task failed")?;
+    }
     Ok(())
 }
 
