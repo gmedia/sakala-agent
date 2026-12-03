@@ -60,7 +60,8 @@ pub async fn run(
         config.max_concurrent_commands,
         config.max_concurrent_jobs,
         Arc::clone(&metrics),
-    );
+    )
+    .with_reserved_wake_slots(config.reserved_wake_slots);
 
     'polling: loop {
         let panicked = executions.reap_completed();
@@ -166,13 +167,17 @@ pub async fn run(
 /// start remain pending in the control plane and will be considered again on a
 /// later poll. A project may own at most one active command at a time, except
 /// for job runs, which have a pool of their own and never hold the project.
+/// A wake that finds every heavy slot taken may use a reserved wake slot; it
+/// still holds its project like any other command.
 struct CommandExecutions {
     heavy_limit: usize,
     lightweight_limit: usize,
     job_limit: usize,
+    wake_limit: usize,
     active_heavy: usize,
     active_lightweight: usize,
     active_jobs: usize,
+    active_wakes: usize,
     active_projects: HashSet<Uuid>,
     metrics: Arc<SchedulerMetrics>,
     task_metadata: HashMap<tokio::task::Id, TaskMetadata>,
@@ -188,6 +193,10 @@ enum Pool {
     Lightweight,
     /// `RunJob`: `SAKALA_MAX_CONCURRENT_JOBS`, outside the project's queue.
     Job,
+    /// `WakeProject` once every heavy slot is taken:
+    /// `SAKALA_RESERVED_WAKE_SLOTS`. A visitor waits on a wake, so it must not
+    /// queue behind builds.
+    Wake,
 }
 
 impl Pool {
@@ -216,9 +225,11 @@ impl CommandExecutions {
             heavy_limit: limit,
             lightweight_limit: 1,
             job_limit,
+            wake_limit: 0,
             active_heavy: 0,
             active_lightweight: 0,
             active_jobs: 0,
+            active_wakes: 0,
             active_projects: HashSet::new(),
             metrics,
             task_metadata: HashMap::new(),
@@ -226,11 +237,18 @@ impl CommandExecutions {
         }
     }
 
+    /// Slots only a wake may use, once the heavy pool is full.
+    fn with_reserved_wake_slots(mut self, slots: usize) -> Self {
+        self.wake_limit = slots;
+        self
+    }
+
     fn active_in(&mut self, pool: Pool) -> &mut usize {
         match pool {
             Pool::Heavy => &mut self.active_heavy,
             Pool::Lightweight => &mut self.active_lightweight,
             Pool::Job => &mut self.active_jobs,
+            Pool::Wake => &mut self.active_wakes,
         }
     }
 
@@ -239,6 +257,21 @@ impl CommandExecutions {
             Pool::Heavy => self.heavy_limit,
             Pool::Lightweight => self.lightweight_limit,
             Pool::Job => self.job_limit,
+            Pool::Wake => self.wake_limit,
+        }
+    }
+
+    /// The pool `command_type` starts in now: its own, except that a wake
+    /// takes a reserved wake slot while every heavy slot is in use.
+    fn pool_for(&self, command_type: CommandType) -> Pool {
+        let pool = Pool::of(command_type);
+        if pool == Pool::Heavy
+            && command_type == CommandType::WakeProject
+            && self.active_heavy >= self.heavy_limit
+        {
+            Pool::Wake
+        } else {
+            pool
         }
     }
 
@@ -256,7 +289,7 @@ impl CommandExecutions {
         F: Future<Output = ()> + Send + 'static,
     {
         let command_id = command.id;
-        let pool = Pool::of(command.command_type);
+        let pool = self.pool_for(command.command_type);
         // A job runs next to the project's own commands, so it holds no project.
         let project_id = command.project_id.filter(|_| pool != Pool::Job);
         let limit = self.limit_of(pool);
@@ -676,6 +709,84 @@ mod tests {
         assert!(!executions.try_start(job, CancellationToken::new(), async {}));
         assert_eq!(executions.len(), 1);
         token.cancel();
+        executions.wait_for_tasks().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_is_claimed_while_every_heavy_slot_runs_a_deploy() {
+        let mut executions = CommandExecutions::new(4, 2, Arc::new(SchedulerMetrics::default()))
+            .with_reserved_wake_slots(1);
+        let builds = CancellationToken::new();
+        let projects = (0..4).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        for project in &projects {
+            let builds = builds.clone();
+            assert!(executions.try_start(
+                command(Some(*project)),
+                CancellationToken::new(),
+                async move { builds.cancelled().await }
+            ));
+        }
+        assert!(
+            !executions.try_start(
+                command(Some(Uuid::new_v4())),
+                CancellationToken::new(),
+                async {}
+            ),
+            "a fifth deploy waits"
+        );
+        // A project's own command still comes first: its wake waits for it.
+        assert!(!executions.try_start(
+            command_with_type(Some(projects[0]), CommandType::WakeProject),
+            CancellationToken::new(),
+            async {}
+        ));
+
+        let wake = CancellationToken::new();
+        let waking = wake.clone();
+        assert!(executions.try_start(
+            command_with_type(Some(Uuid::new_v4()), CommandType::WakeProject),
+            CancellationToken::new(),
+            async move { waking.cancelled().await }
+        ));
+        assert_eq!((executions.active_heavy, executions.active_wakes), (4, 1));
+        assert!(
+            !executions.try_start(
+                command_with_type(Some(Uuid::new_v4()), CommandType::WakeProject),
+                CancellationToken::new(),
+                async {}
+            ),
+            "the reserved slot is taken"
+        );
+        assert!(
+            !executions.try_start(
+                command(Some(Uuid::new_v4())),
+                CancellationToken::new(),
+                async {}
+            ),
+            "only a wake may use the reserved slot"
+        );
+
+        wake.cancel();
+        builds.cancel();
+        executions.wait_for_tasks().await;
+        assert_eq!((executions.active_heavy, executions.active_wakes), (0, 0));
+        assert!(executions.active_projects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wake_uses_a_heavy_slot_while_one_is_free() {
+        let mut executions = CommandExecutions::new(4, 2, Arc::new(SchedulerMetrics::default()))
+            .with_reserved_wake_slots(1);
+        let wake = CancellationToken::new();
+        let waking = wake.clone();
+
+        assert!(executions.try_start(
+            command_with_type(Some(Uuid::new_v4()), CommandType::WakeProject),
+            CancellationToken::new(),
+            async move { waking.cancelled().await }
+        ));
+        assert_eq!((executions.active_heavy, executions.active_wakes), (1, 0));
+        wake.cancel();
         executions.wait_for_tasks().await;
     }
 

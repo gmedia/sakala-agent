@@ -186,9 +186,28 @@ impl CaddyFileRouteManager {
         custom_domains: &[String],
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
+        self.replace_route_with(
+            project_id,
+            content,
+            custom_domains,
+            RouterCheck::ValidateThenReload,
+            reporter,
+        )
+        .await
+    }
+
+    async fn replace_route_with(
+        &self,
+        project_id: Uuid,
+        content: String,
+        custom_domains: &[String],
+        check: RouterCheck,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
         let _mutation_guard = self.mutation_lock.lock().await;
         ensure_unclaimed(&self.sites_dir, project_id, custom_domains).await?;
-        self.write_and_reload(project_id, content, reporter).await
+        self.write_and_reload_with(project_id, content, check, reporter)
+            .await
     }
 
     async fn write_and_reload(
@@ -197,8 +216,28 @@ impl CaddyFileRouteManager {
         content: String,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
+        self.write_and_reload_with(
+            project_id,
+            content,
+            RouterCheck::ValidateThenReload,
+            reporter,
+        )
+        .await
+    }
+
+    async fn write_and_reload_with(
+        &self,
+        project_id: Uuid,
+        content: String,
+        check: RouterCheck,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
         let snapshot = write_route(&self.sites_dir, project_id, content).await?;
-        if let Err(error) = self.reloader.validate_and_reload(reporter).await {
+        let applied = match check {
+            RouterCheck::ValidateThenReload => self.reloader.validate_and_reload(reporter).await,
+            RouterCheck::ReloadOnly => self.reloader.reload(reporter).await,
+        };
+        if let Err(error) = applied {
             snapshot.restore().await?;
             self.reloader.reload_after_rollback().await;
             return Err(error);
@@ -237,6 +276,19 @@ async fn ensure_unclaimed(
         }
     }
     Ok(())
+}
+
+/// How the router takes a written route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouterCheck {
+    /// `caddy validate`, then `caddy reload`: every route change but a wake.
+    ValidateThenReload,
+    /// `caddy reload` alone. Caddy's reload refuses an invalid configuration
+    /// and keeps serving the running one, which is all the validation adds;
+    /// verified on `caddy:2.11.3-alpine` for an adapt error, an unknown module,
+    /// and a provisioning error. Used when a wake puts the serving route back,
+    /// to save one `docker exec` while a visitor waits.
+    ReloadOnly,
 }
 
 struct RouteSnapshot {
@@ -554,6 +606,21 @@ impl RouteManager for CaddyFileRouteManager {
             route.project_id,
             serving_route(route),
             &route.custom_domains,
+            reporter,
+        )
+        .await
+    }
+
+    async fn activate_after_wake(
+        &self,
+        route: &RouteSpec,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.replace_route_with(
+            route.project_id,
+            serving_route(route),
+            &route.custom_domains,
+            RouterCheck::ReloadOnly,
             reporter,
         )
         .await

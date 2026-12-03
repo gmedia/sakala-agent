@@ -113,6 +113,19 @@ pub trait RouteManager: Send + Sync {
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError>;
 
+    /// [`RouteManager::activate`] for a wake, which puts the serving route
+    /// back over the project's sleeping page while a visitor waits. A router
+    /// whose reload already refuses an invalid route, keeping the old one, may
+    /// skip its separate validation here. Restored like `activate` when the
+    /// router refuses it.
+    async fn activate_after_wake(
+        &self,
+        route: &RouteSpec,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.activate(route, reporter).await
+    }
+
     /// Replaces the project's route with a sleeping page: one that says the
     /// project is waking up and asks the control plane to wake it, or one that
     /// says it is not available. Validated and reloaded like
@@ -147,6 +160,13 @@ pub trait RouteManager: Send + Sync {
 pub trait CaddyReloader: Send + Sync {
     async fn validate_and_reload(&self, reporter: &dyn RuntimeReporter)
     -> Result<(), RuntimeError>;
+
+    /// Reloads without a separate validation first. Only for a reload that
+    /// itself refuses an invalid configuration and keeps the running one, as
+    /// `caddy reload` does. Validates too unless the reloader says otherwise.
+    async fn reload(&self, reporter: &dyn RuntimeReporter) -> Result<(), RuntimeError> {
+        self.validate_and_reload(reporter).await
+    }
 
     async fn reload_after_rollback(&self);
 }

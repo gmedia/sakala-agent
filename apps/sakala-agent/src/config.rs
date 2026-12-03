@@ -3,6 +3,7 @@ use std::{collections::HashMap, env, fmt, path::PathBuf, str::FromStr, time::Dur
 use clap::Parser;
 use sakala_agent_core::{
     AgentConfig, CoreError, EDGE_ADDRESS_ENV, MAX_CONCURRENT_JOBS_ENV, REGION_ENV,
+    RESERVED_WAKE_SLOTS_ENV,
     heartbeat::{
         metrics::{
             DEFAULT_METRICS_INTERVAL, MAX_METRICS_INTERVAL, METRICS_INTERVAL_ENV,
@@ -357,6 +358,9 @@ struct Cli {
     #[arg(long, env = MAX_CONCURRENT_JOBS_ENV)]
     max_concurrent_jobs: Option<String>,
 
+    #[arg(long, env = RESERVED_WAKE_SLOTS_ENV)]
+    reserved_wake_slots: Option<String>,
+
     #[arg(long, env = "SAKALA_MAX_CONCURRENT_BUILDS")]
     max_concurrent_builds: Option<String>,
 
@@ -564,6 +568,11 @@ pub fn load() -> Result<AppConfig, CoreError> {
         &mut values,
         MAX_CONCURRENT_JOBS_ENV,
         cli.max_concurrent_jobs,
+    );
+    insert(
+        &mut values,
+        RESERVED_WAKE_SLOTS_ENV,
+        cli.reserved_wake_slots,
     );
     insert(
         &mut values,
@@ -1582,6 +1591,27 @@ mod tests {
                 "{capability}"
             );
         }
+    }
+
+    #[test]
+    fn one_slot_is_reserved_for_wakes_by_default() {
+        let config = from_values(&HashMap::new()).expect("default app config should load");
+        assert_eq!(config.agent.reserved_wake_slots, 1);
+
+        let config = from_values(&HashMap::from([(
+            "SAKALA_RESERVED_WAKE_SLOTS".to_owned(),
+            "2".to_owned(),
+        )]))
+        .expect("custom value loads");
+        assert_eq!(config.agent.reserved_wake_slots, 2);
+        assert_eq!(config.agent.max_concurrent_commands, 4, "independent");
+
+        let error = from_values(&HashMap::from([(
+            "SAKALA_RESERVED_WAKE_SLOTS".to_owned(),
+            "0".to_owned(),
+        )]))
+        .expect_err("zero is refused");
+        assert!(error.to_string().contains("greater than zero"), "{error}");
     }
 
     #[test]

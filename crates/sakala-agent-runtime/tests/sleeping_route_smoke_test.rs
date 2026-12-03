@@ -310,9 +310,10 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     let (_, visited) = traffic_of_project().await.flatten().expect("listed");
     assert!(visited > first_read, "{visited} after {first_read}");
 
-    // Wake writes the serving route over the sleeping one; Caddy accepts it.
+    // Wake writes the serving route over the sleeping one with `caddy reload`
+    // alone; Caddy accepts it.
     routes
-        .activate(
+        .activate_after_wake(
             &RouteSpec {
                 custom_domains: Vec::new(),
                 project_id,
@@ -396,7 +397,7 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
 
     // Wake swaps the unavailable page for the serving route like any other.
     routes
-        .activate(
+        .activate_after_wake(
             &RouteSpec {
                 custom_domains: Vec::new(),
                 project_id,
