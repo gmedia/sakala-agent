@@ -90,7 +90,12 @@ impl HoldListener {
         let Self { listener, path } = self;
         let connections = TaskTracker::new();
         let slots = std::sync::Arc::new(Semaphore::new(
-            registry.limits().max_total + CONNECTION_MARGIN,
+            // Config caps max_total at MAX_HOLDS; saturating only as a backstop.
+            registry
+                .limits()
+                .max_total
+                .saturating_add(CONNECTION_MARGIN)
+                .min(Semaphore::MAX_PERMITS),
         ));
         info!(socket = %path.display(), "hold handler listening");
         loop {

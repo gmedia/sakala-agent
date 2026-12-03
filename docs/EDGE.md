@@ -204,8 +204,8 @@ Semua variabel juga bisa diberikan sebagai flag CLI (`--api-url`, `--edge-token`
 | `SAKALA_EDGE_HOLD_ENABLED` | `false` | `true` menyalakan [fitur tahan](#menahan-navigasi-sampai-aplikasi-bangun). Selain `true` dan `false` ditolak. Selama `false`, variabel `HOLD_*` lain tidak dibaca sama sekali, dan `routes.caddy` serta `custom-domains.caddy` sama byte per byte dengan versi tanpa fitur ini. |
 | `SAKALA_EDGE_HOLD_WAKE_URL` | kosong | Endpoint wake publik dengan `{label}` tepat sekali di path, misalnya `https://api.sakala.dev/api/v1/public/projects/{label}/wake`. `http` atau `https`, tanpa kredensial, query, atau fragment. Kalau kosong, navigasi tetap ditahan tetapi tidak ada yang membangunkan project (untuk upstream yang bukan node Sakala), dan Edge mencatat peringatan saat start. |
 | `SAKALA_EDGE_HOLD_TIMEOUT_SECONDS` | `30` | Lama tahanan paling lama, 1 sampai 60 detik. |
-| `SAKALA_EDGE_HOLD_MAX_PER_PROJECT` | `50` | Tahanan bersamaan per project, minimal 1. |
-| `SAKALA_EDGE_HOLD_MAX_TOTAL` | `500` | Tahanan bersamaan untuk semua project, minimal sebesar nilai per project. |
+| `SAKALA_EDGE_HOLD_MAX_PER_PROJECT` | `50` | Tahanan bersamaan per project, 1 sampai 2000. |
+| `SAKALA_EDGE_HOLD_MAX_TOTAL` | `500` | Tahanan bersamaan untuk semua project, minimal sebesar nilai per project dan paling banyak 2000. Batas atas itu, ditambah 64 koneksi cadangan dan socket lain milik Edge, tetap jauh di bawah `LimitNOFILE=4096` di unit. |
 | `SAKALA_EDGE_HOLD_SOCKET` | `/run/sakala-edge/hold.sock` | Unix socket handler tahan. Path absolut, hanya `[A-Za-z0-9/._-]`, karena ditulis ke `routes.caddy`. |
 
 Edge tidak membaca file `.env` sendiri; systemd memberikannya lewat `EnvironmentFile`. Contoh ada di [`examples/edge/sakala-edge.env.example`](../examples/edge/sakala-edge.env.example).

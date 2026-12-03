@@ -50,6 +50,10 @@ pub const DEFAULT_MAX_PER_PROJECT: usize = 50;
 /// Navigations held at once for all projects, by default. Each costs one
 /// connection from Caddy to the handler and one file descriptor.
 pub const DEFAULT_MAX_TOTAL: usize = 500;
+/// The most either cap may be set to. With [`CONNECTION_MARGIN`] and the
+/// sockets Edge needs besides, it stays well under the unit's
+/// `LimitNOFILE=4096`, and far under the largest semaphore tokio allows.
+pub const MAX_HOLDS: usize = 2_000;
 
 /// How often the nodes of a project with holds are checked.
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(500);

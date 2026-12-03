@@ -13,7 +13,7 @@ use crate::{
     files::CUSTOM_DOMAINS_FILE,
     hold::{
         self, DEFAULT_MAX_PER_PROJECT, DEFAULT_MAX_TOTAL, DEFAULT_SOCKET, DEFAULT_TIMEOUT,
-        HoldConfig, HoldLimits, MAX_TIMEOUT, MIN_TIMEOUT, WakeUrlTemplate,
+        HoldConfig, HoldLimits, MAX_HOLDS, MAX_TIMEOUT, MIN_TIMEOUT, WakeUrlTemplate,
     },
     sync::SyncTiming,
     table::{RoutePolicy, UpstreamAllowlist},
@@ -223,8 +223,8 @@ fn hold(values: &HashMap<String, String>) -> Result<Option<HoldConfig>, ConfigEr
             MAX_TIMEOUT.as_secs()
         )));
     }
-    let max_per_project = count(values, HOLD_MAX_PER_PROJECT, DEFAULT_MAX_PER_PROJECT)?;
-    let max_total = count(values, HOLD_MAX_TOTAL, DEFAULT_MAX_TOTAL)?;
+    let max_per_project = hold_count(values, HOLD_MAX_PER_PROJECT, DEFAULT_MAX_PER_PROJECT)?;
+    let max_total = hold_count(values, HOLD_MAX_TOTAL, DEFAULT_MAX_TOTAL)?;
     if max_total < max_per_project {
         return Err(ConfigError(format!(
             "{HOLD_MAX_TOTAL} ({max_total}) must be at least {HOLD_MAX_PER_PROJECT} ({max_per_project})"
@@ -243,8 +243,8 @@ fn hold(values: &HashMap<String, String>) -> Result<Option<HoldConfig>, ConfigEr
     }))
 }
 
-/// A whole number of at least one.
-fn count(
+/// A number of holds, from 1 to [`MAX_HOLDS`].
+fn hold_count(
     values: &HashMap<String, String>,
     key: &str,
     default: usize,
@@ -255,8 +255,8 @@ fn count(
             .parse::<usize>()
             .map_err(|_| ConfigError(format!("{key} must be a whole number")))?,
     };
-    if count == 0 {
-        return Err(ConfigError(format!("{key} must be at least 1")));
+    if !(1..=MAX_HOLDS).contains(&count) {
+        return Err(ConfigError(format!("{key} must be from 1 to {MAX_HOLDS}")));
     }
     Ok(count)
 }
@@ -419,6 +419,20 @@ mod tests {
     }
 
     #[test]
+    fn the_hold_caps_go_up_to_their_bound() {
+        let hold = from_values(&values(&[
+            (HOLD_ENABLED, "true"),
+            (HOLD_MAX_PER_PROJECT, "2000"),
+            (HOLD_MAX_TOTAL, "2000"),
+        ]))
+        .expect("valid")
+        .hold
+        .expect("enabled");
+        assert_eq!(hold.limits.max_per_project, MAX_HOLDS);
+        assert_eq!(hold.limits.max_total, MAX_HOLDS);
+    }
+
+    #[test]
     fn invalid_hold_settings_stop_the_service_with_the_variable_name() {
         for (pairs, expected) in [
             (vec![(HOLD_ENABLED, "yes")], HOLD_ENABLED),
@@ -431,6 +445,12 @@ mod tests {
             (vec![(HOLD_MAX_PER_PROJECT, "0")], HOLD_MAX_PER_PROJECT),
             (vec![(HOLD_MAX_PER_PROJECT, "many")], HOLD_MAX_PER_PROJECT),
             (vec![(HOLD_MAX_TOTAL, "10")], HOLD_MAX_TOTAL),
+            (vec![(HOLD_MAX_TOTAL, "2001")], HOLD_MAX_TOTAL),
+            (
+                vec![(HOLD_MAX_TOTAL, "18446744073709551615")],
+                HOLD_MAX_TOTAL,
+            ),
+            (vec![(HOLD_MAX_PER_PROJECT, "2001")], HOLD_MAX_PER_PROJECT),
             (vec![(HOLD_SOCKET, "hold.sock")], HOLD_SOCKET),
             (vec![(HOLD_SOCKET, "/run/{env.HOME}")], HOLD_SOCKET),
         ] {
