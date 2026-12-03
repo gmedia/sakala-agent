@@ -21,7 +21,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::{net::UnixListener, sync::watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     HoldIndex,
@@ -34,6 +34,9 @@ use super::{
 pub const SOCKET_MODE: u32 = 0o666;
 /// How long a stop waits for released holds to be answered.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Pause after a failed accept, such as running out of file descriptors, so
+/// the loop does not spin and flood the log while the condition lasts.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// A bound socket, ready to serve.
 pub struct HoldListener {
@@ -88,6 +91,7 @@ impl HoldListener {
                     Ok((stream, _)) => stream,
                     Err(error) => {
                         warn!(error = %error, "hold handler could not accept a connection");
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
                         continue;
                     }
                 },
@@ -106,8 +110,14 @@ impl HoldListener {
                 tokio::pin!(connection);
                 tokio::select! {
                     result = connection.as_mut() => {
-                        if let Err(error) = result {
-                            warn!(error = %error, "hold connection failed");
+                        match result {
+                            Ok(()) => {}
+                            // Caddy hung up during a hold; the hold logged
+                            // itself as cancelled.
+                            Err(error) if error.is_incomplete_message() => {
+                                debug!(error = %error, "hold connection closed by Caddy");
+                            }
+                            Err(error) => warn!(error = %error, "hold connection failed"),
                         }
                     }
                     () = shutdown.cancelled() => {

@@ -287,7 +287,7 @@ pub enum Outcome {
     /// The project is cooling down and was not held.
     Cooldown,
     /// The control plane refused to wake the project (409), or the wake URL
-    /// is wrong (404).
+    /// cannot be used (404, 403, or another 4xx but 408 and 429).
     CannotWake,
     /// A wake URL is set, but the table has no label for the project.
     NoWakeTarget,
@@ -295,6 +295,9 @@ pub enum Outcome {
     UnknownHost,
     /// `sakala-edge` is stopping.
     Shutdown,
+    /// Caddy closed the connection before the hold ended, for example
+    /// because the visitor left.
+    Cancelled,
 }
 
 impl Outcome {
@@ -310,6 +313,7 @@ impl Outcome {
             Self::NoWakeTarget => "no_wake_target",
             Self::UnknownHost => "unknown_host",
             Self::Shutdown => "shutdown",
+            Self::Cancelled => "cancelled",
         }
     }
 }

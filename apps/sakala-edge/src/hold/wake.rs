@@ -18,9 +18,12 @@ pub enum WakeAnswer {
     /// 409: the control plane will not wake the project, for example because
     /// its workspace is full. Release its holds.
     Refused,
-    /// 404: the wake URL is wrong for this control plane. Release the holds.
-    NotFound,
-    /// 429, 5xx, any other status, or no answer. Keep waiting: the node check
+    /// Any other 4xx but 408 and 429: the wake URL is wrong for this control
+    /// plane (404), or something in front of it refuses Edge, such as a bot
+    /// check answering 403. Asking again will not help, so release the holds:
+    /// the waking page can still wake the project from the visitor's browser.
+    Unusable(StatusCode),
+    /// 408, 429, 5xx, a redirect, or no answer. Keep waiting: the node check
     /// decides, and the next wake goes out after the repeat interval.
     Retry,
 }
@@ -31,7 +34,8 @@ impl WakeAnswer {
         match status {
             status if status.is_success() => Self::Accepted,
             StatusCode::CONFLICT => Self::Refused,
-            StatusCode::NOT_FOUND => Self::NotFound,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Self::Retry,
+            status if status.is_client_error() => Self::Unusable(status),
             _ => Self::Retry,
         }
     }
@@ -100,9 +104,17 @@ mod tests {
             (StatusCode::OK, WakeAnswer::Accepted),
             (StatusCode::ACCEPTED, WakeAnswer::Accepted),
             (StatusCode::CONFLICT, WakeAnswer::Refused),
-            (StatusCode::NOT_FOUND, WakeAnswer::NotFound),
+            (
+                StatusCode::NOT_FOUND,
+                WakeAnswer::Unusable(StatusCode::NOT_FOUND),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                WakeAnswer::Unusable(StatusCode::FORBIDDEN),
+            ),
+            (StatusCode::GONE, WakeAnswer::Unusable(StatusCode::GONE)),
             (StatusCode::TOO_MANY_REQUESTS, WakeAnswer::Retry),
-            (StatusCode::FORBIDDEN, WakeAnswer::Retry),
+            (StatusCode::REQUEST_TIMEOUT, WakeAnswer::Retry),
             (StatusCode::BAD_GATEWAY, WakeAnswer::Retry),
             (StatusCode::MOVED_PERMANENTLY, WakeAnswer::Retry),
         ] {

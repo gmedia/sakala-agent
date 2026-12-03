@@ -114,8 +114,9 @@ struct Inner<B> {
     limits: HoldLimits,
     shutdown: CancellationToken,
     state: Mutex<State>,
-    /// A 404 from the wake URL is logged as a warning once, not per project.
-    not_found_warned: AtomicBool,
+    /// A wake URL that cannot be used is logged as a warning once, not per
+    /// project.
+    unusable_warned: AtomicBool,
 }
 
 impl<B> Inner<B> {
@@ -140,11 +141,12 @@ impl<B> Inner<B> {
                 self.cool_down(project_id);
                 true
             }
-            WakeAnswer::NotFound => {
-                if !self.not_found_warned.swap(true, Ordering::Relaxed) {
+            WakeAnswer::Unusable(status) => {
+                if !self.unusable_warned.swap(true, Ordering::Relaxed) {
                     warn!(
                         %project_id,
-                        "the wake URL answered 404; check SAKALA_EDGE_HOLD_WAKE_URL"
+                        status = status.as_u16(),
+                        "the wake URL refused Edge; check SAKALA_EDGE_HOLD_WAKE_URL and what is in front of the API"
                     );
                 }
                 self.cool_down(project_id);
@@ -163,6 +165,28 @@ impl<B> Inner<B> {
         if empty && let Some(project) = state.projects.remove(&project_id) {
             project.stop.cancel();
         }
+    }
+}
+
+/// Writes the one `hold released` line of a hold when it ends, also when
+/// Caddy hangs up first and the request future is dropped mid-hold, which
+/// is logged as [`Outcome::Cancelled`].
+struct ReleaseLog<'a> {
+    project_id: Option<Uuid>,
+    host: &'a str,
+    started: Instant,
+    outcome: Option<Outcome>,
+}
+
+impl Drop for ReleaseLog<'_> {
+    fn drop(&mut self) {
+        info!(
+            project_id = self.project_id.map(tracing::field::display),
+            host = self.host,
+            outcome = self.outcome.unwrap_or(Outcome::Cancelled).as_str(),
+            waited_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "hold released"
+        );
     }
 }
 
@@ -207,7 +231,7 @@ impl<B: HoldBackend> Registry<B> {
                 limits,
                 shutdown,
                 state: Mutex::new(State::default()),
-                not_found_warned: AtomicBool::new(false),
+                unusable_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -227,7 +251,12 @@ impl<B: HoldBackend> Registry<B> {
     /// ends otherwise, and logs one line with the outcome. `target` is the
     /// host's entry in the served table, `None` for an unknown host.
     pub async fn hold(&self, host: &str, target: Option<&HoldTarget>) -> Outcome {
-        let started = Instant::now();
+        let mut log = ReleaseLog {
+            project_id: target.map(|target| target.project_id),
+            host,
+            started: Instant::now(),
+            outcome: None,
+        };
         let outcome = match target {
             None => Outcome::UnknownHost,
             Some(target) => match self.admit(host, target) {
@@ -235,13 +264,7 @@ impl<B: HoldBackend> Registry<B> {
                 Admission::Held(guard, phase) => self.wait(guard, phase).await,
             },
         };
-        info!(
-            project_id = target.map(|target| tracing::field::display(target.project_id)),
-            host,
-            outcome = outcome.as_str(),
-            waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "hold released"
-        );
+        log.outcome = Some(outcome);
         outcome
     }
 
@@ -612,7 +635,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_wake_url_answering_404_releases_and_cools_down() {
         let registry = registry(
-            FakeBackend::answering(&[WakeAnswer::NotFound]),
+            FakeBackend::answering(&[WakeAnswer::Unusable(reqwest::StatusCode::NOT_FOUND)]),
             HoldLimits::default(),
         );
 
@@ -620,7 +643,7 @@ mod tests {
             registry.hold(HOST, Some(&target(1))).await,
             Outcome::CannotWake
         );
-        assert!(registry.inner.not_found_warned.load(Ordering::Relaxed));
+        assert!(registry.inner.unusable_warned.load(Ordering::Relaxed));
         assert_eq!(
             registry.hold(HOST, Some(&target(1))).await,
             Outcome::Cooldown

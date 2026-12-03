@@ -232,6 +232,27 @@ async fn a_refused_wake_releases_at_once_and_the_project_cools_down() {
 }
 
 #[tokio::test]
+async fn a_wake_url_that_refuses_edge_releases_at_once() {
+    let (node_server, _node) = node().await;
+    // Such as a bot check in front of the API.
+    let api = api(403).await;
+    let handler = handler(&node_server, Some(&api)).await;
+
+    let started = Instant::now();
+    let response = navigate(&handler.socket, HOST).await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(api.received_requests().await.expect("recorded").len(), 1);
+
+    handler.shutdown.cancel();
+    handler.task.await.expect("handler");
+}
+
+#[tokio::test]
 async fn an_unknown_host_is_released_without_a_wake() {
     let (node_server, _node) = node().await;
     let api = api(202).await;
