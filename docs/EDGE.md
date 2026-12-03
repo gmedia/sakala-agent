@@ -416,13 +416,13 @@ Yang ditahan hanya `GET` dengan `Sec-Fetch-Mode: navigate`, yaitu browser yang m
 ### Handler tahan
 
 - **Admission**, berurutan: project yang sedang cooldown langsung dilepas tanpa wake; kalau semua slot (`SAKALA_EDGE_HOLD_MAX_TOTAL`) penuh, request dilepas, tetapi project tetap dibangunkan paling banyak sekali per 15 detik; kalau slot project penuh (`SAKALA_EDGE_HOLD_MAX_PER_PROJECT`), request dilepas. Host yang tidak ada di tabel yang sedang dilayani, dan host tanpa label project saat wake URL diisi, langsung dilepas.
-- **Wake.** Tahanan pertama sebuah project memulai satu loop untuk project itu: `POST` tanpa body dan tanpa kredensial ke `SAKALA_EDGE_HOLD_WAKE_URL` dengan `{label}` diganti, segera lalu setiap 15 detik selama masih ada tahanan, dengan `User-Agent: sakala-edge/<versi>`, timeout 5 detik, dan tanpa mengikuti redirect. Itu paling banyak 4 wake per menit per project, di bawah batas API 6 per menit. Label host project adalah label pertama host-nya (`blog` untuk `blog.sakala.app`); custom domain memakai label route project yang `project_id`-nya sama. 2xx, 408, 429, 5xx, redirect, dan error jaringan: tetap menunggu, cek node yang menentukan. 409 (misalnya workspace penuh): semua tahanan project itu dilepas dan cooldown dimulai. 4xx lain, misalnya 404 (wake URL salah) atau 403 (pemeriksaan bot di depan API menolak Edge): mengulang tidak akan membantu, jadi tahanan dilepas, cooldown dimulai, dan Edge mencatat peringatan sekali; halaman tunggu tetap bisa membangunkan project dari browser pengunjung.
+- **Wake.** Tahanan pertama sebuah project memulai satu loop untuk project itu: `POST` tanpa body dan tanpa kredensial ke `SAKALA_EDGE_HOLD_WAKE_URL` dengan `{label}` diganti, segera lalu setiap 15 detik selama masih ada tahanan, dengan `User-Agent: sakala-edge/<versi>`, timeout 5 detik, dan tanpa mengikuti redirect. Itu paling banyak 4 wake per menit per project, di bawah batas API 6 per menit. Batas itu juga berlaku lintas tahanan: Edge mengingat kapan project terakhir dibangunkan, jadi loop baru, misalnya dari navigasi yang berulang kali dibuka lalu dibatalkan, baru mengirim wake setelah wake sebelumnya berumur 15 detik. Label host project adalah label pertama host-nya (`blog` untuk `blog.sakala.app`); custom domain memakai label route project yang `project_id`-nya sama. 2xx, 408, 429, 5xx, redirect, dan error jaringan: tetap menunggu, cek node yang menentukan. 409 (misalnya workspace penuh): semua tahanan project itu dilepas dan cooldown dimulai. 4xx lain, misalnya 404 (wake URL salah) atau 403 (pemeriksaan bot di depan API menolak Edge): mengulang tidak akan membantu, jadi tahanan dilepas, cooldown dimulai, dan Edge mencatat peringatan sekali; halaman tunggu tetap bisa membangunkan project dari browser pengunjung.
 - **Cek node.** Setiap 500 ms, Edge mengirim `HEAD /` dengan `Host` host yang ditahan ke setiap upstream route itu (timeout 2 detik, tanpa redirect). Project dianggap siap kalau tidak ada upstream yang menjawab dengan `Sakala-Sleeping: waking`. Error transport dihitung sebagai "tanpa penanda": tahanan dilepas dan proxy Caddy yang memutuskan jawabannya.
 - **Selesai.** Setiap tahanan menunggu sampai project siap, waktunya habis (`SAKALA_EDGE_HOLD_TIMEOUT_SECONDS`), wake ditolak, atau Edge berhenti, lalu mendapat 204. Handler tidak pernah menjawab selain 204. Tahanan yang waktunya habis membuat project masuk cooldown 120 detik, supaya reload halaman tunggu tidak ditahan berulang-ulang.
 
 Setiap tahanan yang dilepas menulis satu baris log `hold released` dengan `project_id`, `host`, `outcome`, dan `waited_ms`. Nilai `outcome`: `ready`, `timeout`, `over_project_cap`, `over_total_cap`, `cooldown`, `cannot_wake`, `no_wake_target`, `unknown_host`, `shutdown`, dan `cancelled` saat Caddy menutup koneksi sebelum tahanan selesai, misalnya karena pengunjung pergi. Setiap wake menulis `hold wake requested` dengan status dan `latency_ms`, atau `hold wake request failed`.
 
-Handler membaca daftar host dari tabel yang terakhir diterima Caddy, bukan dari respons API yang belum diterapkan. Saat start, socket lama (hanya kalau memang socket) dihapus, socket baru di-bind sebelum sync pertama, lalu diberi mode `0666` supaya Caddy yang berjalan sebagai user lain bisa terhubung. Direktorinya (`RuntimeDirectory=sakala-edge`, `0755`) yang menjaga file itu tidak bisa diganti orang lain. Saat SIGTERM, semua tahanan dilepas dengan 204, koneksi yang menganggur ditutup, dan socket dihapus.
+Handler membaca daftar host dari tabel yang terakhir diterima Caddy, bukan dari respons API yang belum diterapkan. Saat start, socket lama (hanya kalau memang socket) dihapus, socket baru di-bind sebelum sync pertama, lalu diberi mode `0666` supaya Caddy yang berjalan sebagai user lain bisa terhubung. Direktorinya (`RuntimeDirectory=sakala-edge`, `0755`) yang menjaga file itu tidak bisa diganti orang lain. Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket, lalu semua tahanan dilepas dengan 204 dan koneksi yang menganggur ditutup.
 
 ### Blok di `routes.caddy`
 
@@ -449,6 +449,7 @@ handle @sakala_hold_blog_sakala_app {
 				fail_duration 5s
 				transport http {
 					response_header_timeout 32s
+					keepalive 10s
 				}
 				@sakala_edge_released status 204
 				handle_response @sakala_edge_released {
@@ -474,6 +475,8 @@ Perilaku Caddy yang menjadi dasar blok ini dibuktikan dengan Caddy 2.11.3 sunggu
 - `caddy reload` saat ada tahanan selesai dalam sekitar 0,3 detik, dan request yang sedang ditahan selesai di konfigurasi lama.
 
 Setelah socket gagal sekali, Caddy tidak memakainya selama 5 detik (`fail_duration`), jadi selama Edge restart, navigasi mendapat halaman tunggu seperti tanpa fitur ini.
+
+Handler menerima paling banyak `SAKALA_EDGE_HOLD_MAX_TOTAL` ditambah 64 koneksi sekaligus; koneksi di atas itu langsung ditutup dan Caddy mengirim request-nya ke node. Handler menutup koneksi yang 30 detik tidak mengirim kepala request. Di hyper 1.9 batas ini juga berlaku untuk koneksi keep-alive yang menganggur menunggu request berikutnya, jadi blok tahan memberi transport Caddy `keepalive 10s`: Caddy selalu menutup koneksi yang menganggur lebih dulu, dan tidak pernah mengirim request ke koneksi yang sedang ditutup handler (Caddy akan menghitungnya sebagai handler gagal dan menghindari socket selama `fail_duration`). Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket sebelum menunggu tahanan selesai, jadi navigasi baru langsung jatuh ke node, tidak menunggu di antrean koneksi.
 
 ### Kompatibilitas dan rollback
 

@@ -68,6 +68,24 @@ pub const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// visitor again for nothing.
 pub const COOLDOWN: Duration = Duration::from_secs(120);
 
+/// How long the handler waits for the head of a request on a connection,
+/// including a kept-alive connection waiting for its next request: hyper 1.9
+/// starts this timer whenever the connection is ready to read a head, idle or
+/// not, and closes the connection when it runs out. It only works with a
+/// timer, which the server sets.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Caddy keeps an idle connection to the handler (`keepalive` of its
+/// transport). Shorter than [`HEADER_READ_TIMEOUT`], so Caddy always closes an
+/// idle connection before the handler does, and never sends a request on a
+/// connection the handler is closing, which Caddy would count as a failed
+/// handler and route around for its `fail_duration`.
+pub const CADDY_KEEPALIVE: Duration = Duration::from_secs(10);
+const _: () = assert!(CADDY_KEEPALIVE.as_secs() < HEADER_READ_TIMEOUT.as_secs());
+/// Connections the handler accepts beyond [`HoldLimits::max_total`]: Caddy's
+/// idle kept-alive connections, and requests released at once. A connection
+/// over the cap is closed at once; Caddy then sends the request to the node.
+pub const CONNECTION_MARGIN: usize = 64;
+
 /// The placeholder `SAKALA_EDGE_HOLD_WAKE_URL` holds for the project label.
 pub const LABEL_PLACEHOLDER: &str = "{label}";
 /// [`LABEL_PLACEHOLDER`] as the URL parser writes it in a path.

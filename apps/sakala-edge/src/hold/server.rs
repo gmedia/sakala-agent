@@ -18,13 +18,16 @@ use hyper::{
     server::conn::http1,
     service::service_fn,
 };
-use hyper_util::rt::TokioIo;
-use tokio::{net::UnixListener, sync::watch};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::{
+    net::UnixListener,
+    sync::{Semaphore, watch},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, info, warn};
 
 use super::{
-    HoldIndex,
+    CONNECTION_MARGIN, HEADER_READ_TIMEOUT, HoldIndex,
     registry::{HoldBackend, Registry},
 };
 
@@ -73,21 +76,27 @@ impl HoldListener {
         &self.path
     }
 
-    /// Serves until `shutdown` is cancelled, then answers the holds the
-    /// registry released, closes idle connections, and removes the socket.
-    /// The registry must use the same `shutdown`.
+    /// Serves until `shutdown` is cancelled, then stops listening and removes
+    /// the socket, so Caddy sends new navigations to the node, answers the
+    /// holds the registry released, and closes idle connections. The registry
+    /// must use the same `shutdown`. At most the registry's total cap plus
+    /// [`CONNECTION_MARGIN`] connections are open at once.
     pub async fn serve<B: HoldBackend>(
         self,
         registry: Registry<B>,
         index: watch::Receiver<HoldIndex>,
         shutdown: CancellationToken,
     ) {
+        let Self { listener, path } = self;
         let connections = TaskTracker::new();
-        info!(socket = %self.path.display(), "hold handler listening");
+        let slots = std::sync::Arc::new(Semaphore::new(
+            registry.limits().max_total + CONNECTION_MARGIN,
+        ));
+        info!(socket = %path.display(), "hold handler listening");
         loop {
             let stream = tokio::select! {
                 () = shutdown.cancelled() => break,
-                accepted = self.listener.accept() => match accepted {
+                accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) => {
                         warn!(error = %error, "hold handler could not accept a connection");
@@ -96,17 +105,25 @@ impl HoldListener {
                     }
                 },
             };
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                // Dropping the stream closes it; Caddy retries on the node.
+                warn!("hold handler is at its connection cap; closing a connection");
+                continue;
+            };
             let registry = registry.clone();
             let index = index.clone();
             let shutdown = shutdown.clone();
             connections.spawn(async move {
+                let _slot = slot;
                 let service = service_fn(move |request| {
                     let registry = registry.clone();
                     let index = index.clone();
                     async move { Ok::<_, Infallible>(handle(&registry, &index, &request).await) }
                 });
-                let connection =
-                    http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+                let connection = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_READ_TIMEOUT)
+                    .serve_connection(TokioIo::new(stream), service);
                 tokio::pin!(connection);
                 tokio::select! {
                     result = connection.as_mut() => {
@@ -127,15 +144,19 @@ impl HoldListener {
                 }
             });
         }
+        // New connections must not wait in the backlog while the holds are
+        // answered: without a listener and a socket file, Caddy fails to dial
+        // at once and sends the navigation to the node.
+        drop(listener);
+        if let Err(error) = std::fs::remove_file(&path) {
+            warn!(error = %error, socket = %path.display(), "hold socket not removed");
+        }
         connections.close();
         if tokio::time::timeout(SHUTDOWN_GRACE, connections.wait())
             .await
             .is_err()
         {
             warn!("hold connections still open at shutdown");
-        }
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            warn!(error = %error, socket = %self.path.display(), "hold socket not removed");
         }
         info!("hold handler stopped");
     }

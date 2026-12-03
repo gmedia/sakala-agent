@@ -14,7 +14,8 @@ use std::{
 use sakala_agent_runtime::ProjectDomainSuffixes;
 use sakala_edge::{
     hold::{
-        HoldIndex, HoldLimits, SLEEPING_HEADER, SLEEPING_WAKING, WakeUrlTemplate,
+        CONNECTION_MARGIN, HoldIndex, HoldLimits, SLEEPING_HEADER, SLEEPING_WAKING,
+        WakeUrlTemplate,
         registry::{HttpBackend, Registry},
         server::HoldListener,
     },
@@ -66,6 +67,18 @@ struct Handler {
 /// The handler on a fresh socket, serving one route to `node`, waking through
 /// `api` when given.
 async fn handler(node: &MockServer, api: Option<&MockServer>) -> Handler {
+    handler_with(
+        node,
+        api,
+        HoldLimits {
+            timeout: TEST_TIMEOUT,
+            ..HoldLimits::default()
+        },
+    )
+    .await
+}
+
+async fn handler_with(node: &MockServer, api: Option<&MockServer>, limits: HoldLimits) -> Handler {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("hold.sock");
     let policy = RoutePolicy {
@@ -96,10 +109,7 @@ async fn handler(node: &MockServer, api: Option<&MockServer>) -> Handler {
     let shutdown = CancellationToken::new();
     let registry = Registry::new(
         HttpBackend::new(wake_url).expect("client"),
-        HoldLimits {
-            timeout: TEST_TIMEOUT,
-            ..HoldLimits::default()
-        },
+        limits,
         shutdown.clone(),
     );
     let listener = HoldListener::bind(&socket).expect("bind");
@@ -286,6 +296,47 @@ async fn shutdown_answers_every_hold_and_removes_the_socket() {
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     handler.task.await.expect("handler");
     assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn connections_over_the_cap_are_closed_at_once() {
+    let (node_server, _node) = node().await;
+    let handler = handler_with(
+        &node_server,
+        None,
+        HoldLimits {
+            timeout: TEST_TIMEOUT,
+            max_per_project: 1,
+            max_total: 1,
+        },
+    )
+    .await;
+    // Idle connections fill every slot: the total cap plus the margin.
+    let mut idle = Vec::new();
+    for _ in 0..=CONNECTION_MARGIN {
+        idle.push(UnixStream::connect(&handler.socket).await.expect("connect"));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The handler may close it before or while the request is written.
+    let started = Instant::now();
+    let mut stream = UnixStream::connect(&handler.socket).await.expect("connect");
+    let _ = stream
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await;
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response).await;
+    assert_eq!(response, "", "closed without an answer");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // A freed slot is used again.
+    drop(idle.pop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = navigate(&handler.socket, "other.sakala.app").await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    handler.shutdown.cancel();
+    handler.task.await.expect("handler");
 }
 
 #[tokio::test]

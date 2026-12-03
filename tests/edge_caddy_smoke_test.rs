@@ -721,13 +721,14 @@ async fn wakes_of(api: &MockServer, label: &str) -> usize {
 
 /// Plays the agent: once the project is asked to wake a new time, waits for
 /// the app to start, then writes the serving route over the sleeping one.
+/// Returns when it saw the wake request.
 fn wake_when_asked(
     api: Arc<MockServer>,
     routes: Arc<sakala_agent_runtime::routing::CaddyFileRouteManager>,
     serving: sakala_agent_runtime::routing::RouteSpec,
     label: &'static str,
     before: usize,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Instant> {
     use sakala_agent_runtime::routing::RouteManager as _;
     tokio::spawn(async move {
         let started = Instant::now();
@@ -735,12 +736,22 @@ fn wake_when_asked(
             assert!(started.elapsed() < READY_TIMEOUT, "{label} was never woken");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let woken = Instant::now();
         tokio::time::sleep(NODE_START).await;
         routes
             .activate(&serving, &NoopReporter)
             .await
             .expect("the node accepts the serving route");
+        woken
     })
+}
+
+/// Edge asks a project to wake at most once per `WAKE_REPEAT`, also across
+/// holds, so a project put back to sleep right after a wake is only woken
+/// again once that much time has passed. The test waits for it before the
+/// next wake it expects.
+async fn after_wake_repeat(woken: Instant) {
+    tokio::time::sleep(sakala_edge::hold::WAKE_REPEAT.saturating_sub(woken.elapsed())).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1053,7 +1064,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
     // handle_response passes the request on to the second proxy.
     let waker = wake_when_asked(api.clone(), routes.clone(), blog_serving.clone(), "blog", 0);
     let held = visit(&client, &base, Some(BLOG), Method::GET, true).await;
-    waker.await.expect("fake agent");
+    let woken = waker.await.expect("fake agent");
     println!("held navigation: {} after {:?}", held.status, held.took);
     assert!(held.is_app(), "{} {}", held.status, held.body);
     assert!(held.took >= NODE_START, "{:?}", held.took);
@@ -1139,6 +1150,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
         .activate_sleeping(&blog_sleeping, &NoopReporter)
         .await
         .expect("blog sleeps again");
+    after_wake_repeat(woken).await;
     let waker = wake_when_asked(api.clone(), routes.clone(), blog_serving.clone(), "blog", 1);
     let navigation = tokio::spawn({
         let client = client.clone();
@@ -1160,7 +1172,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
     ]);
     let reload_took = reload_started.elapsed();
     let held = navigation.await.expect("navigation");
-    waker.await.expect("fake agent");
+    let woken = waker.await.expect("fake agent");
     println!(
         "reload during a hold took {reload_took:?}; the navigation got {} after {:?}",
         held.status, held.took
@@ -1210,6 +1222,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
             other => panic!("the custom domain never answered: {other:?}"),
         }
     }
+    after_wake_repeat(woken).await;
     let waker = wake_when_asked(api.clone(), routes.clone(), blog_serving.clone(), "blog", 2);
     let held = visit(&custom_client, &custom_url, None, Method::GET, true).await;
     waker.await.expect("fake agent");

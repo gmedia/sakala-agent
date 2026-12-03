@@ -104,9 +104,12 @@ struct State {
     projects: HashMap<Uuid, Project>,
     /// Until when each project is not held.
     cooldowns: HashMap<Uuid, Instant>,
-    /// When a project without holds was last asked to wake from over the
-    /// total cap.
-    lone_wakes: HashMap<Uuid, Instant>,
+    /// When each project was last asked to wake, by its wake loop or from
+    /// over the total cap, for the last [`WAKE_REPEAT`]. A new wake loop, or
+    /// a wake from over the cap, waits until that is [`WAKE_REPEAT`] ago, so a
+    /// client that opens and drops navigations over and over cannot make Edge
+    /// ask more often than the loop of one project would.
+    last_wakes: HashMap<Uuid, Instant>,
 }
 
 struct Inner<B> {
@@ -237,6 +240,11 @@ impl<B: HoldBackend> Registry<B> {
     }
 
     #[must_use]
+    pub fn limits(&self) -> HoldLimits {
+        self.inner.limits
+    }
+
+    #[must_use]
     pub fn backend(&self) -> &B {
         &self.inner.backend
     }
@@ -280,7 +288,7 @@ impl<B: HoldBackend> Registry<B> {
         let now = Instant::now();
         state.cooldowns.retain(|_, until| *until > now);
         state
-            .lone_wakes
+            .last_wakes
             .retain(|_, at| now.duration_since(*at) < WAKE_REPEAT);
         if state.cooldowns.contains_key(&project_id) {
             return Admission::Released(Outcome::Cooldown);
@@ -288,17 +296,23 @@ impl<B: HoldBackend> Registry<B> {
         if state.total >= inner.limits.max_total {
             if let Some(label) = label
                 && !state.projects.contains_key(&project_id)
-                && !state.lone_wakes.contains_key(&project_id)
+                && !state.last_wakes.contains_key(&project_id)
             {
-                state.lone_wakes.insert(project_id, now);
+                state.last_wakes.insert(project_id, now);
                 self.spawn_lone_wake(project_id, label);
             }
             return Admission::Released(Outcome::OverTotalCap);
         }
+        // The first wake of a new loop: now, or once the last one is
+        // WAKE_REPEAT ago.
+        let first_wake = state
+            .last_wakes
+            .get(&project_id)
+            .map_or(now, |at| *at + WAKE_REPEAT);
         let project = state
             .projects
             .entry(project_id)
-            .or_insert_with(|| self.start_project(host, target, label));
+            .or_insert_with(|| self.start_project(host, target, label, first_wake));
         if project.holds >= inner.limits.max_per_project {
             return Admission::Released(Outcome::OverProjectCap);
         }
@@ -337,7 +351,13 @@ impl<B: HoldBackend> Registry<B> {
     }
 
     /// The entry of a project's first hold, with its loops started.
-    fn start_project(&self, host: &str, target: &HoldTarget, label: Option<String>) -> Project {
+    fn start_project(
+        &self,
+        host: &str,
+        target: &HoldTarget,
+        label: Option<String>,
+        first_wake: Instant,
+    ) -> Project {
         let (phase, _) = watch::channel(Phase::Waiting);
         let stop = self.inner.shutdown.child_token();
         if let Some(label) = label {
@@ -345,6 +365,7 @@ impl<B: HoldBackend> Registry<B> {
                 self.inner.clone(),
                 target.project_id,
                 label,
+                first_wake,
                 phase.clone(),
                 stop.clone(),
             ));
@@ -377,22 +398,24 @@ impl<B: HoldBackend> Registry<B> {
     }
 }
 
-/// Asks the project to wake at once and every [`WAKE_REPEAT`] until it has no
-/// hold left. A refused wake releases every hold.
+/// Asks the project to wake at `first_wake` and every [`WAKE_REPEAT`] after,
+/// until it has no hold left. A refused wake releases every hold.
 async fn wake_loop<B: HoldBackend>(
     inner: Arc<Inner<B>>,
     project_id: Uuid,
     label: String,
+    first_wake: Instant,
     phase: watch::Sender<Phase>,
     stop: CancellationToken,
 ) {
-    let mut repeats = tokio::time::interval(WAKE_REPEAT);
+    let mut repeats = tokio::time::interval_at(first_wake, WAKE_REPEAT);
     repeats.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let answer = tokio::select! {
             () = stop.cancelled() => return,
             answer = async {
                 repeats.tick().await;
+                inner.state().last_wakes.insert(project_id, Instant::now());
                 inner.backend.wake(project_id, &label).await
             } => answer,
         };
@@ -678,6 +701,28 @@ mod tests {
             3,
             "the loop stopped with the holds"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn holds_dropped_and_sent_again_never_wake_more_often_than_one_loop() {
+        let registry = registry(FakeBackend::sleeping(), HoldLimits::default());
+        for _ in 0..5 {
+            let hold = spawn_hold(&registry, 1);
+            settle().await;
+            hold.abort();
+            let _ = hold.await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(registry.held(), 0);
+        assert_eq!(registry.backend().wakes(), 1, "one wake in the first 15 s");
+
+        // A hold that stays gets the next wake once the last is 15 s ago.
+        let hold = spawn_hold(&registry, 1);
+        settle().await;
+        assert_eq!(registry.backend().wakes(), 1);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(registry.backend().wakes(), 2);
+        hold.abort();
     }
 
     #[tokio::test(start_paused = true)]

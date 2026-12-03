@@ -32,7 +32,7 @@
 use std::{fmt::Write as _, time::Duration};
 
 use crate::{
-    hold::{HoldRender, SLEEPING_HEADER, SLEEPING_WAKING},
+    hold::{CADDY_KEEPALIVE, HoldRender, SLEEPING_HEADER, SLEEPING_WAKING},
     table::{CustomRoutes, Route, RouteTable},
 };
 
@@ -257,6 +257,11 @@ fn render_hold(
             "response_header_timeout {}",
             caddy_duration(hold.timeout + HOLD_RESPONSE_MARGIN)
         ),
+    );
+    push_line(
+        content,
+        options + 1,
+        &format!("keepalive {}", caddy_duration(CADDY_KEEPALIVE)),
     );
     push_line(content, options, "}");
     push_line(
@@ -536,6 +541,7 @@ mod tests {
                  \t\t\t\tfail_duration 5s\n\
                  \t\t\t\ttransport http {{\n\
                  \t\t\t\t\tresponse_header_timeout 32s\n\
+                 \t\t\t\t\tkeepalive 10s\n\
                  \t\t\t\t}}\n\
                  \t\t\t\t@sakala_edge_released status 204\n\
                  \t\t\t\thandle_response @sakala_edge_released {{\n\
@@ -660,6 +666,7 @@ mod tests {
                  \t\t\t\t\tfail_duration 5s\n\
                  \t\t\t\t\ttransport http {{\n\
                  \t\t\t\t\t\tresponse_header_timeout 32s\n\
+                 \t\t\t\t\t\tkeepalive 10s\n\
                  \t\t\t\t\t}}\n\
                  \t\t\t\t\t@sakala_edge_released status 204\n\
                  \t\t\t\t\thandle_response @sakala_edge_released {{\n\
