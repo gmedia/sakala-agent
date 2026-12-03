@@ -181,6 +181,8 @@ portfolio.sakala.app:80 {
 		Cache-Control "no-store"
 		Retry-After "5"
 		X-Robots-Tag "noindex"
+		Sakala-Sleeping "waking"
+		Content-Security-Policy "..."
 	}
 	respond <<SAKALA_SLEEPING_PAGE
 		<!doctype html>
@@ -189,7 +191,7 @@ portfolio.sakala.app:80 {
 }
 ```
 
-Isi halamannya dipilih lewat field `page` pada payload `SleepProject` (lihat [Sakala Agent API](AGENT_API.md#workload-lifecycle-commands)). Keduanya menjawab HTTP 503 dengan `Cache-Control: no-store`, `X-Robots-Tag: noindex`, dan `Content-Security-Policy`, dan keduanya memakai penanda `(sleeping)` yang sama. Keduanya berdiri sendiri: style, script, dan simbol Sakala ditulis inline, tidak ada font, gambar, atau file lain yang dimuat. CSP-nya `default-src 'none'` dan hanya mengizinkan blok `<style>` dan `<script>` halaman itu lewat hash SHA-256-nya, ditambah origin endpoint wake untuk `connect-src`, `form-action`, dan `frame-src` di halaman `waking`. Halaman tidak pernah menampilkan nama project, domain, atau teks lain yang ditulis pengguna.
+Isi halamannya dipilih lewat field `page` pada payload `SleepProject` (lihat [Sakala Agent API](AGENT_API.md#workload-lifecycle-commands)). Keduanya menjawab HTTP 503 dengan `Cache-Control: no-store`, `X-Robots-Tag: noindex`, dan `Content-Security-Policy`, dan keduanya memakai penanda `(sleeping)` yang sama. Keduanya juga mengirim header `Sakala-Sleeping` dengan nama halamannya, `waking` atau `unavailable`, supaya proxy di depan node bisa membedakan halaman tidur dari 503 yang dikirim aplikasi sendiri. Sakala Edge menahan navigasi halaman yang mendapat `waking` sampai project bangun (lihat [Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun)); `unavailable` hanya untuk debug dan tidak pernah ditahan. Nama header dan nilainya adalah konstanta `SLEEPING_HEADER`, `SLEEPING_WAKING`, dan `SLEEPING_UNAVAILABLE` di `sakala_agent_runtime::routing`, yang juga dipakai `sakala-edge`. Keduanya berdiri sendiri: style, script, dan simbol Sakala ditulis inline, tidak ada font, gambar, atau file lain yang dimuat. CSP-nya `default-src 'none'` dan hanya mengizinkan blok `<style>` dan `<script>` halaman itu lewat hash SHA-256-nya, ditambah origin endpoint wake untuk `connect-src`, `form-action`, dan `frame-src` di halaman `waking`. Halaman tidak pernah menampilkan nama project, domain, atau teks lain yang ditulis pengguna.
 
 Bila `SAKALA_PUBLIC_CONSOLE_URL` diisi, kedua halaman menautkan pemilik project ke Console ("Kalau ini proyekmu, ... di Console Sakala"). Tanpa itu kalimatnya tetap ada, tanpa tautan. Di bawah halaman ada simbol Sakala dan teks "Di-host di Sakala".
 

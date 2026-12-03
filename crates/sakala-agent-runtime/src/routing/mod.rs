@@ -15,7 +15,8 @@ pub(crate) mod traffic;
 pub use caddy_file::CaddyFileRouteManager;
 pub use docker_exec::{DockerExecCaddyMetrics, DockerExecCaddyReloader};
 pub use sleeping_page::{
-    SleepingRoutePage, SleepingRouteSpec, check_public_api_url, check_public_console_url, wake_url,
+    SLEEPING_HEADER, SLEEPING_UNAVAILABLE, SLEEPING_WAKING, SleepingRoutePage, SleepingRouteSpec,
+    check_public_api_url, check_public_console_url, wake_url,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

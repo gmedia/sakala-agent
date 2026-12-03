@@ -7,12 +7,14 @@ use sakala_agent_core::support::retry::exponential_delay;
 use serde::Serialize;
 use thiserror::Error;
 use time::OffsetDateTime;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
     caddy::{CaddyControl, CaddyError},
     files::EdgeFiles,
+    hold::{HoldIndex, HoldRender},
     render::{render, render_custom},
     source::{AppliedState, FetchError, Fetched, RouteSource, STATUS_OK},
     table::{
@@ -158,6 +160,14 @@ pub struct EdgeSync {
     timing: SyncTiming,
     current: Option<RouteTable>,
     status: SyncStatus,
+    hold: Option<HoldSync>,
+}
+
+/// What the route sync does for the hold handler: render its blocks, and
+/// publish the hosts of every table Caddy accepted.
+struct HoldSync {
+    render: HoldRender,
+    index: watch::Sender<HoldIndex>,
 }
 
 impl EdgeSync {
@@ -177,7 +187,16 @@ impl EdgeSync {
             timing,
             current: None,
             status: SyncStatus::default(),
+            hold: None,
         }
+    }
+
+    /// Renders the hold blocks into both files, and publishes the hosts of
+    /// each table Caddy accepted to `index`, which the hold handler reads.
+    #[must_use]
+    pub fn with_hold(mut self, render: HoldRender, index: watch::Sender<HoldIndex>) -> Self {
+        self.hold = Some(HoldSync { render, index });
+        self
     }
 
     #[must_use]
@@ -400,14 +419,15 @@ impl EdgeSync {
     /// this table and Caddy was not touched.
     async fn apply(&self, table: RouteTable) -> Result<Applied, SyncError> {
         let previous_custom = self.served_custom();
+        let hold = self.hold.as_ref().map(|hold| &hold.render);
         let routes_backup = self
             .files
-            .replace_routes(&render(&table))
+            .replace_routes(&render(&table, hold))
             .await
             .map_err(storage("the routes file"))?;
         let custom_backup = match self
             .files
-            .replace_custom_domains(&render_custom(table.custom_routes()))
+            .replace_custom_domains(&render_custom(table.custom_routes(), hold))
             .await
         {
             Ok(backup) => backup,
@@ -508,6 +528,10 @@ impl EdgeSync {
         self.status.custom_route_count = table.custom_routes().routes().len();
         self.status.generated_at = Some(table.generated_at());
         self.status.source = Some(source);
+        if let Some(hold) = &self.hold {
+            hold.index
+                .send_replace(HoldIndex::from_table(&table, &self.policy.domain_suffixes));
+        }
         self.current = Some(table);
     }
 
