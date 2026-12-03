@@ -139,8 +139,18 @@ lightweight terpisah. Dengan begitu build panjang tidak memblokir health check
 atau maintenance read-only pada project lain. Semua command untuk project yang
 sama tetap serial; command yang tidak memperoleh slot tetap `Pending` di
 control plane untuk poll berikutnya.
-Keduanya tetap boleh diproses ketika node sedang draining/drained agar operator
-selalu memiliki jalur untuk melanjutkan service tanpa mematikan workload.
+
+`DrainNode` dan `ResumeNode` tetap boleh diproses ketika node sedang draining/drained
+agar operator selalu memiliki jalur untuk melanjutkan service tanpa mematikan workload.
+
+`WakeProject` juga memakai pool heavy, tetapi saat semua slot heavy terpakai,
+misalnya oleh empat build, wake boleh memakai slot cadangan yang hanya untuk wake
+(`SAKALA_RESERVED_WAKE_SLOTS`, default 1). Pengunjung menunggu wake, jadi wake tidak
+boleh antre di belakang build. Wake tetap memegang project-nya seperti command lain,
+jadi wake untuk project yang sedang dideploy tetap menunggu, dan admission container
+di runtime tetap berlaku. Slot cadangan tidak berlaku saat node draining atau drained:
+seperti command workload lain, `WakeProject` dibiarkan `Pending` selama itu
+(`accepts_workload_commands()`), dan hanya `DrainNode` serta `ResumeNode` yang diproses.
 
 ## Command Types
 

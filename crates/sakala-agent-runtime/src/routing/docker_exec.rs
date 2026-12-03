@@ -11,6 +11,9 @@ use crate::{
 
 /// Caddy output kept for the operator when validation or reload fails.
 const OPERATOR_OUTPUT_LINES: usize = 20;
+/// The `caddy` subcommands the reloader runs.
+const VALIDATE: &str = "validate";
+const RELOAD: &str = "reload";
 
 pub struct DockerExecCaddyReloader {
     runner: Arc<dyn ProcessRunner>,
@@ -34,18 +37,10 @@ impl DockerExecCaddyReloader {
             .arg("--adapter")
             .arg("caddyfile")
     }
-}
 
-#[async_trait]
-impl CaddyReloader for DockerExecCaddyReloader {
-    /// Caddy's output describes the shared router: its config path, its own
-    /// log lines, and warnings about every site on the node, other tenants'
-    /// included. It goes to the Agent's own log, never to the deployment's.
-    async fn validate_and_reload(
-        &self,
-        _reporter: &dyn RuntimeReporter,
-    ) -> Result<(), RuntimeError> {
-        for action in ["validate", "reload"] {
+    /// Runs each `caddy` subcommand in turn and stops at the first refusal.
+    async fn run_actions(&self, actions: &[&str]) -> Result<(), RuntimeError> {
+        for &action in actions {
             let output = self
                 .runner
                 .run(&self.command(action), &NullOutputSink)
@@ -73,11 +68,28 @@ impl CaddyReloader for DockerExecCaddyReloader {
         }
         Ok(())
     }
+}
+
+#[async_trait]
+impl CaddyReloader for DockerExecCaddyReloader {
+    /// Caddy's output describes the shared router: its config path, its own
+    /// log lines, and warnings about every site on the node, other tenants'
+    /// included. It goes to the Agent's own log, never to the deployment's.
+    async fn validate_and_reload(
+        &self,
+        _reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.run_actions(&[VALIDATE, RELOAD]).await
+    }
+
+    async fn reload(&self, _reporter: &dyn RuntimeReporter) -> Result<(), RuntimeError> {
+        self.run_actions(&[RELOAD]).await
+    }
 
     async fn reload_after_rollback(&self) {
         let _ = self
             .runner
-            .run(&self.command("reload"), &NullOutputSink)
+            .run(&self.command(RELOAD), &NullOutputSink)
             .await;
     }
 }
