@@ -103,6 +103,8 @@ impl Container {
 /// container.
 struct ScriptedDocker {
     containers: Mutex<Vec<Container>>,
+    /// Makes `docker inspect` of the environment fail, as when it times out.
+    env_unreadable: std::sync::atomic::AtomicBool,
     next_line_at: NextLineAt,
     commands: Mutex<Vec<Vec<String>>>,
     /// Bumped to end every running follower, as a stopped container does.
@@ -114,6 +116,7 @@ struct ScriptedDocker {
 impl ScriptedDocker {
     fn new(containers: Vec<Container>) -> Self {
         Self {
+            env_unreadable: std::sync::atomic::AtomicBool::new(false),
             containers: Mutex::new(containers),
             next_line_at: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
@@ -206,6 +209,19 @@ impl ProcessRunner for ScriptedDocker {
                 .map(Container::listing_row)
                 .collect::<Vec<_>>();
             return Ok(ok(rows.join("\n")));
+        }
+        if args.first().is_some_and(|verb| verb == "inspect")
+            && has(".Config.Env")
+            && self
+                .env_unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(ProcessOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "simulated inspect failure".to_owned(),
+            });
         }
         if args.first().is_some_and(|verb| verb == "inspect") && has(".Config.Env") {
             return Ok(ok("[\"SECRET_TOKEN=kL9-unusual-value\"]".to_owned()));
@@ -509,6 +525,33 @@ async fn a_project_whose_command_runs_is_left_to_the_command() {
     let after = executor.ensure_log_followers().await.expect("pass");
 
     assert_eq!((during, after), (0, 1));
+    executor.shutdown().await.expect("shutdown");
+}
+
+/// Without the workload's environment values a follower could not hide
+/// them, so the pass attaches nothing and the next pass tries again from the
+/// same point.
+#[tokio::test]
+async fn no_follower_is_attached_while_the_environment_cannot_be_read() {
+    let temp = TempDir::new().expect("temp directory");
+    let docker = Arc::new(ScriptedDocker::new(vec![Container::web()]));
+    docker
+        .env_unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let factory = Arc::new(RecordingFactory::default());
+    let executor = executor(&temp, &docker, &factory);
+
+    let refused = executor.ensure_log_followers().await.expect("pass");
+    assert_eq!(refused, 0);
+    assert!(docker.followers().is_empty());
+    assert!(factory.reporters.lock().expect("reporters").is_empty());
+
+    docker
+        .env_unreadable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let attached = executor.ensure_log_followers().await.expect("pass");
+    docker.wait_for_followers(1).await;
+    assert_eq!(attached, 1);
     executor.shutdown().await.expect("shutdown");
 }
 

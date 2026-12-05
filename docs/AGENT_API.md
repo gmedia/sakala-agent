@@ -2422,8 +2422,10 @@ bentuknya. Baris build memakai `[build]`, `[docker-build]`, atau
 ### Log runtime per hari (`runtime-log-window`)
 
 Node dengan driver `docker` mengiklankan capability `runtime-log-window`. API
-boleh mengirim `log_bounds.runtime_max_bytes_per_day` (integer byte, opsional,
-boleh `null`) di `DeployProject` ke node itu; Agent lama mengabaikan field ini.
+mengirim `log_bounds.runtime_max_bytes_per_day` (integer byte, opsional, boleh
+`null`) di `DeployProject` ke setiap node selama pencarian log runtime-nya menyala,
+apa pun capability node itu. Agent lama mengabaikan field ini dan tetap memakai budget
+seumur hidup; capability ini memberi tahu API node mana yang menegakkan batas harian.
 
 ```json
 "log_bounds": {
@@ -2482,6 +2484,23 @@ flag.
   Agent ini dibaca sejak proses Agent mulai.
 - Pemulihan saat Agent start tetap memakai `--tail 0`, karena proses Agent
   sebelumnya mungkin sudah mengirim baris yang lebih lama.
+- Bila nilai environment container tidak bisa dibaca (`docker inspect` gagal atau
+  melewati batas waktu), follower **tidak** dipasang pada putaran itu, karena tanpa
+  nilai itu redaksi tidak lengkap. Tidak ada baris yang hilang: putaran berikutnya
+  membaca dari titik yang sama. Pemulihan saat Agent start dan `restart_log_follower`
+  tetap memasang follower dengan redaksi nama key dan prefix token saja, seperti
+  sebelumnya.
+
+Batas yang diketahui:
+
+- Bila jam dinding host mundur di antara baris terakhir yang terkirim dan baris
+  berikutnya, Docker mencap baris berikutnya lebih awal dari watermark, sehingga
+  follower baru melewatinya. Baris tidak pernah terkirim dua kali. Host yang
+  menyesuaikan jam secara bertahap (chrony, NTP) tidak mengalaminya; WSL 2 mengalaminya.
+- Driver `json-file` memecah baris di atas 16 KiB, dan `--timestamps` memberi setiap
+  potongan timestamp sendiri. Dengan `max_line_length` di atas 16 KiB, baris yang
+  dilaporkan bisa memuat timestamp Docker di tengah teksnya. Batas 4 KiB yang dikirim
+  API sekarang tidak pernah memperlihatkannya.
 
 Baris yang tertulis di antara container menyala dan putaran berikutnya dikirim
 terlambat, paling lama satu interval, dengan `recorded_at` saat baris itu

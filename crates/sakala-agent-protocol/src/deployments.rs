@@ -82,8 +82,9 @@ pub struct LogBounds {
     /// Message bytes the log follower of one running container may send per
     /// UTC day. When present, a follower has no lifetime budget and this guard
     /// starts again at 00:00 UTC; the control plane keeps the authoritative
-    /// count per project. Sent only to a node that advertises
-    /// [`RUNTIME_LOG_WINDOW_CAPABILITY`].
+    /// count per project. The control plane sends it to every node while its
+    /// runtime log search is on; a node without
+    /// [`RUNTIME_LOG_WINDOW_CAPABILITY`] ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_max_bytes_per_day: Option<u64>,
 }

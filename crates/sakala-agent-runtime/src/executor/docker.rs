@@ -1574,6 +1574,10 @@ impl DockerRuntimeExecutor {
     /// Attaches a follower again to one running container that lost its own,
     /// under the command that deployed it, from `since`. The caller holds the
     /// project lock. Returns whether a follower started.
+    ///
+    /// Unlike startup recovery, it fails closed on redaction: without the
+    /// workload's environment values it attaches nothing this pass. No line
+    /// is lost, because the next pass reads from the same point.
     async fn reattach_log_follower(
         &self,
         factory: &Arc<dyn RuntimeReporterFactory>,
@@ -1585,7 +1589,21 @@ impl DockerRuntimeExecutor {
         let Some(command_id) = workload.command_id else {
             return false;
         };
-        let redactor = self.follower_redactor(&workload.container_id).await;
+        let redactor = match self
+            .containers
+            .environment_values(&workload.container_id)
+            .await
+        {
+            Ok(values) => ValueRedactor::new(values),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    container = %workload.name,
+                    "log follower not attached again: the workload's environment values cannot be read for redaction; the next pass retries"
+                );
+                return false;
+            }
+        };
         let mut reporter = factory.reporter(command_id, workload.log_bounds, redactor);
         if let Some(process) = &workload.process {
             reporter = process_reporter(&reporter, process);

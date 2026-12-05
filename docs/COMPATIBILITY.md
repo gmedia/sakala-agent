@@ -524,9 +524,9 @@ Caddy first, since an older Edge never touches that file.
 
 ## Revision 4 additions for the runtime log window
 
-Still revision 4. The API sends the new log bound only while its runtime log search
-flag is on, and only to a node that advertises `runtime-log-window`; an older Agent
-would ignore it anyway, because `log_bounds` keeps unknown keys out. A new Agent
+Still revision 4. The API sends the new log bound to every node while its runtime log
+search flag is on, whatever the node advertises; an older Agent ignores it, because
+`log_bounds` ignores keys it does not know, and keeps the lifetime budget. A new Agent
 against an older API never receives the field and keeps every deployment's followers
 on the command's lifetime budget, as before. The follower self-heal is a bug fix that
 needs no API change and is not behind a flag.

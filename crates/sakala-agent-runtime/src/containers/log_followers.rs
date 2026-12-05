@@ -6,10 +6,24 @@
 //! runtime health worker attaches a new one to every running container that
 //! has none (see `RuntimeExecutor::ensure_log_followers`). Every follower
 //! reads with `--timestamps`, strips Docker's timestamp off each line, and
-//! keeps the timestamp of the last line it passed on. A new follower of the
-//! same container reads `--since` the next nanosecond, which is exact: it is
-//! Docker's own clock on Docker's own lines, so neither a restart nor a step
-//! of the host clock can make it repeat or skip a line.
+//! keeps the latest timestamp of the lines it passed on. A new follower of
+//! the same container reads `--since` the next nanosecond. That watermark is
+//! Docker's own timestamp on Docker's own lines, so a restart between two
+//! followers neither repeats nor skips a line, and neither does a step of the
+//! host clock while one follower runs.
+//!
+//! Known limits:
+//! - A backward step of the host's wall clock between the last line a
+//!   follower sent and the next lines Docker records stamps those lines
+//!   before the watermark, so the next follower skips them. It never sends a
+//!   line twice. Hosts that slew their clock (chrony, NTP) do not step; WSL 2
+//!   does, which the real-Docker smoke test detects and retries.
+//! - Docker's `json-file` driver splits a line longer than 16 KiB into
+//!   parts, and `--timestamps` leads each part with its own timestamp. With a
+//!   `log_bounds.max_line_length` above 16 KiB, a reported line can then
+//!   carry a Docker timestamp in the middle of its text. Lines are cut at
+//!   `max_line_length` after that, so the 4 KiB the control plane sends
+//!   today never shows it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -180,8 +194,12 @@ pub(crate) fn docker_since(at: OffsetDateTime) -> String {
 }
 
 /// Takes Docker's timestamp off each line of `docker logs --timestamps`,
-/// keeps the last one in `last_line`, and passes the line on. A line without
-/// one is passed on whole.
+/// keeps the latest one in `last_line`, and passes the line on. A line
+/// without one is passed on whole.
+///
+/// Stdout and stderr are read side by side, so their lines can arrive out of
+/// Docker's order; the watermark only ever moves forward, or a reattach would
+/// read again what the later line already covered.
 pub(crate) struct TimestampedLines<'a> {
     inner: &'a dyn ProcessOutputSink,
     last_line: &'a LastLine,
@@ -203,10 +221,11 @@ impl ProcessOutputSink for TimestampedLines<'_> {
             return self.inner.line(stream, line).await;
         };
         let result = self.inner.line(stream, rest).await;
-        *self
+        let mut last_line = self
             .last_line
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(timestamp);
+            .unwrap_or_else(PoisonError::into_inner);
+        *last_line = Some(last_line.map_or(timestamp, |last| last.max(timestamp)));
         result
     }
 }
@@ -302,6 +321,38 @@ mod tests {
         assert_eq!(
             *last_line.lock().expect("last line"),
             Some(at(0) + Duration::nanoseconds(123_456_789))
+        );
+    }
+
+    /// Stdout and stderr are read side by side, so a later line can arrive
+    /// before an earlier one; the watermark keeps the latest.
+    #[tokio::test]
+    async fn the_watermark_never_moves_back_when_streams_arrive_out_of_order() {
+        let lines = Lines::default();
+        let last_line = LastLine::default();
+        let sink = TimestampedLines::new(&lines, &last_line);
+
+        sink.line(
+            ProcessStream::Stderr,
+            "2026-12-05T03:00:02.5Z later on stderr",
+        )
+        .await
+        .expect("line");
+        sink.line(
+            ProcessStream::Stdout,
+            "2026-12-05T03:00:01.25Z earlier on stdout",
+        )
+        .await
+        .expect("line");
+
+        assert_eq!(
+            *last_line.lock().expect("last line"),
+            Some(at(2) + Duration::milliseconds(500))
+        );
+        assert_eq!(
+            lines.0.lock().expect("lines").len(),
+            2,
+            "both are passed on"
         );
     }
 
