@@ -2035,7 +2035,7 @@ mod tests {
             assert_eq!(config.workload_probe_interval, None);
             assert!(!advertises(&config));
         }
-        for accepted in ["15", "60", "600"] {
+        for accepted in ["15", "60", "120"] {
             let config = docker(Some(accepted)).expect("a value in range is accepted");
             assert_eq!(
                 config
@@ -2046,8 +2046,9 @@ mod tests {
             assert!(advertises(&config));
         }
         for (rejected, message) in [
-            ("14", "0 (off) or between 15 and 600 seconds"),
-            ("601", "0 (off) or between 15 and 600 seconds"),
+            ("14", "0 (off) or between 15 and 120 seconds"),
+            ("121", "0 (off) or between 15 and 120 seconds"),
+            ("600", "0 (off) or between 15 and 120 seconds"),
             ("60s", "must be a number"),
         ] {
             let error = docker(Some(rejected)).expect_err("out-of-range interval must be rejected");

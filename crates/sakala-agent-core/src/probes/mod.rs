@@ -27,10 +27,11 @@ pub const DEFAULT_WORKLOAD_PROBE_INTERVAL_SECONDS: u64 = 0;
 /// most seven seconds each needs room to finish within its interval.
 pub const MIN_WORKLOAD_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Longest accepted round interval. The control plane alerts after three
-/// failed rounds, so a longer interval would report an outage too late to
-/// matter.
-pub const MAX_WORKLOAD_PROBE_INTERVAL: Duration = Duration::from_secs(600);
+/// Longest accepted round interval. The control plane treats a project as
+/// unmonitored once no probe has arrived for 300 seconds
+/// (`SAKALA_UPTIME_STALE_AFTER_SECONDS`), so rounds must come well within
+/// that, and it alerts after three failed rounds, which must not take long.
+pub const MAX_WORKLOAD_PROBE_INTERVAL: Duration = Duration::from_secs(120);
 
 /// The latest round of uptime probes, until a heartbeat takes it.
 #[derive(Debug, Default)]

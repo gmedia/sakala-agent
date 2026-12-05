@@ -1707,7 +1707,9 @@ dihilangkan.
 Cara Agent mengisi list ini:
 
 - **Satu putaran per interval.** Worker probe menjalankan satu putaran setiap
-  `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS` (15 sampai 600 detik). Probe-nya adalah
+  `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS` (15 sampai 120 detik). API menganggap
+  project tidak terpantau bila tidak ada probe yang datang selama 300 detik, jadi
+  interval harus jauh di bawah itu. Probe-nya adalah
   request readiness: `GET /` dari container router langsung ke `container:port` setiap
   replika web, dengan `Host: container:port`, `Accept: */*`, User-Agent
   `sakala-uptime`, dan batas baca 5 detik. Status di bawah 500 berarti menjawab, sama
