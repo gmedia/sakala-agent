@@ -2493,9 +2493,11 @@ flag.
 
 Batas yang diketahui:
 
-- Bila jam dinding host mundur di antara baris terakhir yang terkirim dan baris
-  berikutnya, Docker mencap baris berikutnya lebih awal dari watermark, sehingga
-  follower baru melewatinya. Baris tidak pernah terkirim dua kali. Host yang
+- Bila jam dinding host mundur kapan saja sebelum follower berikutnya mulai, baik
+  selama follower sebelumnya masih berjalan maupun sesudah ia berhenti, Docker mencap
+  baris sesudah lompatan itu lebih awal dari baris yang sudah terkirim. Watermark
+  menyimpan timestamp terbaru, sehingga follower berikutnya melewati baris yang
+  tercap sebelum watermark. Baris tidak pernah terkirim dua kali. Host yang
   menyesuaikan jam secara bertahap (chrony, NTP) tidak mengalaminya; WSL 2 mengalaminya.
 - Driver `json-file` memecah baris di atas 16 KiB, dan `--timestamps` memberi setiap
   potongan timestamp sendiri. Dengan `max_line_length` di atas 16 KiB, baris yang

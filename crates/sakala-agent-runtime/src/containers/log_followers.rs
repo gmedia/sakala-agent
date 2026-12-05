@@ -8,16 +8,18 @@
 //! reads with `--timestamps`, strips Docker's timestamp off each line, and
 //! keeps the latest timestamp of the lines it passed on. A new follower of
 //! the same container reads `--since` the next nanosecond. That watermark is
-//! Docker's own timestamp on Docker's own lines, so a restart between two
-//! followers neither repeats nor skips a line, and neither does a step of the
-//! host clock while one follower runs.
+//! Docker's own timestamp on Docker's own lines, so on a host whose clock
+//! only moves forward a restart between two followers neither repeats nor
+//! skips a line.
 //!
 //! Known limits:
-//! - A backward step of the host's wall clock between the last line a
-//!   follower sent and the next lines Docker records stamps those lines
-//!   before the watermark, so the next follower skips them. It never sends a
-//!   line twice. Hosts that slew their clock (chrony, NTP) do not step; WSL 2
-//!   does, which the real-Docker smoke test detects and retries.
+//! - A backward step of the host's wall clock at any time before the next
+//!   follower starts, while the previous follower still runs or after it
+//!   ended, makes Docker stamp the lines after the step earlier than lines
+//!   already sent. The watermark keeps the latest timestamp, so the next
+//!   follower skips the lines stamped before it. It never sends a line twice.
+//!   Hosts that slew their clock (chrony, NTP) do not step; WSL 2 does, which
+//!   the real-Docker smoke test detects and retries.
 //! - Docker's `json-file` driver splits a line longer than 16 KiB into
 //!   parts, and `--timestamps` leads each part with its own timestamp. With a
 //!   `log_bounds.max_line_length` above 16 KiB, a reported line can then
