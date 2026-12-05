@@ -21,6 +21,7 @@ use sakala_agent_core::ports::{
 mod docker;
 pub(crate) mod images;
 pub(crate) mod limits;
+pub(crate) mod log_followers;
 pub(crate) mod metrics;
 pub(crate) mod network;
 pub(crate) mod replicas;
@@ -33,6 +34,7 @@ pub use docker::{
 };
 pub use images::{PREVIOUS_IMAGE_TAG, previous_image_reference, project_repository};
 pub use limits::ResourceSafetyConfig;
+pub use log_followers::FollowFrom;
 pub use network::project_network_name;
 pub use replicas::{MAX_REPLICAS_PER_PROJECT_CEILING, ReplicaSlot};
 pub use workers::worker_container_name;
@@ -146,6 +148,14 @@ impl OneOffExit {
     pub fn succeeded(self) -> bool {
         self.exit_code == 0
     }
+}
+
+/// A running workload container without a log follower.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnfollowedWorkload {
+    pub workload: ManagedWorkload,
+    /// The first instant a new follower reads, for `docker logs --since`.
+    pub since: time::OffsetDateTime,
 }
 
 /// One container of a managed deployment, as Docker lists it.
@@ -384,9 +394,19 @@ pub trait ContainerEngine: Send + Sync {
     /// command's payload, and the result must never be logged.
     async fn environment_values(&self, container: &str) -> Result<Vec<String>, RuntimeError>;
 
-    /// Starts at most one follower for a container. Returns whether a new
-    /// follower was registered.
-    fn start_log_follower(&self, container: &str, reporter: Arc<dyn RuntimeReporter>) -> bool;
+    /// Starts at most one follower for a container, by name, reading from
+    /// `from`. Returns whether a new follower was registered.
+    fn start_log_follower(
+        &self,
+        container: &str,
+        reporter: Arc<dyn RuntimeReporter>,
+        from: FollowFrom,
+    ) -> bool;
+
+    /// The running workload containers, web and worker, that have no live
+    /// log follower, each with where a new follower starts reading so that it
+    /// repeats and skips no line. One-off containers are never listed.
+    async fn unfollowed_workloads(&self) -> Result<Vec<UnfollowedWorkload>, RuntimeError>;
 
     /// Stops and removes every container of the project except `current`, the
     /// web replicas and workers of the deployment that just went live. Each

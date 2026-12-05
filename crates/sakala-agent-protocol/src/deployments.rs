@@ -20,6 +20,12 @@ pub const IMAGE_ROLLBACK_CAPABILITY: &str = "image-rollback";
 /// instead of building one.
 pub const IMAGE_REUSED_EVENT: &str = "deployment.image.reused";
 
+/// Capability of a node that reads `log_bounds.runtime_max_bytes_per_day`:
+/// the output of a running container then goes through a reporter of its own
+/// per container, without the command's lifetime byte budget, under a guard
+/// per UTC day. Without the field the node behaves as before.
+pub const RUNTIME_LOG_WINDOW_CAPABILITY: &str = "runtime-log-window";
+
 /// Event of a deployment that was asked to reuse an image but builds instead.
 /// Its metadata names one [`ImageReuseFallbackReason`].
 pub const IMAGE_REUSE_SKIPPED_EVENT: &str = "deployment.image.reuse_skipped";
@@ -69,7 +75,17 @@ pub struct RuntimeTimeoutLimits {
 pub struct LogBounds {
     pub max_line_length: Option<u64>,
     pub max_batch_lines: Option<u64>,
+    /// Message bytes one command may send over its life: build, release, and
+    /// startup lines always, and a running container's lines too while
+    /// `runtime_max_bytes_per_day` is absent.
     pub max_total_bytes: Option<u64>,
+    /// Message bytes the log follower of one running container may send per
+    /// UTC day. When present, a follower has no lifetime budget and this guard
+    /// starts again at 00:00 UTC; the control plane keeps the authoritative
+    /// count per project. Sent only to a node that advertises
+    /// [`RUNTIME_LOG_WINDOW_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_max_bytes_per_day: Option<u64>,
 }
 
 /// Concrete resource limits enforced by the runtime node.

@@ -430,7 +430,10 @@ impl RuntimeReporter for ProcessLogReporter {
     }
 }
 
-/// Creates a bounded reporter for runtime work recovered after an Agent restart.
+/// Creates the reporter of one running container's log follower, under the
+/// `DeployProject` command that started the container. Each follower gets its
+/// own, with the budget `log_bounds` describes for runtime lines (see
+/// `LogBounds::runtime_max_bytes_per_day`).
 ///
 /// The runtime only receives opaque reporters; API credentials and transport
 /// remain owned by core.
@@ -505,6 +508,17 @@ pub trait RuntimeExecutor: Send + Sync {
     /// once per interval.
     async fn restore_replicas(&self) -> Result<RuntimeReplicaRestoration, RuntimeExecutionError> {
         Ok(RuntimeReplicaRestoration::default())
+    }
+
+    /// Attaches a log follower to every running workload container that has
+    /// none, so runtime logs come back after a wake, a restart, a replica
+    /// restore, or a crash Docker's restart policy recovered. A follower reads
+    /// from where the container's output was last sent, so no line is sent
+    /// twice, and never runs twice for one container. A project with a command
+    /// in flight is left to that command. Returns how many followers started.
+    /// The health worker calls it once per interval.
+    async fn ensure_log_followers(&self) -> Result<usize, RuntimeExecutionError> {
+        Ok(0)
     }
 
     /// When the router last served each running workload, for idle sleep.

@@ -1248,7 +1248,8 @@ telemetry yang tidak dapat diketahui runtime dengan aman boleh bernilai `null`;
     "release-command",
     "workload-metrics",
     "image-reuse",
-    "image-rollback"
+    "image-rollback",
+    "runtime-log-window"
   ],
   "metadata": {
     "version": "0.20.0",
@@ -2398,10 +2399,93 @@ Respons yang diperlakukan Agent:
 Log tetap dikirim **setelah** `complete` untuk `DeployProject`: setelah
 cutover, Agent menjalankan `docker logs --follow` dan melaporkan output
 container di bawah identitas command deploy yang sudah `Succeeded`, termasuk
-setelah Agent restart (follower dipulihkan dari label container). Budget
-kumulatif `max_total_bytes` tetap berlaku; `422` atau `409` menghentikan
-follower tanpa retry. Event setelah command terminal selalu ditolak `409`.
-Command `Failed`, `Cancelled`, atau `Expired` tidak menerima log lagi.
+setelah Agent restart (follower dipulihkan dari label container) dan setelah
+container menyala lagi (lihat [Follower yang hilang](#follower-yang-hilang)).
+Tanpa `runtime_max_bytes_per_day`, budget kumulatif `max_total_bytes` tetap
+berlaku untuk baris follower; `422` atau `409` menghentikan follower itu tanpa
+retry. Event setelah command terminal selalu ditolak `409`. Command `Failed`,
+`Cancelled`, atau `Expired` tidak menerima log lagi.
+
+### Awalan baris runtime
+
+Setiap baris yang ditulis container workload (replika web atau worker), baik
+output startup, output kegagalan, maupun baris follower, dikirim dengan message
+yang diawali persis `"[runtime] "`: kurung siku, `runtime`, kurung siku, lalu
+satu spasi. Ini **kontrak**: sakala-api menandai baris `DeployProject` sebagai
+baris runtime (`deployment_logs.runtime`, untuk pencarian log dan budget harian)
+dari awalan ini, selama `process` bukan `job`. Agent tidak akan mengubahnya;
+test `runtime_lines_start_with_the_prefix_the_control_plane_matches` mengunci
+bentuknya. Baris build memakai `[build]`, `[docker-build]`, atau
+`[railpack-build]`, baris release command memakai `[release]`, dan baris
+`system` buatan Agent tidak memakai awalan `[runtime] `.
+
+### Log runtime per hari (`runtime-log-window`)
+
+Node dengan driver `docker` mengiklankan capability `runtime-log-window`. API
+boleh mengirim `log_bounds.runtime_max_bytes_per_day` (integer byte, opsional,
+boleh `null`) di `DeployProject` ke node itu; Agent lama mengabaikan field ini.
+
+```json
+"log_bounds": {
+  "max_line_length": 4096,
+  "max_batch_lines": 500,
+  "max_total_bytes": 10485760,
+  "runtime_max_bytes_per_day": 4194304
+}
+```
+
+Dengan field ini:
+
+- Setiap follower (satu per container, web maupun worker) mengirim lewat
+  reporter-nya sendiri, dibuat lewat `RuntimeReporterFactory` untuk command
+  deploy yang sama. Reporter itu **tidak punya budget seumur hidup**: baris
+  follower tidak dihitung ke `max_total_bytes`.
+- Reporter follower menjaga batas lokal per hari UTC: setelah message baris
+  follower di satu hari UTC mencapai `runtime_max_bytes_per_day`, baris
+  berikutnya dibuang di Agent sampai 00.00 UTC (07.00 WIB), dengan satu warning
+  di log Agent per hari. Batas ini hanya pengaman; hitungan resmi per project
+  dipegang API, yang menerima baris di atas budget dengan `200` tanpa
+  menyimpannya.
+- Baris build dan release, output startup, dan output kegagalan tetap lewat
+  reporter command dan tetap dibatasi `max_total_bytes`.
+- Nilainya disimpan di label container
+  `dev.sakala.log-runtime-max-bytes-per-day`, jadi follower yang dipasang lagi
+  nanti memakai batas yang sama. Container dari Agent lama atau dari deploy
+  tanpa field ini tidak punya label itu dan tetap memakai `max_total_bytes`
+  sampai di-redeploy.
+
+Tanpa field ini Agent berperilaku seperti sebelumnya: follower deployment
+memakai reporter command deploy dan budget `max_total_bytes`-nya.
+
+### Follower yang hilang
+
+Follower berhenti setiap kali container-nya berhenti: sleep lalu wake,
+`RestartProject`, pemulihan replika, crash yang dinyalakan lagi oleh restart
+policy Docker, atau restart daemon Docker. Setiap putaran worker kesehatan
+runtime (`SAKALA_RUNTIME_HEALTH_INTERVAL_SECONDS`, default 30 detik) memanggil
+`RuntimeExecutor::ensure_log_followers`, yang memasang follower baru untuk
+setiap container workload yang berjalan tanpa follower hidup, di bawah command
+deploy dari label `dev.sakala.command-id`. Perbaikan ini tidak berada di balik
+flag.
+
+- Paling banyak satu follower per container, dengan kunci nama container.
+- Project yang sedang menjalankan command dilewati sampai putaran berikutnya;
+  deploy memasang follower-nya sendiri saat cutover.
+- Container one-off (release, job) dan container tanpa label `command-id` tidak
+  pernah dipasangi follower.
+- Follower membaca dengan `docker logs --follow --timestamps` dan mencatat
+  timestamp Docker baris terakhir yang diteruskannya. Follower baru untuk
+  container yang sama membaca `--since` satu nanodetik setelah baris itu,
+  sehingga tidak ada baris yang terkirim dua kali dan baris dari run di antara
+  keduanya ikut terbaca. Follower sebelumnya yang belum meneruskan baris apa pun
+  dibaca lagi dari titik mulainya. Container yang belum pernah diikuti proses
+  Agent ini dibaca sejak proses Agent mulai.
+- Pemulihan saat Agent start tetap memakai `--tail 0`, karena proses Agent
+  sebelumnya mungkin sudah mengirim baris yang lebih lama.
+
+Baris yang tertulis di antara container menyala dan putaran berikutnya dikirim
+terlambat, paling lama satu interval, dengan `recorded_at` saat baris itu
+dibaca.
 
 Sebelum `complete`/`fail`, Agent mem-flush batch log yang tersisa, menunggu
 API pulih paling lama 120 detik tetapi tidak melewati `command_timeout_seconds`
