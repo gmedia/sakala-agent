@@ -407,11 +407,11 @@ menjawab). Bedanya hanya User-Agent, supaya baris access log aplikasi bisa dibed
 
 | Yang dicek | Aturan |
 | --- | --- |
-| Replika mana | Container `dev.sakala.managed=true` yang berjalan, tanpa label worker dan tanpa `dev.sakala.role`, yang sudah menyala paling tidak 30 detik (`State.StartedAt`). |
+| Replika mana | Container `dev.sakala.managed=true` yang berjalan, tanpa label worker dan tanpa `dev.sakala.role`, yang sudah menyala paling tidak 30 detik (`State.StartedAt`) dan tidak sedang di-restart Docker (`State.Restarting`). |
 | Project yang sedang menjalankan command | Dilewati, sebelum maupun sesudah probe. |
 | Paralel | Paling banyak 4 `docker exec` sekaligus. |
-| Batas putaran | Satu interval; probe yang tidak akan selesai sebelum batas itu (paling lama 7 detik per probe) tidak dimulai. |
-| Hasil per deployment | `up` bila satu replika menjawab di bawah 500, selain itu `down` dengan `http_5xx`, `no_connection`, `timeout`, atau `unresolved`. Kegagalan `docker exec`, tool yang hilang dari router, atau router yang tidak ada tidak menghasilkan item. |
+| Batas putaran | Interval dikurangi 1 detik; probe yang tidak akan selesai sebelum batas itu (paling lama 7 detik per probe) tidak dimulai. |
+| Hasil per deployment | `up` bila satu replika menjawab di bawah 500, selain itu `down` dengan `http_5xx`, `no_connection`, `timeout`, atau `unresolved`. Kode status di luar 100–599 dinilai `no_connection` tanpa status. Kegagalan `docker exec`, tool yang hilang dari router, atau router yang tidak ada tidak menghasilkan item. |
 
 Request ini tidak lewat listener HTTP router, jadi counter per host yang dipakai idle
 sleep tidak bergerak dan aplikasi yang hanya di-probe tetap bisa tidur. Smoke test

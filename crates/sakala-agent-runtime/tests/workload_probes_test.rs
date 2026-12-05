@@ -54,6 +54,8 @@ struct Container {
     started_at: OffsetDateTime,
     process: Option<&'static str>,
     role: Option<&'static str>,
+    /// Docker is restarting it after a crash; it still says `running`.
+    restarting: bool,
 }
 
 impl Container {
@@ -66,6 +68,7 @@ impl Container {
             started_at: OffsetDateTime::now_utc() - RUNNING_FOR,
             process: None,
             role: None,
+            restarting: false,
         }
     }
 }
@@ -230,6 +233,7 @@ impl ProcessRunner for ScriptedDocker {
                         json!({
                             "id": format!("{}{}", container.id, "f".repeat(52)),
                             "running": true,
+                            "restarting": container.restarting,
                             "started_at": container.started_at.format(&Rfc3339).expect("RFC 3339"),
                         })
                         .to_string()
@@ -268,6 +272,7 @@ async fn one_result_per_web_deployment_judged_like_readiness() {
     let gone = (Uuid::new_v4(), Uuid::new_v4());
     let no_router = (Uuid::new_v4(), Uuid::new_v4());
     let booting = (Uuid::new_v4(), Uuid::new_v4());
+    let crash_looping = (Uuid::new_v4(), Uuid::new_v4());
     let docker = Arc::new(ScriptedDocker::new(
         vec![
             Container::web("replicated-r0", replicated.0, replicated.1),
@@ -286,6 +291,10 @@ async fn one_result_per_web_deployment_judged_like_readiness() {
             Container {
                 started_at: OffsetDateTime::now_utc() - time::Duration::seconds(5),
                 ..Container::web("booting", booting.0, booting.1)
+            },
+            Container {
+                restarting: true,
+                ..Container::web("crash-looping", crash_looping.0, crash_looping.1)
             },
         ],
         &[
@@ -312,7 +321,7 @@ async fn one_result_per_web_deployment_judged_like_readiness() {
             "replicated-r0",
             "replicated-r1"
         ],
-        "no worker, no one-off, and no replica younger than 30 seconds"
+        "no worker, no one-off, no replica younger than 30 seconds, none Docker is restarting"
     );
     assert_eq!(probes.len(), 3, "{probes:?}");
     let up = result_of(&probes, replicated.1).expect("one item for both replicas");
@@ -327,6 +336,10 @@ async fn one_result_per_web_deployment_judged_like_readiness() {
     assert_eq!(gone.failure, Some(WorkloadProbeFailure::Unresolved));
     assert!(result_of(&probes, no_router.1).is_none(), "inconclusive");
     assert!(result_of(&probes, booting.1).is_none(), "too young");
+    assert!(
+        result_of(&probes, crash_looping.1).is_none(),
+        "a crash loop is a crash, not a probe result"
+    );
     assert!(probes.iter().all(WorkloadProbe::is_consistent));
 
     let execs = docker.execs.lock().expect("execs");

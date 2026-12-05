@@ -11,7 +11,9 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use sakala_agent_protocol::{WorkloadProbe, WorkloadProbeFailure, WorkloadProbeOutcome};
+use sakala_agent_protocol::{
+    MAX_HTTP_STATUS, MIN_HTTP_STATUS, WorkloadProbe, WorkloadProbeFailure, WorkloadProbeOutcome,
+};
 use time::OffsetDateTime;
 use tokio::time::{Instant, timeout};
 use tracing::debug;
@@ -108,9 +110,18 @@ impl UptimeProber {
 
 /// The readiness outcome as an uptime check. No answer within the read
 /// timeout is a timeout; an earlier one is a connection that failed.
+///
+/// A status line whose code is not an HTTP status (`httparse` takes any
+/// three digits, so `000`, `042`, or `999`) is no HTTP answer at all. It is
+/// judged like a reply without a status line, which readiness calls "no
+/// answer": `down` with `no_connection` and no status. Dropping it instead
+/// would let an app that only ever answers that way stay unmonitored.
 fn classify(outcome: ProbeOutcome, duration: Duration) -> UptimeCheck {
     match outcome {
-        ProbeOutcome::Answered(status) => UptimeCheck::Answered(status),
+        ProbeOutcome::Answered(status) if (MIN_HTTP_STATUS..=MAX_HTTP_STATUS).contains(&status) => {
+            UptimeCheck::Answered(status)
+        }
+        ProbeOutcome::Answered(_) => UptimeCheck::Failed(WorkloadProbeFailure::NoConnection),
         ProbeOutcome::NoAnswer if duration >= Duration::from_secs(MAX_PROBE_READ_SECONDS) => {
             UptimeCheck::Failed(WorkloadProbeFailure::Timeout)
         }
@@ -346,6 +357,40 @@ mod tests {
             ]
         );
         assert_eq!(commands[0].timeout, Some(UPTIME_PROBE_MAX_DURATION));
+    }
+
+    /// `httparse` reads any three digits as a status; one outside 100 to 599
+    /// is no HTTP answer and never reaches the heartbeat as a status.
+    #[tokio::test]
+    async fn a_status_that_is_not_http_is_no_answer() {
+        for reply in [
+            "HTTP/1.1 999 Whatever\r\n\r\n",
+            "HTTP/1.1 042 Answer\r\n\r\n",
+            "HTTP/1.1 000 Zero\r\n\r\n",
+        ] {
+            let prober = UptimeProber::new(scripted(0, reply, ""), "sakala-caddy".to_owned());
+            let probe = prober.probe_once("sakala-app", 3000).await;
+            assert_eq!(
+                probe.check,
+                UptimeCheck::Failed(WorkloadProbeFailure::NoConnection),
+                "{reply:?}"
+            );
+            let items = deployment_probes(&[ReplicaProbe {
+                project_id: Uuid::nil(),
+                deployment_id: Uuid::nil(),
+                probe,
+            }]);
+            assert_eq!(items[0].outcome, WorkloadProbeOutcome::Down);
+            assert_eq!(items[0].status_code, None);
+            assert!(items[0].is_consistent());
+        }
+        for edge in ["HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 599 Edge\r\n\r\n"] {
+            let prober = UptimeProber::new(scripted(0, edge, ""), "sakala-caddy".to_owned());
+            assert!(matches!(
+                prober.probe_once("sakala-app", 3000).await.check,
+                UptimeCheck::Answered(_)
+            ));
+        }
     }
 
     #[tokio::test]

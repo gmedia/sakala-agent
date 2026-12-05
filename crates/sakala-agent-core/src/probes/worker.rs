@@ -9,9 +9,15 @@ use tracing::{info, warn};
 use super::ProbeRounds;
 use crate::ports::RuntimeExecutor;
 
+/// How much sooner than the interval the runtime must finish a round. The
+/// interval itself stays the outer limit, so a round that ends a moment late
+/// is still kept rather than thrown away whole.
+const ROUND_DEADLINE_MARGIN: Duration = Duration::from_secs(1);
+
 /// Runs one round of uptime probes per `round_interval` and keeps each in
-/// `rounds` for the next heartbeat. A round has the interval as its deadline,
-/// so rounds never overlap; one that fails or runs out of time is not kept,
+/// `rounds` for the next heartbeat. The runtime gets the interval less
+/// [`ROUND_DEADLINE_MARGIN`] as its deadline, and the interval cuts a round
+/// off, so rounds never overlap; one that fails or is cut off is not kept,
 /// and a failure streak is logged once.
 pub async fn run(
     runtime: Arc<dyn RuntimeExecutor>,
@@ -32,7 +38,10 @@ pub async fn run(
             }
         }
         let round = tokio::select! {
-            round = timeout(round_interval, runtime.probe_workloads(round_interval)) => round,
+            round = timeout(
+                round_interval,
+                runtime.probe_workloads(round_interval.saturating_sub(ROUND_DEADLINE_MARGIN)),
+            ) => round,
             result = shutdown.changed() => {
                 if result.is_err() || *shutdown.borrow() {
                     break;
@@ -104,6 +113,52 @@ mod tests {
                 duration_ms: 4,
             }])
         }
+    }
+
+    #[derive(Default)]
+    struct DeadlineRuntime {
+        deadline: std::sync::Mutex<Option<Duration>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeExecutor for DeadlineRuntime {
+        async fn probe_workloads(
+            &self,
+            round_deadline: Duration,
+        ) -> Result<Vec<WorkloadProbe>, RuntimeExecutionError> {
+            *self.deadline.lock().expect("deadline") = Some(round_deadline);
+            Ok(Vec::new())
+        }
+    }
+
+    /// The runtime's deadline leaves a margin inside the interval, so a round
+    /// finishing right at its deadline is still kept.
+    #[tokio::test]
+    async fn the_runtime_deadline_leaves_a_margin_inside_the_interval() {
+        let runtime = Arc::new(DeadlineRuntime::default());
+        let rounds = Arc::new(ProbeRounds::default());
+        let (shutdown, receiver) = watch::channel(false);
+        let interval = Duration::from_secs(15);
+        let worker = tokio::spawn(run(
+            Arc::clone(&runtime) as Arc<dyn RuntimeExecutor>,
+            interval,
+            Arc::clone(&rounds),
+            receiver,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rounds.take_fresh().is_none() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the first round runs at once");
+        shutdown.send(true).expect("worker listens");
+        worker.await.expect("worker stops");
+
+        assert_eq!(
+            *runtime.deadline.lock().expect("deadline"),
+            Some(interval - ROUND_DEADLINE_MARGIN)
+        );
     }
 
     #[tokio::test]

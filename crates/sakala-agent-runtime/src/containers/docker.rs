@@ -859,14 +859,15 @@ impl ContainerEngine for DockerContainerEngine {
         let started = docker_json::rows::<StartedRow>(&output.stdout)
             .filter_map(Result::ok)
             .collect::<Vec<_>>();
-        // Only what still runs: Docker may be restarting a crashed replica.
+        // Only what runs: a replica Docker is restarting after a crash says
+        // `running` too, and its crash is reported as a crash, not probed.
         Ok(listed
             .into_iter()
             .filter_map(|target| {
                 let row = started
                     .iter()
                     .find(|row| row.id.starts_with(&target.container_id))?;
-                row.running.then(|| ProbeTarget {
+                (row.running && !row.restarting).then(|| ProbeTarget {
                     started_at: parse_docker_time(&row.started_at),
                     ..target
                 })
@@ -2068,11 +2069,13 @@ impl DockerRow for ProbeTargetRow {
 }
 
 /// `docker inspect` of a probe target: whether it runs, and since when.
+/// Docker reports a container it is restarting as running too.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct StartedRow {
     id: String,
     running: bool,
+    restarting: bool,
     started_at: String,
 }
 
@@ -2080,6 +2083,7 @@ impl DockerRow for StartedRow {
     const FIELDS: &'static [(&'static str, Go)] = &[
         ("id", Go::Path(".Id")),
         ("running", Go::Path(".State.Running")),
+        ("restarting", Go::Path(".State.Restarting")),
         ("started_at", Go::Path(".State.StartedAt")),
     ];
 }

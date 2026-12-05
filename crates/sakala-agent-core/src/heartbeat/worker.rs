@@ -316,16 +316,23 @@ fn insert_traffic(metadata: &mut Value, traffic: Option<&[WorkloadTraffic]>, bou
 /// Adds the results of an uptime round only in the first heartbeat after it
 /// finished, so each result reaches the control plane once and an absent list
 /// means "no new round", never "nothing answered".
+///
+/// An item that breaks the contract is left out as a last guard, so one bad
+/// result can never make the control plane refuse the whole heartbeat.
 fn insert_probes(metadata: &mut Value, probes: Option<&[WorkloadProbe]>) {
     let Some(probes) = probes else { return };
+    let consistent = probes
+        .iter()
+        .filter(|probe| probe.is_consistent())
+        .collect::<Vec<_>>();
     metadata["workloads"][PROBES_METADATA_KEY] = Value::Array(
-        probes
+        consistent
             .iter()
             .take(MAX_WORKLOAD_PROBES)
             .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
             .collect(),
     );
-    metadata["detail_counts"][PROBES_METADATA_KEY] = json!(probes.len());
+    metadata["detail_counts"][PROBES_METADATA_KEY] = json!(consistent.len());
 }
 
 /// Adds the replica counts of running deployments with more than one replica.
@@ -788,6 +795,43 @@ mod tests {
         assert!(sent[0]["failure"].is_null(), "null is sent, not left out");
         assert!(second.metadata["workloads"].get("probes").is_none());
         assert!(second.metadata["detail_counts"].get("probes").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_breaks_the_contract_never_reaches_the_heartbeat() {
+        let config = AgentConfig::from_values(&HashMap::new())
+            .expect("default agent config should be valid");
+        let rounds = Arc::new(ProbeRounds::default());
+        let context = HeartbeatRuntimeContext {
+            probes: Some(Arc::clone(&rounds)),
+            ..heartbeat_context(
+                Arc::new(EmptyRuntime),
+                RuntimeReconciliationReport::default(),
+            )
+        };
+        rounds.store(vec![
+            probe(1),
+            sakala_agent_protocol::WorkloadProbe {
+                status_code: Some(999),
+                ..probe(2)
+            },
+            sakala_agent_protocol::WorkloadProbe {
+                status_code: Some(42),
+                ..probe(3)
+            },
+        ]);
+
+        let heartbeat = payload(&config, &context).await;
+
+        let sent = heartbeat.metadata["workloads"]["probes"]
+            .as_array()
+            .expect("the round is sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["status_code"], 200);
+        assert_eq!(
+            heartbeat.metadata["detail_counts"]["probes"].as_u64(),
+            Some(1)
+        );
     }
 
     #[tokio::test]

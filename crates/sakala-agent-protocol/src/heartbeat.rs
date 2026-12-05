@@ -189,6 +189,7 @@ impl WorkloadProbe {
     }
 }
 
-/// Lowest and highest status of an HTTP status line.
-const MIN_HTTP_STATUS: u16 = 100;
-const MAX_HTTP_STATUS: u16 = 599;
+/// Lowest and highest status of an HTTP status line, and so of
+/// `WorkloadProbe::status_code`.
+pub const MIN_HTTP_STATUS: u16 = 100;
+pub const MAX_HTTP_STATUS: u16 = 599;

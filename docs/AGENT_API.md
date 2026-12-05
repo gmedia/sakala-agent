@@ -1711,19 +1711,26 @@ Cara Agent mengisi list ini:
   request readiness: `GET /` dari container router langsung ke `container:port` setiap
   replika web, dengan `Host: container:port`, `Accept: */*`, User-Agent
   `sakala-uptime`, dan batas baca 5 detik. Status di bawah 500 berarti menjawab, sama
-  seperti readiness saat deploy. Redirect tidak diikuti.
+  seperti readiness saat deploy. Redirect tidak diikuti. Status line dengan kode di
+  luar 100–599 (misalnya `HTTP/1.1 999` atau `042`) bukan jawaban HTTP dan dinilai
+  seperti balasan tanpa status line: `down`, `no_connection`, `status_code` `null`.
+  Sebagai pengaman terakhir, item yang melanggar kontrak di tabel atas tidak pernah
+  dimasukkan ke heartbeat.
 - **Satu item per deployment web.** Hasilnya `up` bila satu replika saja menjawab di
   bawah 500; bila tidak, `down` dengan kegagalan replika pertama yang gagal. Worker dan
   container one-off (release, job) tidak pernah di-probe.
 - **Hasil yang tidak meyakinkan dihilangkan.** Replika tidak di-probe atau hasilnya
   dibuang bila `docker exec` gagal, `nc`/`getent`/`timeout` tidak ada di image router,
   router tidak ada atau tidak berjalan, project sedang menjalankan command (sebelum
-  atau sesudah probe), atau replika baru menyala kurang dari 30 detik lalu. Deployment
+  atau sesudah probe), replika baru menyala kurang dari 30 detik lalu, atau Docker
+  sedang me-restart replika itu setelah crash (`State.Restarting`; crash-nya sudah
+  dilaporkan di `crashed_details`). Deployment
   yang semua replikanya seperti itu tidak masuk list.
-- **Paling banyak 4 probe sekaligus, dan putaran selesai dalam intervalnya.** Probe
-  baru tidak dimulai bila tidak akan selesai sebelum batas putaran (satu probe paling
-  lama 7 detik); replika yang tersisa dicatat sekali sebagai WARN dan dilewati di
-  putaran itu.
+- **Paling banyak 4 probe sekaligus, dan putaran selesai dalam intervalnya.** Batas
+  putaran adalah interval dikurangi 1 detik; probe baru tidak dimulai bila tidak akan
+  selesai sebelum batas itu (satu probe paling lama 7 detik), dan replika yang tersisa
+  dicatat sekali sebagai WARN dan dilewati di putaran itu. Interval penuh tetap menjadi
+  batas luar, jadi putaran tidak pernah tumpang tindih.
 - **Dikirim sekali, di heartbeat pertama setelah putaran selesai.** Heartbeat di
   antaranya tidak membawa `probes` maupun `detail_counts.probes`; list yang tidak hadir
   berarti tidak ada putaran baru, bukan "tidak ada yang menjawab". List kosong berarti
