@@ -83,8 +83,11 @@ pub(crate) fn request_command(
         router_container,
         container,
         port,
-        host,
-        HOST_CHECK_ACCEPT,
+        &http_request::RequestHeaders {
+            host,
+            accept: HOST_CHECK_ACCEPT,
+            user_agent: http_request::READINESS_USER_AGENT,
+        },
         read_seconds,
     )
 }
@@ -210,7 +213,8 @@ mod tests {
                 "sakala-app-1",
                 "3000",
                 "5",
-                "4096"
+                "4096",
+                "sakala-agent-readiness"
             ]
         );
     }

@@ -5,7 +5,8 @@ use sakala_agent_protocol::{
     ManagedBucketUsage, ManagedDatabaseSize, ManagedName, ManagedValkeyUsage, NodePlacement,
     ObjectStorageMetadata, RequestedImageReuse, RequestedProcesses, RequestedReplicas,
     SCHEDULED_JOBS_CAPABILITY, SleepingPage, VALKEY_NAME_PREFIX, ValkeyHostMetadata, ValkeyMode,
-    WORKER_PROCESSES_CAPABILITY, WorkloadMetrics, WorkloadReplicas, WorkloadTraffic,
+    WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY, WorkloadMetrics, WorkloadProbe,
+    WorkloadProbeFailure, WorkloadProbeOutcome, WorkloadReplicas, WorkloadTraffic,
     valkey_resource_name,
 };
 
@@ -389,6 +390,113 @@ fn node_placement_fixture_matches_the_heartbeat_contract() {
     assert_eq!(
         serde_json::to_value(&placement).expect("placement serializes"),
         heartbeat.metadata["runtime"]
+    );
+}
+
+/// `metadata.workloads.probes` (capability `workload-probes`): every key of
+/// every item is present, `failure` is `null` exactly when the outcome is
+/// `up`, and the items read and write back byte for byte.
+#[test]
+fn workload_probes_fixture_round_trips_the_heartbeat_contract() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/heartbeat/workload-probes.json"))
+            .expect("fixture is JSON");
+    let heartbeat: HeartbeatPayload =
+        serde_json::from_value(fixture.clone()).expect("heartbeat fixture must deserialize");
+    let items = heartbeat.metadata["workloads"]["probes"].clone();
+    let probes: Vec<WorkloadProbe> =
+        serde_json::from_value(items.clone()).expect("probes must match the DTO");
+
+    assert_eq!(
+        serde_json::to_value(&probes).expect("serialize"),
+        items,
+        "the items write back exactly as read"
+    );
+    assert_eq!(
+        serde_json::to_value(&heartbeat).expect("serialize"),
+        fixture,
+        "the whole heartbeat writes back exactly as read"
+    );
+    assert_eq!(
+        heartbeat.metadata["detail_counts"]["probes"].as_u64(),
+        Some(probes.len() as u64)
+    );
+    assert!(
+        heartbeat
+            .node
+            .capabilities
+            .contains(&WORKLOAD_PROBES_CAPABILITY.to_owned())
+    );
+    assert_eq!(WORKLOAD_PROBES_CAPABILITY, "workload-probes");
+    assert!(probes.iter().all(WorkloadProbe::is_consistent));
+    for item in items.as_array().expect("array") {
+        let keys = item
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 7, "every key is sent, null included: {keys:?}");
+    }
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| (probe.outcome, probe.failure))
+            .collect::<Vec<_>>(),
+        [
+            (WorkloadProbeOutcome::Up, None),
+            (
+                WorkloadProbeOutcome::Down,
+                Some(WorkloadProbeFailure::Http5xx)
+            ),
+            (
+                WorkloadProbeOutcome::Down,
+                Some(WorkloadProbeFailure::NoConnection)
+            ),
+            (
+                WorkloadProbeOutcome::Down,
+                Some(WorkloadProbeFailure::Timeout)
+            ),
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(WorkloadProbeFailure::Unresolved).expect("serialize"),
+        "unresolved"
+    );
+}
+
+#[test]
+fn a_probe_that_breaks_the_contract_is_caught() {
+    let probe: WorkloadProbe = serde_json::from_value(serde_json::json!({
+        "project_id": "ff66ed4a-6303-4be6-8ef4-63c28b112680",
+        "deployment_id": "4f1f21ef-730d-42d5-a46d-d965353cb993",
+        "checked_at": "2026-12-05T03:00:01Z",
+        "outcome": "up",
+        "status_code": 200,
+        "failure": null,
+        "duration_ms": 3
+    }))
+    .expect("valid probe");
+    assert!(probe.is_consistent());
+    for broken in [
+        WorkloadProbe {
+            failure: Some(WorkloadProbeFailure::Timeout),
+            ..probe.clone()
+        },
+        WorkloadProbe {
+            outcome: WorkloadProbeOutcome::Down,
+            ..probe.clone()
+        },
+        WorkloadProbe {
+            status_code: Some(600),
+            ..probe.clone()
+        },
+    ] {
+        assert!(!broken.is_consistent(), "{broken:?}");
+    }
+    assert!(
+        serde_json::from_value::<WorkloadProbeFailure>(serde_json::json!("http5xx")).is_err(),
+        "the wire name is http_5xx"
     );
 }
 

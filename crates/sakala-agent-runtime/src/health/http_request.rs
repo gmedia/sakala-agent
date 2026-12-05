@@ -35,11 +35,18 @@ pub(crate) const EXIT_NO_CONNECTION: i32 = 4;
 /// reports a missing `sh` as 126 or 127 as well.
 pub(crate) const EXIT_TOOL_MISSING: i32 = 127;
 pub(crate) const EXIT_NOT_EXECUTABLE: i32 = 126;
+/// User-Agent of the readiness probe and the host check, which names the
+/// Agent in the app's logs.
+pub(crate) const READINESS_USER_AGENT: &str = "sakala-agent-readiness";
+/// User-Agent of the uptime probe. The control plane hides log lines that
+/// contain it from runtime log search by default, so it is part of the
+/// contract.
+pub(crate) const UPTIME_USER_AGENT: &str = "sakala-uptime";
 
 /// Positional parameters: `$1` `Host` header, `$2` `Accept` header, `$3`
 /// workload name, `$4` port, `$5` seconds the whole request may take, `$6`
-/// most reply bytes kept. Values never become part of the script. The user
-/// agent names the Agent in app logs.
+/// most reply bytes kept, `$7` `User-Agent` header. Values never become part
+/// of the script. The user agent names the Agent in app logs.
 ///
 /// BusyBox `nc -w` waits twice its value after the request is sent, so
 /// `timeout` bounds the request instead, as `wget -T` did. `pipefail` makes a
@@ -48,18 +55,26 @@ const REQUEST_SCRIPT: &str = concat!(
     "command -v nc >/dev/null && command -v getent >/dev/null && command -v timeout >/dev/null || exit 127\n",
     "getent hosts \"$3\" >/dev/null || exit 3\n",
     "set -o pipefail\n",
-    "printf 'GET / HTTP/1.1\\r\\nHost: %s\\r\\nUser-Agent: sakala-agent-readiness\\r\\nAccept: %s\\r\\nConnection: close\\r\\n\\r\\n' \"$1\" \"$2\"",
+    "printf 'GET / HTTP/1.1\\r\\nHost: %s\\r\\nUser-Agent: %s\\r\\nAccept: %s\\r\\nConnection: close\\r\\n\\r\\n' \"$1\" \"$7\" \"$2\"",
     " | timeout \"$5\" nc \"$3\" \"$4\" | head -c \"$6\" || exit 4\n",
 );
 
-/// `docker exec` of one `GET /` to `container:port` with the given `Host` and
-/// `Accept` headers, bounded to `read_seconds`.
+/// The headers of one request that are not fixed.
+pub(crate) struct RequestHeaders<'a> {
+    pub host: &'a str,
+    pub accept: &'a str,
+    pub user_agent: &'a str,
+}
+
+/// `docker exec` of one `GET /` to `container:port` with the given headers,
+/// bounded to `read_seconds`. The request goes straight from the router
+/// container to the workload's port; it never passes through the router's own
+/// HTTP server, so the router's request counters do not see it.
 pub(crate) fn command(
     router_container: &str,
     container: &str,
     port: u16,
-    host_header: &str,
-    accept: &str,
+    headers: &RequestHeaders<'_>,
     read_seconds: u64,
 ) -> CommandSpec {
     CommandSpec::new("docker")
@@ -69,12 +84,13 @@ pub(crate) fn command(
         .arg("-c")
         .arg(REQUEST_SCRIPT)
         .arg("sh")
-        .arg(host_header)
-        .arg(accept)
+        .arg(headers.host)
+        .arg(headers.accept)
         .arg(container)
         .arg(port.to_string())
         .arg(read_seconds.to_string())
         .arg(MAX_REPLY_BYTES.to_string())
+        .arg(headers.user_agent)
 }
 
 /// The status code of the reply's status line, once that line is complete.
@@ -146,8 +162,11 @@ mod tests {
             "sakala-caddy",
             "sakala-app-1",
             3000,
-            "a.sakala.app",
-            "text/html,*/*",
+            &RequestHeaders {
+                host: "a.sakala.app",
+                accept: "text/html,*/*",
+                user_agent: UPTIME_USER_AGENT,
+            },
             5,
         );
         let arguments = command
@@ -168,10 +187,13 @@ mod tests {
                 "sakala-app-1",
                 "3000",
                 "5",
-                "4096"
+                "4096",
+                "sakala-uptime"
             ]
         );
         assert!(!REQUEST_SCRIPT.contains("a.sakala.app"));
+        assert!(!REQUEST_SCRIPT.contains(UPTIME_USER_AGENT));
+        assert!(!REQUEST_SCRIPT.contains(READINESS_USER_AGENT));
     }
 
     #[test]

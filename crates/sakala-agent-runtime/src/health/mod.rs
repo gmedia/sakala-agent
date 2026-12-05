@@ -8,6 +8,7 @@ use crate::RuntimeError;
 mod docker;
 mod host_check;
 mod http_request;
+pub(crate) mod uptime;
 
 pub use docker::DockerHealthChecker;
 pub use host_check::HostCheck;
