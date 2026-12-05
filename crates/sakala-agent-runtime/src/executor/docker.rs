@@ -52,10 +52,10 @@ use crate::{
     CommandSpec, DockerRuntimeConfig, ProcessRunner, RuntimeError, TokioProcessRunner,
     builders::{BuildOutput, BuildRequest, ImageBuildService, ImageBuilder, reusable_build},
     containers::{
-        ContainerEngine, DEFAULT_WEB_STOP_GRACE, DockerContainerEngine, FailureOutput,
+        ContainerEngine, DEFAULT_WEB_STOP_GRACE, DockerContainerEngine, FailureOutput, FollowFrom,
         ImageCleanup, ImageRetention, ManagedWorkload, ONE_OFF_INSPECT_TIMEOUT,
         OneOffContainerRequest, OneOffExit, OneOffRole, ReplicaSlot, RunContainerRequest,
-        StopGrace, image_name, job_container_name, release_container_name,
+        StopGrace, UnfollowedWorkload, image_name, job_container_name, release_container_name,
         replicas::resolve_replicas,
     },
     health::{DockerHealthChecker, HealthChecker, ReadinessRequest, StabilityRequest},
@@ -131,6 +131,10 @@ pub struct DockerRuntimeExecutor {
     jobs: RunningJobs,
     /// The release and job containers whose command runs now.
     one_offs: Arc<ActiveOneOffs>,
+    /// Makes the reporter of each log follower, under the command that
+    /// deployed its container. `None` without a control plane: a deployment's
+    /// followers then share its reporter, and none is attached later.
+    reporter_factory: Option<Arc<dyn RuntimeReporterFactory>>,
 }
 
 pub(crate) struct DockerPreflight {
@@ -343,7 +347,18 @@ impl DockerRuntimeExecutor {
             restorer: std::sync::Mutex::new(ReplicaRestorer::new(restore_policy)),
             jobs: RunningJobs::default(),
             one_offs: Arc::default(),
+            reporter_factory: None,
         }
+    }
+
+    /// Gives every log follower a reporter of its own from `factory`: the
+    /// followers a deployment attaches when the control plane sent
+    /// `log_bounds.runtime_max_bytes_per_day`, and the ones
+    /// [`RuntimeExecutor::ensure_log_followers`] attaches again.
+    #[must_use]
+    pub fn with_reporter_factory(mut self, factory: Arc<dyn RuntimeReporterFactory>) -> Self {
+        self.reporter_factory = Some(factory);
+        self
     }
 
     async fn run_inspection(
@@ -1025,14 +1040,20 @@ impl DockerRuntimeExecutor {
             );
         }
         for name in &containers {
+            let follower = self
+                .own_follower_reporter(command_id, payload, None)
+                .unwrap_or_else(|| Arc::clone(&reporter));
             let _ = self
                 .containers
-                .start_log_follower(name, Arc::clone(&reporter));
+                .start_log_follower(name, follower, FollowFrom::Now);
         }
         for (worker, worker_reporter) in workers.iter().zip(worker_reporters) {
+            let follower = self
+                .own_follower_reporter(command_id, payload, Some(&worker.process))
+                .unwrap_or(worker_reporter);
             let _ = self
                 .containers
-                .start_log_follower(&worker.name, worker_reporter);
+                .start_log_follower(&worker.name, follower, FollowFrom::Now);
         }
         if let Some(error) = finalization_error {
             return Err(error);
@@ -1525,6 +1546,84 @@ impl DockerRuntimeExecutor {
             // changed since.
             host: None,
         }
+    }
+
+    /// The reporter of its own for one follower a deployment attaches at
+    /// cutover, for a web replica (`process` is `None`) or a worker. Only with
+    /// `log_bounds.runtime_max_bytes_per_day` and a reporter factory; `None`
+    /// otherwise, and the followers share the deployment's reporters, as
+    /// before.
+    fn own_follower_reporter(
+        &self,
+        command_id: Uuid,
+        payload: &DeployProjectPayload,
+        process: Option<&str>,
+    ) -> Option<Arc<dyn RuntimeReporter>> {
+        payload.log_bounds.runtime_max_bytes_per_day?;
+        let reporter = self.reporter_factory.as_ref()?.reporter(
+            command_id,
+            payload.log_bounds,
+            ValueRedactor::new(payload.environment.values().cloned()),
+        );
+        Some(match process {
+            Some(process) => process_reporter(&reporter, process),
+            None => reporter,
+        })
+    }
+
+    /// Attaches a follower again to one running container that lost its own,
+    /// under the command that deployed it, from `since`. The caller holds the
+    /// project lock. Returns whether a follower started.
+    ///
+    /// Unlike startup recovery, it fails closed on redaction: without the
+    /// workload's environment values it attaches nothing this pass. No line
+    /// is lost, because the next pass reads from the same point.
+    async fn reattach_log_follower(
+        &self,
+        factory: &Arc<dyn RuntimeReporterFactory>,
+        unfollowed: &UnfollowedWorkload,
+    ) -> bool {
+        let workload = &unfollowed.workload;
+        // A container of an Agent without command-id labels cannot report
+        // anywhere; startup recovery reports it as a compatibility issue.
+        let Some(command_id) = workload.command_id else {
+            return false;
+        };
+        let redactor = match self
+            .containers
+            .environment_values(&workload.container_id)
+            .await
+        {
+            Ok(values) => ValueRedactor::new(values),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    container = %workload.name,
+                    "log follower not attached again: the workload's environment values cannot be read for redaction; the next pass retries"
+                );
+                return false;
+            }
+        };
+        let mut reporter = factory.reporter(command_id, workload.log_bounds, redactor);
+        if let Some(process) = &workload.process {
+            reporter = process_reporter(&reporter, process);
+        }
+        let started = self.containers.start_log_follower(
+            &workload.name,
+            reporter,
+            FollowFrom::Since(unfollowed.since),
+        );
+        if started {
+            tracing::info!(
+                container = %workload.name,
+                project_id = %workload.project_id,
+                deployment_id = %workload.deployment_id,
+                %command_id,
+                since = %unfollowed.since,
+                "log follower attached again to a running workload"
+            );
+        }
+        started
     }
 
     /// A follower that outlives its command has lost the payload's values, so
@@ -2628,7 +2727,7 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
             }
             if self
                 .containers
-                .start_log_follower(&workload.container_id, reporter)
+                .start_log_follower(&workload.name, reporter, FollowFrom::Now)
             {
                 report.reattached_log_followers += 1;
             }
@@ -2676,6 +2775,25 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
 
     async fn restore_replicas(&self) -> Result<RuntimeReplicaRestoration, RuntimeExecutionError> {
         self.run_restore_replicas().await.map_err(Into::into)
+    }
+
+    async fn ensure_log_followers(&self) -> Result<usize, RuntimeExecutionError> {
+        let Some(factory) = &self.reporter_factory else {
+            return Ok(0);
+        };
+        let mut started = 0;
+        for unfollowed in self.containers.unfollowed_workloads().await? {
+            // A command of the project starts and stops containers itself, and
+            // a deployment attaches its followers at cutover. The next pass
+            // looks again, from where the output was last sent.
+            let Some(_project) = self.project_locks.try_lock(unfollowed.workload.project_id) else {
+                continue;
+            };
+            if self.reattach_log_follower(factory, &unfollowed).await {
+                started += 1;
+            }
+        }
+        Ok(started)
     }
 
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeExecutionError> {
@@ -2809,17 +2927,20 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
                         .into());
                     };
                     let redactor = self.follower_redactor(&workload.container_id).await;
-                    let follower_reporter =
-                        factory.reporter(command_id, workload.log_bounds, redactor);
                     let mut started = false;
+                    // Each follower reports through a reporter of its own.
                     for replica in running {
+                        let follower_reporter =
+                            factory.reporter(command_id, replica.log_bounds, redactor.clone());
                         let reporter = match &replica.process {
                             Some(process) => process_reporter(&follower_reporter, process),
-                            None => Arc::clone(&follower_reporter),
+                            None => follower_reporter,
                         };
-                        started |= self
-                            .containers
-                            .start_log_follower(&replica.container_id, reporter);
+                        started |= self.containers.start_log_follower(
+                            &replica.name,
+                            reporter,
+                            FollowFrom::Now,
+                        );
                     }
                     actions_applied.push(json!({
                         "action": "restart_log_follower",

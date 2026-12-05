@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use sakala_agent_protocol::{DeploymentEvent, DeploymentLog, LogBounds, LogStream};
 use serde_json::Value;
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime, UtcOffset};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -106,10 +106,35 @@ impl RuntimeReporterFactory for ApiRuntimeReporterFactory {
         redactor: ValueRedactor,
     ) -> Arc<dyn RuntimeReporter> {
         Arc::new(
-            ApiRuntimeReporter::new(self.client.clone(), command_id, log_bounds)
+            ApiRuntimeReporter::for_log_follower(self.client.clone(), command_id, log_bounds)
                 .with_redactor(redactor),
         )
     }
+}
+
+/// What the message bytes of one reporter may add up to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ByteBudget {
+    /// `log_bounds.max_total_bytes` over the reporter's life, when set.
+    Lifetime,
+    /// This many bytes per UTC day, without a lifetime cap: the follower of a
+    /// running container under `log_bounds.runtime_max_bytes_per_day`.
+    PerUtcDay(u64),
+}
+
+impl ByteBudget {
+    /// A follower's budget: per UTC day when the control plane sent one,
+    /// otherwise the command's lifetime budget, as before.
+    fn for_log_follower(log_bounds: LogBounds) -> Self {
+        log_bounds
+            .runtime_max_bytes_per_day
+            .map_or(Self::Lifetime, Self::PerUtcDay)
+    }
+}
+
+/// The UTC day a line counts against.
+fn utc_day(at: OffsetDateTime) -> Date {
+    at.to_offset(UtcOffset::UTC).date()
 }
 
 /// Reports events immediately and delivers logs in bounded, ordered batches.
@@ -141,6 +166,12 @@ impl RuntimeReporterFactory for ApiRuntimeReporterFactory {
 /// A rejection (`409`, `413`, `422`, another `4xx`, or a `200` without a valid
 /// acknowledgement) latches the reporter: queued lines are dropped and later
 /// `log`/`flush` calls fail without touching the control plane.
+///
+/// A reporter made with [`Self::for_log_follower`] carries the output of one
+/// running container. When `log_bounds.runtime_max_bytes_per_day` is set it
+/// has no lifetime budget: it counts message bytes per UTC day instead, drops
+/// the lines past that guard until the next UTC day, and never latches on its
+/// own. Build and release lines keep `max_total_bytes`.
 pub struct ApiRuntimeReporter {
     inner: Arc<ReporterInner>,
     redactor: ValueRedactor,
@@ -151,6 +182,7 @@ struct ReporterInner {
     client: ApiClient,
     command_id: Uuid,
     log_bounds: LogBounds,
+    budget: ByteBudget,
     /// Marks every line this reporter queues, for the reporter of one worker
     /// process. `None` leaves the lines as the runtime wrote them.
     process: Option<String>,
@@ -172,9 +204,14 @@ struct LogState {
     queued_bytes: usize,
     /// Lines of the batch the worker is delivering.
     in_flight: usize,
-    /// Message bytes counted against `max_total_bytes`: everything delivered,
-    /// in flight, or queued.
+    /// Message bytes counted against the budget: everything delivered, in
+    /// flight, or queued, over the reporter's life or on `budget_day`.
     budget_used: u64,
+    /// The UTC day `budget_used` counts, for a [`ByteBudget::PerUtcDay`]
+    /// reporter. `None` for a lifetime budget.
+    budget_day: Option<Date>,
+    /// Whether the guard of `budget_day` was reached, so it is logged once.
+    budget_day_reached: bool,
     worker_running: bool,
     flush_requested: bool,
     /// Lines dropped from the queue since the last missing-lines notice.
@@ -196,6 +233,37 @@ impl ApiRuntimeReporter {
     #[must_use]
     pub fn new(client: ApiClient, command_id: Uuid, log_bounds: LogBounds) -> Self {
         Self::with_policy(client, command_id, log_bounds, LogDeliveryPolicy::default())
+    }
+
+    /// The reporter of one running container's log follower, under the
+    /// command that deployed it. See [`ApiRuntimeReporter`] for its budget.
+    #[must_use]
+    pub fn for_log_follower(client: ApiClient, command_id: Uuid, log_bounds: LogBounds) -> Self {
+        Self::for_log_follower_with_policy(
+            client,
+            command_id,
+            log_bounds,
+            LogDeliveryPolicy::default(),
+        )
+    }
+
+    /// [`Self::for_log_follower`] with every buffering and retry limit
+    /// overridden. Primarily useful for deterministic integration tests.
+    #[must_use]
+    pub fn for_log_follower_with_policy(
+        client: ApiClient,
+        command_id: Uuid,
+        log_bounds: LogBounds,
+        policy: LogDeliveryPolicy,
+    ) -> Self {
+        Self::for_lines_of(
+            client,
+            command_id,
+            log_bounds,
+            ByteBudget::for_log_follower(log_bounds),
+            policy,
+            None,
+        )
     }
 
     /// Overrides the batch flush interval. Primarily useful for deterministic
@@ -227,13 +295,21 @@ impl ApiRuntimeReporter {
         log_bounds: LogBounds,
         policy: LogDeliveryPolicy,
     ) -> Self {
-        Self::for_lines_of(client, command_id, log_bounds, policy, None)
+        Self::for_lines_of(
+            client,
+            command_id,
+            log_bounds,
+            ByteBudget::Lifetime,
+            policy,
+            None,
+        )
     }
 
     fn for_lines_of(
         client: ApiClient,
         command_id: Uuid,
         log_bounds: LogBounds,
+        budget: ByteBudget,
         policy: LogDeliveryPolicy,
         process: Option<String>,
     ) -> Self {
@@ -252,6 +328,7 @@ impl ApiRuntimeReporter {
                 client,
                 command_id,
                 log_bounds,
+                budget,
                 process,
                 batch_max_lines,
                 policy,
@@ -358,10 +435,16 @@ impl LogState {
         let log = self.queue.pop_front()?;
         let bytes = log.message.len();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        // A line that never left the agent did not use the command's budget.
-        self.budget_used = self
-            .budget_used
-            .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX));
+        // A line that never left the agent did not use the budget, unless it
+        // was counted on a UTC day that has passed since.
+        if self
+            .budget_day
+            .is_none_or(|day| day == utc_day(log.recorded_at))
+        {
+            self.budget_used = self
+                .budget_used
+                .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX));
+        }
         Some(log)
     }
 }
@@ -369,6 +452,42 @@ impl LogState {
 impl ReporterInner {
     fn stopped_error(reason: &str) -> RuntimeExecutionError {
         RuntimeExecutionError::reporting(format!("log delivery stopped: {reason}"))
+    }
+
+    /// The bounds a line recorded `at` is held to. For a per-day budget the
+    /// count starts again on each UTC day, and `max_total_bytes` stands for
+    /// that day's guard.
+    fn line_bounds(&self, state: &mut LogState, at: OffsetDateTime) -> LogBounds {
+        match self.budget {
+            ByteBudget::Lifetime => self.log_bounds,
+            ByteBudget::PerUtcDay(per_day) => {
+                let day = utc_day(at);
+                if state.budget_day != Some(day) {
+                    state.budget_day = Some(day);
+                    state.budget_used = 0;
+                    state.budget_day_reached = false;
+                }
+                LogBounds {
+                    max_total_bytes: Some(per_day),
+                    ..self.log_bounds
+                }
+            }
+        }
+    }
+
+    /// Logs once per UTC day that the daily guard drops lines.
+    fn note_day_guard(&self, state: &mut LogState) {
+        let ByteBudget::PerUtcDay(per_day) = self.budget else {
+            return;
+        };
+        if state.budget_used < per_day || std::mem::replace(&mut state.budget_day_reached, true) {
+            return;
+        }
+        warn!(
+            command_id = %self.command_id,
+            runtime_max_bytes_per_day = per_day,
+            "runtime log lines reached today's byte guard; later lines are dropped until 00:00 UTC"
+        );
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LogState> {
@@ -434,16 +553,18 @@ impl ReporterInner {
         if missing == 0 {
             return None;
         }
+        let recorded_at = OffsetDateTime::now_utc();
+        let bounds = self.line_bounds(state, recorded_at);
         let notice = bounded_log(
             DeploymentLog {
                 stream: LogStream::System,
                 message: format!(
                     "{missing} log lines are missing here: the Sakala Agent could not reach the control plane in time and dropped them."
                 ),
-                recorded_at: OffsetDateTime::now_utc(),
+                recorded_at,
                 process: self.process.clone(),
             },
-            self.log_bounds,
+            bounds,
             state.budget_used,
             &ValueRedactor::default(),
         )?;
@@ -615,12 +736,9 @@ impl RuntimeReporter for ApiRuntimeReporter {
             if let Some(reason) = &state.delivery_stopped {
                 return Err(ReporterInner::stopped_error(reason));
             }
-            let Some(log) = bounded_log(
-                log,
-                self.inner.log_bounds,
-                state.budget_used,
-                &self.redactor,
-            ) else {
+            let bounds = self.inner.line_bounds(&mut state, log.recorded_at);
+            let Some(log) = bounded_log(log, bounds, state.budget_used, &self.redactor) else {
+                self.inner.note_day_guard(&mut state);
                 return Ok(());
             };
             let bytes = log.message.len();
@@ -673,15 +791,16 @@ impl RuntimeReporter for ApiRuntimeReporter {
             .clone()
     }
 
-    /// A reporter of its own, with its own queue, `max_total_bytes` budget,
-    /// and stopped state, so a worker whose lines the control plane refuses
-    /// does not stop the deployment's own lines.
+    /// A reporter of its own, with its own queue, byte budget of the same
+    /// kind, and stopped state, so a worker whose lines the control plane
+    /// refuses does not stop the deployment's own lines.
     fn for_process(&self, process: &str) -> Option<Arc<dyn RuntimeReporter>> {
         Some(Arc::new(
             Self::for_lines_of(
                 self.inner.client.clone(),
                 self.inner.command_id,
                 self.inner.log_bounds,
+                self.inner.budget,
                 self.inner.policy,
                 Some(process.to_owned()),
             )

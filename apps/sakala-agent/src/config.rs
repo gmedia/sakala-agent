@@ -14,8 +14,8 @@ use sakala_agent_core::{
 };
 use sakala_agent_protocol::{
     CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, IMAGE_REUSE_CAPABILITY, IMAGE_ROLLBACK_CAPABILITY,
-    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY, Region,
-    SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
+    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
+    RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     DEFAULT_MAX_REPLICAS_PER_PROJECT, DEFAULT_RELEASE_COMMAND_TIMEOUT,
@@ -912,6 +912,10 @@ fn capabilities(runtime_driver: RuntimeDriver) -> Vec<String> {
             // `custom_domains` on route-writing commands, `UpdateProjectDomains`,
             // and traffic counted for custom hosts (ADR-024).
             CUSTOM_DOMAINS_CAPABILITY,
+            // `log_bounds.runtime_max_bytes_per_day`: a reporter of its own per
+            // log follower, under a guard per UTC day instead of the command's
+            // lifetime budget.
+            RUNTIME_LOG_WINDOW_CAPABILITY,
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1677,6 +1681,26 @@ mod tests {
                 .agent
                 .capabilities
                 .contains(&IMAGE_REUSE_CAPABILITY.to_owned())
+        );
+    }
+
+    #[test]
+    fn the_runtime_log_window_is_advertised_by_the_docker_runtime() {
+        let docker = HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), "docker".to_owned())]);
+        let docker = from_values(&docker).expect("Docker app config should load");
+        assert!(
+            docker
+                .agent
+                .capabilities
+                .contains(&RUNTIME_LOG_WINDOW_CAPABILITY.to_owned())
+        );
+        assert_eq!(RUNTIME_LOG_WINDOW_CAPABILITY, "runtime-log-window");
+        let noop = from_values(&HashMap::new()).expect("default app config should load");
+        assert!(
+            !noop
+                .agent
+                .capabilities
+                .contains(&RUNTIME_LOG_WINDOW_CAPABILITY.to_owned())
         );
     }
 

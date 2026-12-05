@@ -19,7 +19,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::{self, OpenOptions},
     io::AsyncWriteExt,
-    task::JoinHandle,
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -31,7 +30,7 @@ use crate::{
     containers::{
         ClaimProject, ContainerEngine, FailureOutput, ImageCleanup, ImageRetention, IsActiveOneOff,
         ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit, OneOffRole,
-        ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
+        ResourceSafetyConfig, RoutedWorkload, RunContainerRequest, UnfollowedWorkload,
         images::{
             ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
             InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
@@ -40,6 +39,7 @@ use crate::{
             previous_image_reference, replaced_image, select_project_images, select_stale_images,
             with_named_images,
         },
+        log_followers::{FollowFrom, LogFollowers, TimestampedLines, docker_since},
         metrics::{
             MetricsInspectRow, STATS_FORMAT, join_sample, parse_inspected_states,
             parse_metrics_target, parse_stats,
@@ -49,7 +49,7 @@ use crate::{
         workers::{PROCESS_LABEL, WORKLOAD_KIND_LABEL_KEY, process_from_labels, process_labels},
     },
     docker_json::{self, DockerRow, Go},
-    logs::ReporterOutputSink,
+    logs::{RUNTIME_LOG_PHASE, ReporterOutputSink},
     process::run_checked,
     routing::RouteIdentity,
 };
@@ -63,6 +63,10 @@ const COMMAND_ID_LABEL: &str = "dev.sakala.command-id";
 const LOG_MAX_LINE_LABEL: &str = "dev.sakala.log-max-line-length";
 const LOG_MAX_BATCH_LABEL: &str = "dev.sakala.log-max-batch-lines";
 const LOG_MAX_TOTAL_LABEL: &str = "dev.sakala.log-max-total-bytes";
+/// `log_bounds.runtime_max_bytes_per_day`, so a follower rebuilt later keeps
+/// the daily guard. A container of an earlier Agent lacks it and keeps the
+/// lifetime budget until it is redeployed.
+const LOG_RUNTIME_PER_DAY_LABEL: &str = "dev.sakala.log-runtime-max-bytes-per-day";
 const PROJECT_ID_LABEL: &str = "dev.sakala.project-id";
 const DEPLOYMENT_ID_LABEL: &str = "dev.sakala.deployment-id";
 /// Marks a one-off container, `dev.sakala.role=<role>` with the role of
@@ -106,6 +110,9 @@ const ONE_OFF_REMOVAL_POLL: Duration = Duration::from_millis(500);
 /// `docker inspect` of how a one-off container ended.
 pub(crate) const ONE_OFF_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_LOG_TAIL_LINES: u64 = 100;
+/// `docker ps` of every workload, for the log follower check of the health
+/// worker.
+const FOLLOWER_LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 const FAILURE_LOG_TIMEOUT: Duration = Duration::from_secs(10);
 const CRASH_INSPECT_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_EVENTS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -243,7 +250,7 @@ pub struct DockerContainerEngine {
     stop_grace: StopGrace,
     /// Restarts already written to the operator log, by container.
     logged_restarts: Mutex<HashMap<String, u32>>,
-    log_followers: Mutex<HashMap<String, JoinHandle<()>>>,
+    log_followers: LogFollowers,
 }
 
 impl DockerContainerEngine {
@@ -429,7 +436,7 @@ impl DockerContainerEngine {
             container_dns: isolation.container_dns,
             stop_grace: StopGrace::default(),
             logged_restarts: Mutex::new(HashMap::new()),
-            log_followers: Mutex::new(HashMap::new()),
+            log_followers: LogFollowers::new(OffsetDateTime::now_utc()),
         }
     }
 
@@ -1142,6 +1149,10 @@ impl ContainerEngine for DockerContainerEngine {
             (LOG_MAX_LINE_LABEL, request.log_bounds.max_line_length),
             (LOG_MAX_BATCH_LABEL, request.log_bounds.max_batch_lines),
             (LOG_MAX_TOTAL_LABEL, request.log_bounds.max_total_bytes),
+            (
+                LOG_RUNTIME_PER_DAY_LABEL,
+                request.log_bounds.runtime_max_bytes_per_day,
+            ),
         ] {
             if let Some(value) = value {
                 command = command.arg("--label").arg(format!("{label}={value}"));
@@ -1404,7 +1415,7 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("--tail")
             .arg(STARTUP_LOG_TAIL_LINES.to_string())
             .arg(container);
-        run_checked(self.runner.as_ref(), &command, "runtime", reporter)
+        run_checked(self.runner.as_ref(), &command, RUNTIME_LOG_PHASE, reporter)
             .await
             .map(|_| ())
     }
@@ -1429,7 +1440,8 @@ impl ContainerEngine for DockerContainerEngine {
             .arg(tail.to_string())
             .arg(container)
             .timeout(FAILURE_LOG_TIMEOUT);
-        let output = run_checked(self.runner.as_ref(), &command, "runtime", reporter).await?;
+        let output =
+            run_checked(self.runner.as_ref(), &command, RUNTIME_LOG_PHASE, reporter).await?;
         Ok(FailureOutput {
             had_output: !output.stdout.trim().is_empty() || !output.stderr.trim().is_empty(),
             exec_denied: crate::error::reports_exec_denied(&output.stdout)
@@ -1464,43 +1476,77 @@ impl ContainerEngine for DockerContainerEngine {
             .collect())
     }
 
-    fn start_log_follower(&self, container: &str, reporter: Arc<dyn RuntimeReporter>) -> bool {
-        let mut followers = self.log_followers.lock().expect("log follower lock");
-        followers.retain(|_, follower| !follower.is_finished());
-        if followers.contains_key(container) {
-            return false;
-        }
-
+    fn start_log_follower(
+        &self,
+        container: &str,
+        reporter: Arc<dyn RuntimeReporter>,
+        from: FollowFrom,
+    ) -> bool {
         let runner = Arc::clone(&self.runner);
-        let container = container.to_owned();
-        let follower_container = container.clone();
-        let handle = tokio::spawn(async move {
-            let command = CommandSpec::new("docker")
-                .arg("logs")
-                .arg("--follow")
-                .arg("--tail")
-                .arg("0")
-                .arg(&follower_container)
-                .without_timeout();
-            let sink = ReporterOutputSink::new(reporter.as_ref(), "runtime");
+        let follower_container = container.to_owned();
+        let started = self.log_followers.start(container, from, move |last_line| {
+            tokio::spawn(async move {
+                let command = follow_command(&follower_container, from);
+                let lines = ReporterOutputSink::new(reporter.as_ref(), RUNTIME_LOG_PHASE);
+                let sink = TimestampedLines::new(&lines, &last_line);
 
-            match runner.run(&command, &sink).await {
-                Ok(output) => debug!(
-                    container = %follower_container,
-                    status = ?output.code,
-                    "container log follower stopped"
-                ),
-                Err(error) => warn!(
-                    container = %follower_container,
-                    %error,
-                    "container log follower failed"
-                ),
-            }
+                match runner.run(&command, &sink).await {
+                    Ok(output) => debug!(
+                        container = %follower_container,
+                        status = ?output.code,
+                        "container log follower stopped"
+                    ),
+                    Err(error) => warn!(
+                        container = %follower_container,
+                        %error,
+                        "container log follower failed"
+                    ),
+                }
+            })
         });
+        if started {
+            debug!(container, ?from, "container log follower started");
+        }
+        started
+    }
 
-        followers.insert(container.clone(), handle);
-        debug!(%container, "container log follower started");
-        true
+    async fn unfollowed_workloads(&self) -> Result<Vec<UnfollowedWorkload>, RuntimeError> {
+        let listing = CommandSpec::new("docker")
+            .arg("ps")
+            .arg("--all")
+            .arg("--filter")
+            .arg(format!("label={MANAGED_LABEL}"))
+            .arg("--format")
+            .arg(WorkloadRow::template())
+            .timeout(FOLLOWER_LISTING_TIMEOUT);
+        let stdout = self
+            .read_docker(&listing, "docker log follower listing")
+            .await?;
+        // A container without readable labels cannot be reported under its
+        // deployment; startup recovery reports it as a compatibility issue.
+        let workloads = docker_json::rows::<WorkloadRow>(&stdout)
+            .filter_map(Result::ok)
+            .filter(|row| !OneOffRole::is_labelled(Some(&row.role)))
+            .filter_map(|row| {
+                let project_id = Uuid::parse_str(&row.project_id).ok()?;
+                let deployment_id = Uuid::parse_str(&row.deployment_id).ok()?;
+                parse_workload(row, project_id, deployment_id).ok()
+            })
+            .collect::<Vec<_>>();
+        self.log_followers.forget_except(
+            &workloads
+                .iter()
+                .map(|workload| workload.name.as_str())
+                .collect(),
+        );
+        Ok(workloads
+            .into_iter()
+            .filter(|workload| workload.is_running() && !self.log_followers.is_live(&workload.name))
+            .map(|workload| UnfollowedWorkload {
+                since: self.log_followers.resume_point(&workload.name),
+                workload,
+            })
+            .collect())
     }
 
     async fn cleanup_previous(
@@ -1791,14 +1837,11 @@ impl ContainerEngine for DockerContainerEngine {
     }
 
     async fn shutdown(&self) {
-        let followers = {
-            let mut followers = self.log_followers.lock().expect("log follower lock");
-            std::mem::take(&mut *followers)
-        };
-        for follower in followers.values() {
+        let followers = self.log_followers.take_all();
+        for follower in &followers {
             follower.abort();
         }
-        for (_, follower) in followers {
+        for follower in followers {
             let _ = follower.await;
         }
     }
@@ -1817,6 +1860,10 @@ const PS_COMMAND_ID: (&str, Go) = ("command_id", Go::Label(COMMAND_ID_LABEL));
 const PS_LOG_MAX_LINE: (&str, Go) = ("log_max_line_length", Go::Label(LOG_MAX_LINE_LABEL));
 const PS_LOG_MAX_BATCH: (&str, Go) = ("log_max_batch_lines", Go::Label(LOG_MAX_BATCH_LABEL));
 const PS_LOG_MAX_TOTAL: (&str, Go) = ("log_max_total_bytes", Go::Label(LOG_MAX_TOTAL_LABEL));
+const PS_LOG_RUNTIME_PER_DAY: (&str, Go) = (
+    "log_runtime_max_bytes_per_day",
+    Go::Label(LOG_RUNTIME_PER_DAY_LABEL),
+);
 const PS_REPLICA: (&str, Go) = ("replica", Go::Label(REPLICA_LABEL));
 const PS_REPLICAS: (&str, Go) = ("replicas", Go::Label(REPLICAS_LABEL));
 const PS_WORKLOAD_KIND: (&str, Go) = ("workload_kind", Go::Label(WORKLOAD_KIND_LABEL_KEY));
@@ -1904,18 +1951,23 @@ impl DockerRow for ListedRow {
     ];
 }
 
-/// A container of one deployment, as lifecycle commands find it.
+/// A container of one deployment, as lifecycle commands find it. The project
+/// and deployment labels are read by the listing of every workload, which
+/// does not filter on them.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct WorkloadRow {
     id: String,
     status: String,
+    project_id: String,
+    deployment_id: String,
     domain: String,
     port: String,
     command_id: String,
     log_max_line_length: String,
     log_max_batch_lines: String,
     log_max_total_bytes: String,
+    log_runtime_max_bytes_per_day: String,
     names: String,
     replica: String,
     replicas: String,
@@ -1928,12 +1980,15 @@ impl DockerRow for WorkloadRow {
     const FIELDS: &'static [(&'static str, Go)] = &[
         PS_ID,
         PS_STATUS,
+        PS_PROJECT_ID,
+        PS_DEPLOYMENT_ID,
         PS_DOMAIN,
         PS_PORT,
         PS_COMMAND_ID,
         PS_LOG_MAX_LINE,
         PS_LOG_MAX_BATCH,
         PS_LOG_MAX_TOTAL,
+        PS_LOG_RUNTIME_PER_DAY,
         PS_NAMES,
         PS_REPLICA,
         PS_REPLICAS,
@@ -1962,6 +2017,21 @@ impl DockerRow for PreviousContainerRow {
         ("process", Go::config_label(PROCESS_LABEL)),
         ("role", Go::config_label(ROLE_LABEL_KEY)),
     ];
+}
+
+/// `docker logs --follow` of a workload container from `from`, each line led
+/// by Docker's timestamp for [`TimestampedLines`]. It has no timeout: it ends
+/// when the container stops.
+fn follow_command(container: &str, from: FollowFrom) -> CommandSpec {
+    let command = CommandSpec::new("docker")
+        .arg("logs")
+        .arg("--follow")
+        .arg("--timestamps");
+    let command = match from {
+        FollowFrom::Now => command.arg("--tail").arg("0"),
+        FollowFrom::Since(at) => command.arg("--since").arg(docker_since(at)),
+    };
+    command.arg(container).without_timeout()
 }
 
 /// `docker inspect` of a workload behind the crash report.
@@ -2060,6 +2130,9 @@ fn parse_workload(
             max_line_length: parse_optional_label(Some(&row.log_max_line_length)),
             max_batch_lines: parse_optional_label(Some(&row.log_max_batch_lines)),
             max_total_bytes: parse_optional_label(Some(&row.log_max_total_bytes)),
+            runtime_max_bytes_per_day: parse_optional_label(Some(
+                &row.log_runtime_max_bytes_per_day,
+            )),
         },
         process: process_from_labels(Some(&row.workload_kind), Some(&row.process)),
         container_id: row.id,

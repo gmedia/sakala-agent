@@ -62,7 +62,13 @@ control plane tanpa menambah endpoint observability publik.
 
 Local mode hanya menulis startup, heartbeat tick, polling tick, dan shutdown. Noop executor baru menghasilkan deployment logs jika dipanggil dalam connected command lifecycle.
 
-Docker runtime mengambil maksimal 100 baris startup setelah health check, lalu menjalankan `docker logs --follow --tail 0` sebagai task background. Follower memakai reporter command yang sama, tetap melewati redaction core, dan tidak memiliki subprocess timeout karena lifecycle-nya mengikuti container. `RuntimeExecutor::shutdown` membatalkan seluruh follower dan process group sebelum binary berhenti.
+Docker runtime mengambil maksimal 100 baris startup setelah health check, lalu menjalankan `docker logs --follow --timestamps --tail 0` sebagai task background. Follower tetap melewati redaction core dan tidak memiliki subprocess timeout karena lifecycle-nya mengikuti container. `RuntimeExecutor::shutdown` membatalkan seluruh follower dan process group sebelum binary berhenti.
+
+Setiap baris container dikirim dengan awalan `[runtime] ` (satu spasi). Awalan ini kontrak: sakala-api memakainya untuk menandai baris runtime (lihat [Awalan baris runtime](AGENT_API.md#awalan-baris-runtime)).
+
+Tanpa `log_bounds.runtime_max_bytes_per_day`, follower deployment memakai reporter command deploy yang sama dan budget `max_total_bytes`-nya, seperti sebelumnya. Dengan field itu, setiap follower mendapat reporter sendiri dari `RuntimeReporterFactory` untuk command yang sama: tanpa budget seumur hidup, dengan batas lokal per hari UTC. Baris build dan release tetap dibatasi `max_total_bytes`. Lihat [Log runtime per hari](AGENT_API.md#log-runtime-per-hari-runtime-log-window).
+
+Follower berhenti setiap kali container-nya berhenti (sleep, wake, restart, pemulihan replika, crash yang dinyalakan lagi oleh restart policy, restart daemon Docker). Setiap putaran worker kesehatan runtime memasang follower baru untuk container workload yang berjalan tanpa follower, paling banyak satu per container. Follower membuang timestamp Docker dari setiap baris sebelum meneruskannya dan mengingat timestamp baris terakhir, sehingga follower berikutnya membaca `--since` tepat setelah baris itu: tidak ada baris yang terkirim dua kali. Bila jam host mundur di antara dua baris, baris yang tercap sebelum baris terakhir terlewat, tidak terkirim dua kali. Agent mencatat `log follower attached again to a running workload` (INFO) untuk setiap follower yang dipasang lagi. Lihat [Follower yang hilang](AGENT_API.md#follower-yang-hilang).
 
 Baris log tidak dikirim satu per satu. Reporter mem-buffer baris yang sudah
 diredaksi dan mengirim batch `{ "logs": [...] }` saat mencapai
@@ -90,7 +96,7 @@ luar satu batch yang sedang dikirim (paling besar 512 KiB). Bila penuh, baris
 gagal, release command) paling menjelaskan sebuah deployment. Di titik itu
 timeline mendapat satu baris `system`: `<n> log lines are missing here: the
 Sakala Agent could not reach the control plane in time and dropped them.`
-Byte baris yang dibuang dikembalikan ke budget `max_total_bytes`.
+Byte baris yang dibuang dikembalikan ke budget `max_total_bytes`, atau ke budget hari UTC yang sama untuk reporter follower dengan batas per hari.
 
 Sebelum `complete`/`fail`, core menunggu buffer kosong paling lama 120 detik,
 tetapi tidak melewati batas waktu command itu sendiri (minimal 10 detik), supaya
@@ -107,8 +113,13 @@ yang sama.
 
 Follower bukan storage. Respons `409` (command terminal atau bukan node
 pemilik), `413`, `422` (budget `max_total_bytes` habis), `4xx` lain, dan `200`
-tanpa acknowledgement yang valid menghentikan delivery log command tersebut
+tanpa acknowledgement yang valid menghentikan delivery log reporter tersebut
 tanpa retry: baris di buffer dibuang (warning `deployment log delivery
-stopped` dengan `dropped_lines`) dan reporter menolak baris berikutnya. Baris
-yang masih di buffer saat Agent shutdown tidak dikirim. Resume cursor setelah
-restart Agent tetap menjadi pekerjaan lanjutan.
+stopped` dengan `dropped_lines`) dan reporter menolak baris berikutnya. Karena
+setiap follower yang dipasang lagi mendapat reporter baru, container yang
+menyala lagi mengirim lagi selama API menerimanya. Reporter follower dengan
+batas per hari tidak berhenti karena batas itu: baris di atas batas hanya
+dibuang sampai 00.00 UTC, dengan warning `runtime log lines reached today's
+byte guard` sekali per hari. Baris yang masih di buffer saat Agent shutdown
+tidak dikirim. Resume cursor setelah restart Agent tetap menjadi pekerjaan
+lanjutan; startup recovery membaca `--tail 0`.

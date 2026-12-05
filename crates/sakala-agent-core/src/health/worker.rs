@@ -8,6 +8,9 @@ use crate::ports::{RuntimeExecutor, RuntimeHealthSnapshot};
 /// Bounds one replica restore pass. Each `docker start` is bounded by the process
 /// runner, so this only stops a pass that keeps going far too long.
 const REPLICA_RESTORE_DEADLINE: Duration = Duration::from_secs(120);
+/// Bounds one log follower pass: a `docker ps`, one `docker inspect`, and one
+/// environment read per container that lost its follower.
+const LOG_FOLLOWER_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HealthState {
@@ -22,7 +25,9 @@ struct HealthState {
 /// stampede per-container. Jitter deterministik dari agent ID menyebarkan
 /// pemeriksaan antar-node tanpa menyulitkan shutdown. Setiap interval juga
 /// menyalakan lagi replika yang berhenti dari deployment yang masih melayani;
-/// runtime yang memutuskan replika mana dan kapan.
+/// runtime yang memutuskan replika mana dan kapan. Sesudahnya setiap container
+/// yang berjalan tanpa log follower dipasangi follower lagi, termasuk replika
+/// yang baru dinyalakan di interval yang sama.
 pub async fn run(
     runtime: Arc<dyn RuntimeExecutor>,
     agent_id: String,
@@ -57,6 +62,22 @@ pub async fn run(
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => warn!(%error, "replica restore pass failed"),
                     Err(_) => warn!(deadline = ?REPLICA_RESTORE_DEADLINE, "replica restore pass timed out"),
+                }
+            }
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+
+        tokio::select! {
+            outcome = tokio::time::timeout(LOG_FOLLOWER_DEADLINE, runtime.ensure_log_followers()) => {
+                match outcome {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(started)) => info!(started, "log followers attached to running workloads again"),
+                    Ok(Err(error)) => warn!(%error, "log follower pass failed"),
+                    Err(_) => warn!(deadline = ?LOG_FOLLOWER_DEADLINE, "log follower pass timed out"),
                 }
             }
             result = shutdown.changed() => {
@@ -188,6 +209,7 @@ mod tests {
     #[derive(Default)]
     struct RestoreCountingRuntime {
         restores: std::sync::atomic::AtomicUsize,
+        follower_passes: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -199,6 +221,12 @@ mod tests {
             self.restores
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::ports::RuntimeReplicaRestoration::default())
+        }
+
+        async fn ensure_log_followers(&self) -> Result<usize, crate::ports::RuntimeExecutionError> {
+            self.follower_passes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(0)
         }
     }
 
@@ -220,6 +248,32 @@ mod tests {
         })
         .await
         .expect("restore runs on every interval");
+        shutdown.send(true).expect("worker listens");
+        worker.await.expect("worker stops");
+    }
+
+    #[tokio::test]
+    async fn every_interval_attaches_missing_log_followers() {
+        let runtime = Arc::new(RestoreCountingRuntime::default());
+        let (shutdown, receiver) = watch::channel(false);
+        let worker = tokio::spawn(run(
+            Arc::clone(&runtime) as Arc<dyn RuntimeExecutor>,
+            String::new(),
+            Duration::from_millis(10),
+            receiver,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime
+                .follower_passes
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the follower pass runs on every interval");
         shutdown.send(true).expect("worker listens");
         worker.await.expect("worker stops");
     }

@@ -522,6 +522,28 @@ remove every custom domain of the node's projects (send `UpdateProjectDomains` w
 site line. Rolling `sakala-edge` back: write an empty `custom-domains.caddy` and reload
 Caddy first, since an older Edge never touches that file.
 
+## Revision 4 additions for the runtime log window
+
+Still revision 4. The API sends the new log bound to every node while its runtime log
+search flag is on, whatever the node advertises; an older Agent ignores it, because
+`log_bounds` ignores keys it does not know, and keeps the lifetime budget. A new Agent
+against an older API never receives the field and keeps every deployment's followers
+on the command's lifetime budget, as before. The follower self-heal is a bug fix that
+needs no API change and is not behind a flag.
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `runtime-log-window` | Advertised by the `docker` runtime, after `custom-domains`. | Not advertised by `noop`, which runs no container. |
+| Payload field `log_bounds.runtime_max_bytes_per_day` on `DeployProject` | Honoured. | Integer bytes, optional, `null` allowed. With it, each log follower reports through a reporter of its own for the same command, without a lifetime budget, under a local guard per UTC day; build and release lines keep `max_total_bytes`. The value is kept on the container label `dev.sakala.log-runtime-max-bytes-per-day`. See [Log runtime per hari](AGENT_API.md#log-runtime-per-hari-runtime-log-window). |
+| Prefix `"[runtime] "` on every line a workload container writes | Kept as a contract. | The API marks runtime lines by it. Pinned by an Agent test; see [Awalan baris runtime](AGENT_API.md#awalan-baris-runtime). |
+| Follower self-heal | New behaviour. | Each pass of the runtime health worker attaches a follower again to every running workload container without one, reading `--since` right after the last line the previous follower sent, by Docker's timestamp. Lines that come back after a wake, restart, replica restore, or restart-policy restart therefore arrive once each, up to one health interval late. Startup recovery keeps `--tail 0`. See [Follower yang hilang](AGENT_API.md#follower-yang-hilang). |
+
+Containers deployed by an older Agent, or without the field, lack the label and keep
+the lifetime budget until they are redeployed (design risk R1).
+
+Rolling the Agent back: an older Agent ignores the label and the field, and followers
+stop again after a wake or restart. Nothing on the node needs cleaning up.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.

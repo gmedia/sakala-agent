@@ -1093,6 +1093,25 @@ deployment gagal dengan `runtime_routing_failed` tanpa menyebut path. Path works
 dan path file route juga hanya tercatat di log Agent; `git init` dijalankan dengan
 `--quiet` karena pesannya memuat path workspace.
 
+### Follower log container
+
+Output container workload (web dan worker) dikirim dengan awalan `[runtime] ` oleh
+satu `docker logs --follow --timestamps` per container, dengan kunci nama container.
+Follower dipasang di tiga tempat:
+
+| Kapan | Dari mana membaca | Reporter |
+| --- | --- | --- |
+| Cutover deploy | `--tail 0`; baris startup sudah dikirim lewat `--tail 100` | Reporter command deploy, atau reporter sendiri per follower bila payload membawa `log_bounds.runtime_max_bytes_per_day` |
+| Agent start (`recover`) dan `ReconcileWorkload.restart_log_follower` | `--tail 0` | Reporter sendiri dari label container |
+| Setiap putaran worker kesehatan runtime (`ensure_log_followers`), untuk container berjalan tanpa follower | `--since` satu nanodetik setelah baris terakhir follower sebelumnya, atau sejak Agent start | Reporter sendiri dari label container |
+
+Putaran worker kesehatan inilah yang mengembalikan log setelah wake, restart, pemulihan
+replika, crash yang dinyalakan lagi oleh restart policy, dan restart daemon Docker.
+Project yang sedang menjalankan command dilewati. Batas harian ikut tersimpan di label
+`dev.sakala.log-runtime-max-bytes-per-day`, di samping `dev.sakala.log-max-line-length`,
+`dev.sakala.log-max-batch-lines`, dan `dev.sakala.log-max-total-bytes`. Lihat
+[Follower yang hilang](AGENT_API.md#follower-yang-hilang).
+
 ## Payload
 
 Lihat `examples/commands/deploy-project.json`. `builder=auto` memilih root Dockerfile bila tersedia dan Railpack bila tidak tersedia. Dockerfile pada subdirectory dan manual command belum didukung.
