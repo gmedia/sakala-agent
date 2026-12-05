@@ -397,6 +397,27 @@ Perilaku BusyBox `wget` v1.37.0 yang menentukan desain ini, diverifikasi pada
   terbukti menerimanya. Aplikasi yang merutekan dari `req.url` mentah bisa membalas
   404, yang tetap dihitung sehat.
 
+### Probe uptime
+
+Bila `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS` di atas 0, worker probe memakai request
+readiness yang sama untuk aplikasi yang sudah berjalan: satu `GET /` dari container
+router ke `container:port` setiap replika web, `Host: container:port`, batas baca 5
+detik, User-Agent `sakala-uptime`, dan aturan yang sama (status di bawah 500 berarti
+menjawab). Bedanya hanya User-Agent, supaya baris access log aplikasi bisa dibedakan.
+
+| Yang dicek | Aturan |
+| --- | --- |
+| Replika mana | Container `dev.sakala.managed=true` yang berjalan, tanpa label worker dan tanpa `dev.sakala.role`, yang sudah menyala paling tidak 30 detik (`State.StartedAt`). |
+| Project yang sedang menjalankan command | Dilewati, sebelum maupun sesudah probe. |
+| Paralel | Paling banyak 4 `docker exec` sekaligus. |
+| Batas putaran | Satu interval; probe yang tidak akan selesai sebelum batas itu (paling lama 7 detik per probe) tidak dimulai. |
+| Hasil per deployment | `up` bila satu replika menjawab di bawah 500, selain itu `down` dengan `http_5xx`, `no_connection`, `timeout`, atau `unresolved`. Kegagalan `docker exec`, tool yang hilang dari router, atau router yang tidak ada tidak menghasilkan item. |
+
+Request ini tidak lewat listener HTTP router, jadi counter per host yang dipakai idle
+sleep tidak bergerak dan aplikasi yang hanya di-probe tetap bisa tidur. Smoke test
+`workload_probes_smoke_test` (opt-in, `--ignored`) membuktikannya dengan Caddy
+sungguhan. Lihat [Probe uptime](AGENT_API.md#probe-uptime).
+
 ### Host yang ditolak framework
 
 Status di bawah 500 dihitung sehat, jadi aplikasi yang menolak domain project dulu

@@ -62,6 +62,8 @@ control plane tanpa menambah endpoint observability publik.
 
 Local mode hanya menulis startup, heartbeat tick, polling tick, dan shutdown. Noop executor baru menghasilkan deployment logs jika dipanggil dalam connected command lifecycle.
 
+Probe uptime (`SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`) mengirim `GET /` ke aplikasi dengan User-Agent `sakala-uptime`, jadi aplikasi yang mencatat access log menulis satu baris per probe ke output-nya, dan baris itu ikut terkirim sebagai log `[runtime]`. Nama User-Agent ini bagian dari kontrak: pencarian log runtime di sakala-api menyembunyikan baris yang memuat `sakala-uptime` secara default. Probe readiness dan host check tetap memakai `sakala-agent-readiness`.
+
 Docker runtime mengambil maksimal 100 baris startup setelah health check, lalu menjalankan `docker logs --follow --tail 0` sebagai task background. Follower memakai reporter command yang sama, tetap melewati redaction core, dan tidak memiliki subprocess timeout karena lifecycle-nya mengikuti container. `RuntimeExecutor::shutdown` membatalkan seluruh follower dan process group sebelum binary berhenti.
 
 Baris log tidak dikirim satu per satu. Reporter mem-buffer baris yang sudah

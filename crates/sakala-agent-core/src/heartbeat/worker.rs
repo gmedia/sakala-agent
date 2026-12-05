@@ -5,8 +5,8 @@ use std::{
 };
 
 use sakala_agent_protocol::{
-    CrashedWorkloadDetail, HeartbeatPayload, NodeInfo, NodePlacement, NodeStatus, PROTOCOL_VERSION,
-    WorkloadReplicas, WorkloadTraffic,
+    CrashedWorkloadDetail, HeartbeatPayload, MAX_WORKLOAD_PROBES, NodeInfo, NodePlacement,
+    NodeStatus, PROTOCOL_VERSION, WorkloadProbe, WorkloadReplicas, WorkloadTraffic,
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -24,6 +24,7 @@ use crate::{
     AgentConfig, NodeLifecycle, NodeLifecycleState,
     api::ApiClient,
     ports::{NodeTelemetry, RuntimeExecutor, RuntimeReconciliationReport},
+    probes::ProbeRounds,
     scheduler::metrics::SchedulerMetrics,
 };
 
@@ -35,6 +36,9 @@ const RUNTIME_METADATA_KEY: &str = "runtime";
 /// `metadata.workloads.maximum_active_workloads`: the node's
 /// `SAKALA_MAX_ACTIVE_CONTAINERS`, for capacity-aware placement.
 const MAXIMUM_ACTIVE_WORKLOADS_METADATA_KEY: &str = "maximum_active_workloads";
+
+/// `metadata.workloads.probes` and `metadata.detail_counts.probes`.
+const PROBES_METADATA_KEY: &str = "probes";
 
 pub struct HeartbeatRuntimeContext {
     pub node_lifecycle: Arc<NodeLifecycle>,
@@ -52,6 +56,10 @@ pub struct HeartbeatRuntimeContext {
     /// `None` on a runtime without the `workload-metrics` capability, whose
     /// heartbeats never carry the list.
     pub metrics: Option<WorkloadMetricsSampler>,
+    /// The uptime probe rounds whose results the next heartbeat sends as
+    /// `workloads.probes`. `None` while `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`
+    /// is 0, whose heartbeats never carry the list.
+    pub probes: Option<Arc<ProbeRounds>>,
     /// `metadata.database` and `metadata.databases` on a database host, `None`
     /// on a node without `SAKALA_DATABASE_DRIVER`.
     pub database: Option<DatabaseHeartbeat>,
@@ -226,6 +234,9 @@ async fn payload(config: &AgentConfig, context: &HeartbeatRuntimeContext) -> Hea
     if let Some(sampler) = &context.metrics {
         insert_metrics(&mut metadata, metrics.as_deref(), sampler.max_items());
     }
+    if let Some(rounds) = &context.probes {
+        insert_probes(&mut metadata, rounds.take_fresh().as_deref());
+    }
     insert_maximum_active_workloads(&mut metadata, workloads.maximum_active_workloads);
     insert_placement(&mut metadata, &config.placement);
     let database_available = match &context.database {
@@ -300,6 +311,21 @@ fn insert_traffic(metadata: &mut Value, traffic: Option<&[WorkloadTraffic]>, bou
             .collect(),
     );
     metadata["detail_counts"]["traffic"] = json!(traffic.len());
+}
+
+/// Adds the results of an uptime round only in the first heartbeat after it
+/// finished, so each result reaches the control plane once and an absent list
+/// means "no new round", never "nothing answered".
+fn insert_probes(metadata: &mut Value, probes: Option<&[WorkloadProbe]>) {
+    let Some(probes) = probes else { return };
+    metadata["workloads"][PROBES_METADATA_KEY] = Value::Array(
+        probes
+            .iter()
+            .take(MAX_WORKLOAD_PROBES)
+            .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+            .collect(),
+    );
+    metadata["detail_counts"][PROBES_METADATA_KEY] = json!(probes.len());
 }
 
 /// Adds the replica counts of running deployments with more than one replica.
@@ -532,7 +558,10 @@ mod tests {
         scheduler::metrics::SchedulerMetrics,
     };
 
-    use super::{HeartbeatRuntimeContext, WorkloadMetricsSampler, disk_pressure_state, payload};
+    use super::{
+        HeartbeatRuntimeContext, MAX_WORKLOAD_PROBES, ProbeRounds, WorkloadMetricsSampler,
+        disk_pressure_state, payload,
+    };
 
     struct EmptyRuntime;
 
@@ -653,6 +682,7 @@ mod tests {
             minimum_workspace_free_bytes: 0,
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
+            probes: None,
             database: None,
             object_storage: None,
             valkey: None,
@@ -681,6 +711,7 @@ mod tests {
             minimum_workspace_free_bytes: 0,
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
+            probes: None,
             database: None,
             object_storage: None,
             valkey: None,
@@ -711,6 +742,69 @@ mod tests {
         assert_eq!(detail_counts["stale_routes"].as_u64(), Some(1));
         assert_eq!(detail_counts["stale_images"].as_u64(), Some(0));
         assert_eq!(detail_counts["compatibility_issues"].as_u64(), Some(0));
+    }
+
+    fn probe(index: usize) -> sakala_agent_protocol::WorkloadProbe {
+        sakala_agent_protocol::WorkloadProbe {
+            project_id: Uuid::from_u128(index as u128),
+            deployment_id: Uuid::from_u128(index as u128),
+            checked_at: OffsetDateTime::UNIX_EPOCH,
+            outcome: sakala_agent_protocol::WorkloadProbeOutcome::Up,
+            status_code: Some(200),
+            failure: None,
+            duration_ms: 7,
+        }
+    }
+
+    /// A round reaches the control plane once, in the first heartbeat after
+    /// it, bounded to 200 items with the full count beside it.
+    #[tokio::test]
+    async fn a_probe_round_is_sent_once_and_bounded() {
+        let config = AgentConfig::from_values(&HashMap::new())
+            .expect("default agent config should be valid");
+        let rounds = Arc::new(ProbeRounds::default());
+        let context = HeartbeatRuntimeContext {
+            probes: Some(Arc::clone(&rounds)),
+            ..heartbeat_context(
+                Arc::new(EmptyRuntime),
+                RuntimeReconciliationReport::default(),
+            )
+        };
+        let round = (0..=MAX_WORKLOAD_PROBES).map(probe).collect::<Vec<_>>();
+        rounds.store(round);
+
+        let first = payload(&config, &context).await;
+        let second = payload(&config, &context).await;
+
+        let sent = first.metadata["workloads"]["probes"]
+            .as_array()
+            .expect("the first heartbeat after a round carries it");
+        assert_eq!(sent.len(), MAX_WORKLOAD_PROBES);
+        assert_eq!(
+            first.metadata["detail_counts"]["probes"].as_u64(),
+            Some(MAX_WORKLOAD_PROBES as u64 + 1)
+        );
+        assert_eq!(sent[0]["outcome"], "up");
+        assert!(sent[0]["failure"].is_null(), "null is sent, not left out");
+        assert!(second.metadata["workloads"].get("probes").is_none());
+        assert!(second.metadata["detail_counts"].get("probes").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_node_without_probes_never_sends_the_list() {
+        let config = AgentConfig::from_values(&HashMap::new())
+            .expect("default agent config should be valid");
+        let heartbeat = payload(
+            &config,
+            &heartbeat_context(
+                Arc::new(EmptyRuntime),
+                RuntimeReconciliationReport::default(),
+            ),
+        )
+        .await;
+
+        assert!(heartbeat.metadata["workloads"].get("probes").is_none());
+        assert!(heartbeat.metadata["detail_counts"].get("probes").is_none());
     }
 
     #[tokio::test]
@@ -1932,6 +2026,7 @@ mod tests {
             minimum_workspace_free_bytes: 0,
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
+            probes: None,
             database: None,
             object_storage: None,
             valkey: None,

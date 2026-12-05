@@ -31,7 +31,7 @@ use crate::{
     containers::{
         ClaimProject, ContainerEngine, FailureOutput, ImageCleanup, ImageRetention, IsActiveOneOff,
         ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit, OneOffRole,
-        ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
+        ProbeTarget, ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
         images::{
             ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
             InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
@@ -106,6 +106,10 @@ const ONE_OFF_REMOVAL_POLL: Duration = Duration::from_millis(500);
 /// `docker inspect` of how a one-off container ended.
 pub(crate) const ONE_OFF_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_LOG_TAIL_LINES: u64 = 100;
+/// `docker ps` of the web replicas an uptime round probes.
+const PROBE_LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+/// `docker inspect` of when those replicas started.
+const PROBE_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FAILURE_LOG_TIMEOUT: Duration = Duration::from_secs(10);
 const CRASH_INSPECT_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_EVENTS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -793,6 +797,78 @@ impl ContainerEngine for DockerContainerEngine {
                     project_id: Uuid::parse_str(&row.project_id).ok()?,
                     deployment_id: Uuid::parse_str(&row.deployment_id).ok()?,
                     domain: Some(row.domain).filter(|domain| !domain.is_empty())?,
+                })
+            })
+            .collect())
+    }
+
+    async fn probe_targets(&self) -> Result<Vec<ProbeTarget>, RuntimeError> {
+        let listing = CommandSpec::new("docker")
+            .arg("ps")
+            .arg("--filter")
+            .arg(format!("label={MANAGED_LABEL}"))
+            .arg("--format")
+            .arg(ProbeTargetRow::template())
+            .timeout(PROBE_LISTING_TIMEOUT);
+        let stdout = self.read_docker(&listing, "docker probe listing").await?;
+        // A worker serves no port and a one-off container no route; a line
+        // without a readable identity or port cannot be probed.
+        let listed = docker_json::rows::<ProbeTargetRow>(&stdout)
+            .filter_map(Result::ok)
+            .filter(|row| {
+                !OneOffRole::is_labelled(Some(&row.role))
+                    && process_from_labels(Some(&row.workload_kind), Some(&row.process)).is_none()
+            })
+            .filter_map(|row| {
+                Some(ProbeTarget {
+                    project_id: Uuid::parse_str(&row.project_id).ok()?,
+                    deployment_id: Uuid::parse_str(&row.deployment_id).ok()?,
+                    name: Some(row.names.split(',').next()?.trim())
+                        .filter(|name| !name.is_empty())?
+                        .to_owned(),
+                    port: row.port.parse::<u16>().ok().filter(|port| *port > 0)?,
+                    container_id: row.id,
+                    started_at: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        if listed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut inspect = CommandSpec::new("docker")
+            .arg("inspect")
+            .arg("--format")
+            .arg(StartedRow::template())
+            .timeout(PROBE_INSPECT_TIMEOUT);
+        for target in &listed {
+            inspect = inspect.arg(&target.container_id);
+        }
+        let output = self.runner.run(&inspect, &NullOutputSink).await?;
+        // As in the crash inspection: a container removed since the listing
+        // makes `docker inspect` exit non-zero while it still prints the others.
+        if !output.success
+            && output.stdout.trim().is_empty()
+            && !output.stderr.to_ascii_lowercase().contains(NO_SUCH_MESSAGE)
+        {
+            return Err(RuntimeError::Container(format!(
+                "docker probe inspection failed with {}",
+                crate::error::describe_exit(output.code)
+            )));
+        }
+        let started = docker_json::rows::<StartedRow>(&output.stdout)
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        // Only what still runs: Docker may be restarting a crashed replica.
+        Ok(listed
+            .into_iter()
+            .filter_map(|target| {
+                let row = started
+                    .iter()
+                    .find(|row| row.id.starts_with(&target.container_id))?;
+                row.running.then(|| ProbeTarget {
+                    started_at: parse_docker_time(&row.started_at),
+                    ..target
                 })
             })
             .collect())
@@ -1964,6 +2040,50 @@ impl DockerRow for PreviousContainerRow {
     ];
 }
 
+/// A running container the uptime probe may check.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProbeTargetRow {
+    id: String,
+    names: String,
+    port: String,
+    project_id: String,
+    deployment_id: String,
+    workload_kind: String,
+    process: String,
+    role: String,
+}
+
+impl DockerRow for ProbeTargetRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        PS_ID,
+        PS_NAMES,
+        PS_PORT,
+        PS_PROJECT_ID,
+        PS_DEPLOYMENT_ID,
+        PS_WORKLOAD_KIND,
+        PS_PROCESS,
+        PS_ROLE,
+    ];
+}
+
+/// `docker inspect` of a probe target: whether it runs, and since when.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StartedRow {
+    id: String,
+    running: bool,
+    started_at: String,
+}
+
+impl DockerRow for StartedRow {
+    const FIELDS: &'static [(&'static str, Go)] = &[
+        ("id", Go::Path(".Id")),
+        ("running", Go::Path(".State.Running")),
+        ("started_at", Go::Path(".State.StartedAt")),
+    ];
+}
+
 /// `docker inspect` of a workload behind the crash report.
 #[derive(Deserialize)]
 struct CrashStateRow {
@@ -2440,9 +2560,9 @@ mod tests {
 
     use super::{
         CrashState, CrashStateRow, DockerContainerEngine, ExitEventRow, LastExit, ListedRow,
-        ManagedRow, PreviousContainerRow, RoutedRow, RunningRow, WORKLOAD_CAPABILITIES,
-        WorkloadRow, new_restarts, parse_docker_time, parse_last_exits, parse_listed_replica,
-        parse_workload,
+        ManagedRow, PreviousContainerRow, ProbeTargetRow, RoutedRow, RunningRow, StartedRow,
+        WORKLOAD_CAPABILITIES, WorkloadRow, new_restarts, parse_docker_time, parse_last_exits,
+        parse_listed_replica, parse_workload,
     };
     use crate::{
         containers::{ListedReplica, ReplicaSlot},
@@ -2470,6 +2590,8 @@ mod tests {
         docker_json::assert_template_keys::<RoutedRow>();
         docker_json::assert_template_keys::<ListedRow>();
         docker_json::assert_template_keys::<WorkloadRow>();
+        docker_json::assert_template_keys::<ProbeTargetRow>();
+        docker_json::assert_template_keys::<StartedRow>();
         docker_json::assert_template_keys::<PreviousContainerRow>();
         docker_json::assert_template_keys::<CrashStateRow>();
         docker_json::assert_template_keys::<ExitEventRow>();

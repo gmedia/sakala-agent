@@ -1248,7 +1248,8 @@ telemetry yang tidak dapat diketahui runtime dengan aman boleh bernilai `null`;
     "release-command",
     "workload-metrics",
     "image-reuse",
-    "image-rollback"
+    "image-rollback",
+    "workload-probes"
   ],
   "metadata": {
     "version": "0.20.0",
@@ -1653,6 +1654,89 @@ List diurutkan menurut `project_id`, `deployment_id`, proses (web dulu, lalu wor
 menurut nama), lalu `replica`, dan dibatasi
 `SAKALA_MAX_ACTIVE_CONTAINERS` × `SAKALA_MAX_REPLICAS_PER_PROJECT` item (default 20 × 4,
 yaitu 80 item, sekitar 25 KiB). `detail_counts.metrics` menyimpan jumlah asli.
+
+### Probe uptime
+
+Node dengan capability `workload-probes` memeriksa setiap deployment web yang
+berjalan dan mengirim hasilnya sebagai `workloads.probes`. Capability ini hanya
+diiklankan driver `docker`, dan hanya bila `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`
+di atas 0 (default 0, mati). Field-nya opsional, aditif pada revision 4, dan contoh
+heartbeat lengkapnya ada di `examples/heartbeat/workload-probes.json`:
+
+```json
+{
+  "workloads": {
+    "probes": [
+      {
+        "project_id": "ff66ed4a-6303-4be6-8ef4-63c28b112680",
+        "deployment_id": "4f1f21ef-730d-42d5-a46d-d965353cb993",
+        "checked_at": "2026-12-05T03:00:01.204Z",
+        "outcome": "up",
+        "status_code": 200,
+        "failure": null,
+        "duration_ms": 38
+      },
+      {
+        "project_id": "11111111-1111-4111-8111-111111111111",
+        "deployment_id": "22222222-2222-4222-8222-222222222222",
+        "checked_at": "2026-12-05T03:00:01.209Z",
+        "outcome": "down",
+        "status_code": 503,
+        "failure": "http_5xx",
+        "duration_ms": 41
+      }
+    ]
+  },
+  "detail_counts": { "probes": 2 }
+}
+```
+
+Setiap item selalu membawa ketujuh key; nilai kosong dikirim sebagai `null`, tidak
+dihilangkan.
+
+| Field | Tipe | Arti |
+| --- | --- | --- |
+| `project_id` | UUID, wajib | Project pemilik deployment, dari label `dev.sakala.project-id`. |
+| `deployment_id` | UUID, wajib | Deployment yang replikanya di-probe. Saat redeploy, API mencocokkannya dengan deployment aktif project. |
+| `checked_at` | RFC 3339 UTC, wajib | Saat probe yang menentukan hasil ini dimulai. |
+| `outcome` | `"up"` atau `"down"`, wajib | `up` bila paling tidak satu replika menjawab `GET /` dengan status di bawah 500. |
+| `status_code` | integer 100–599 atau `null`, wajib | Status yang dijawab aplikasi. Selalu ada untuk `up`; `null` bila aplikasi tidak menjawab. |
+| `failure` | `"http_5xx"`, `"no_connection"`, `"timeout"`, `"unresolved"`, atau `null`, wajib | `null` tepat ketika `outcome` adalah `up`. `http_5xx`: menjawab dengan status 500 ke atas. `no_connection`: port menolak, tidak terjangkau, atau menutup koneksi tanpa status line. `timeout`: tidak ada status line dalam 5 detik. `unresolved`: nama container tidak ditemukan dari router. |
+| `duration_ms` | integer ≥ 0, wajib | Lama probe yang menentukan hasil ini, dalam milidetik. |
+
+Cara Agent mengisi list ini:
+
+- **Satu putaran per interval.** Worker probe menjalankan satu putaran setiap
+  `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS` (15 sampai 600 detik). Probe-nya adalah
+  request readiness: `GET /` dari container router langsung ke `container:port` setiap
+  replika web, dengan `Host: container:port`, `Accept: */*`, User-Agent
+  `sakala-uptime`, dan batas baca 5 detik. Status di bawah 500 berarti menjawab, sama
+  seperti readiness saat deploy. Redirect tidak diikuti.
+- **Satu item per deployment web.** Hasilnya `up` bila satu replika saja menjawab di
+  bawah 500; bila tidak, `down` dengan kegagalan replika pertama yang gagal. Worker dan
+  container one-off (release, job) tidak pernah di-probe.
+- **Hasil yang tidak meyakinkan dihilangkan.** Replika tidak di-probe atau hasilnya
+  dibuang bila `docker exec` gagal, `nc`/`getent`/`timeout` tidak ada di image router,
+  router tidak ada atau tidak berjalan, project sedang menjalankan command (sebelum
+  atau sesudah probe), atau replika baru menyala kurang dari 30 detik lalu. Deployment
+  yang semua replikanya seperti itu tidak masuk list.
+- **Paling banyak 4 probe sekaligus, dan putaran selesai dalam intervalnya.** Probe
+  baru tidak dimulai bila tidak akan selesai sebelum batas putaran (satu probe paling
+  lama 7 detik); replika yang tersisa dicatat sekali sebagai WARN dan dilewati di
+  putaran itu.
+- **Dikirim sekali, di heartbeat pertama setelah putaran selesai.** Heartbeat di
+  antaranya tidak membawa `probes` maupun `detail_counts.probes`; list yang tidak hadir
+  berarti tidak ada putaran baru, bukan "tidak ada yang menjawab". List kosong berarti
+  putaran selesai tanpa hasil yang meyakinkan, misalnya karena semua project tidur.
+  Putaran yang gagal (listing Docker gagal) tidak dikirim, dicatat sekali sebagai WARN.
+- **Dibatasi 200 item**; `detail_counts.probes` menyimpan jumlah asli.
+- **Bukan kunjungan.** Probe berjalan dari dalam container router langsung ke port
+  replika, tidak lewat server HTTP router, sehingga counter `caddy_http_requests_total`
+  per host yang dibaca untuk `workloads.traffic` tidak bergerak dan aplikasi tetap bisa
+  tidur. Aplikasi yang sedang tidur tidak di-probe karena container-nya berhenti.
+
+Keadaan per project (berapa kali gagal berturut-turut, insiden, email) sepenuhnya milik
+API; Agent tidak menyimpan riwayat probe.
 
 ### Lokasi dan kapasitas node
 

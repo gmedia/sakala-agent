@@ -109,3 +109,86 @@ pub struct WorkloadMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
 }
+
+/// Capability of a node that probes the web deployments it serves and reports
+/// the results as `metadata.workloads.probes`. Advertised only while
+/// `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS` is above 0.
+pub const WORKLOAD_PROBES_CAPABILITY: &str = "workload-probes";
+
+/// Most entries of `metadata.workloads.probes` in one heartbeat;
+/// `metadata.detail_counts.probes` keeps the full count.
+pub const MAX_WORKLOAD_PROBES: usize = 200;
+
+/// Whether a web deployment answered its uptime probe.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadProbeOutcome {
+    /// At least one replica answered `GET /` with a status below 500.
+    Up,
+    /// Every replica that could be checked failed.
+    Down,
+}
+
+/// Why a web deployment counts as down.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum WorkloadProbeFailure {
+    /// The app answered with a status of 500 or above.
+    #[serde(rename = "http_5xx")]
+    Http5xx,
+    /// No HTTP answer: the port refused, was unreachable, or closed without a
+    /// status line.
+    #[serde(rename = "no_connection")]
+    NoConnection,
+    /// No status line within the probe's read timeout.
+    #[serde(rename = "timeout")]
+    Timeout,
+    /// The container's name did not resolve from the router.
+    #[serde(rename = "unresolved")]
+    Unresolved,
+}
+
+/// One entry of `metadata.workloads.probes`: the uptime probe of one running
+/// web deployment in the last round. The probe is the readiness request,
+/// `GET /` from the router container to each replica with the User-Agent
+/// `sakala-uptime`, judged by the same rule: a status below 500 is up.
+///
+/// A deployment whose probe was inconclusive (the router could not run it, a
+/// command of the project was running, or every replica started less than
+/// 30 seconds ago) is not listed. The list is sent only in the first heartbeat
+/// after a fresh round.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkloadProbe {
+    pub project_id: Uuid,
+    pub deployment_id: Uuid,
+    /// When the probe that decided the outcome started.
+    #[serde(with = "time::serde::rfc3339")]
+    pub checked_at: OffsetDateTime,
+    pub outcome: WorkloadProbeOutcome,
+    /// The status the app answered with, 100 to 599; `null` when it did not
+    /// answer.
+    pub status_code: Option<u16>,
+    /// `null` exactly when `outcome` is `up`.
+    pub failure: Option<WorkloadProbeFailure>,
+    /// How long the probe that decided the outcome took, in milliseconds.
+    pub duration_ms: u64,
+}
+
+impl WorkloadProbe {
+    /// Whether the entry keeps the contract: `failure` is `null` exactly when
+    /// the outcome is `up`, and a status is a valid HTTP status.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        let failure_matches = match self.outcome {
+            WorkloadProbeOutcome::Up => self.failure.is_none() && self.status_code.is_some(),
+            WorkloadProbeOutcome::Down => self.failure.is_some(),
+        };
+        failure_matches
+            && self
+                .status_code
+                .is_none_or(|status| (MIN_HTTP_STATUS..=MAX_HTTP_STATUS).contains(&status))
+    }
+}
+
+/// Lowest and highest status of an HTTP status line.
+const MIN_HTTP_STATUS: u16 = 100;
+const MAX_HTTP_STATUS: u16 = 599;

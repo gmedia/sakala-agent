@@ -1,0 +1,60 @@
+{
+  "status": "ready",
+  "hostname": "runtime-01",
+  "runtime_network": "sakala-runtime",
+  "capabilities": ["docker-runtime", "caddy-file-routing", "idle-sleep", "workload-probes"],
+  "metadata": {
+    "version": "0.20.0",
+    "protocol_version": 4,
+    "runtime_driver": "docker",
+    "detail_counts": {
+      "probes": 4
+    },
+    "workloads": {
+      "active": 5,
+      "starting": 0,
+      "unhealthy": 0,
+      "stopped": 0,
+      "unhealthy_details": [],
+      "probes": [
+        {
+          "project_id": "ff66ed4a-6303-4be6-8ef4-63c28b112680",
+          "deployment_id": "4f1f21ef-730d-42d5-a46d-d965353cb993",
+          "checked_at": "2026-12-05T03:00:01.204Z",
+          "outcome": "up",
+          "status_code": 200,
+          "failure": null,
+          "duration_ms": 38
+        },
+        {
+          "project_id": "11111111-1111-4111-8111-111111111111",
+          "deployment_id": "22222222-2222-4222-8222-222222222222",
+          "checked_at": "2026-12-05T03:00:01.209Z",
+          "outcome": "down",
+          "status_code": 503,
+          "failure": "http_5xx",
+          "duration_ms": 41
+        },
+        {
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "deployment_id": "44444444-4444-4444-8444-444444444444",
+          "checked_at": "2026-12-05T03:00:01.215Z",
+          "outcome": "down",
+          "status_code": null,
+          "failure": "no_connection",
+          "duration_ms": 12
+        },
+        {
+          "project_id": "55555555-5555-4555-8555-555555555555",
+          "deployment_id": "66666666-6666-4666-8666-666666666666",
+          "checked_at": "2026-12-05T03:00:01.221Z",
+          "outcome": "down",
+          "status_code": null,
+          "failure": "timeout",
+          "duration_ms": 5003
+        }
+      ]
+    }
+  },
+  "sent_at": "2026-12-05T03:00:08Z"
+}

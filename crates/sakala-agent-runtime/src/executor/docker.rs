@@ -25,7 +25,7 @@ use sakala_agent_protocol::{
     MAX_CUSTOM_DOMAINS_PER_PROJECT, MAX_JOB_TIMEOUT_SECONDS, PROCESSES_IGNORED_EVENT,
     ProjectDomainsUpdate, ReconcileWorkloadAction, RequestedCustomDomains, RequestedImageReuse,
     RequestedProcesses, RunJobPayload, RunJobResult, RuntimeCleanupTarget, SleepingPage,
-    UpdateProjectDomainsResult, ValkeyAttachment, WorkloadMetrics, WorkloadTraffic,
+    UpdateProjectDomainsResult, ValkeyAttachment, WorkloadMetrics, WorkloadProbe, WorkloadTraffic,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -46,6 +46,7 @@ use super::{
     shell_command::{
         command_field, required_shell_command, validate_command_field, validate_shell_command,
     },
+    uptime_round::probe_round,
     workers::{WorkerCandidate, resolve_workers, worker_candidates},
 };
 use crate::{
@@ -58,7 +59,10 @@ use crate::{
         StopGrace, image_name, job_container_name, release_container_name,
         replicas::resolve_replicas,
     },
-    health::{DockerHealthChecker, HealthChecker, ReadinessRequest, StabilityRequest},
+    health::{
+        DockerHealthChecker, HealthChecker, ReadinessRequest, StabilityRequest,
+        uptime::UptimeProber,
+    },
     inspections::{ProjectInspector, RailpackProjectInspector},
     logs::{emit_event, emit_event_at},
     railpack::{RailpackSandbox, is_pinned_image},
@@ -131,6 +135,8 @@ pub struct DockerRuntimeExecutor {
     jobs: RunningJobs,
     /// The release and job containers whose command runs now.
     one_offs: Arc<ActiveOneOffs>,
+    /// Sends the uptime probes, from the router like the readiness probe.
+    uptime: Arc<UptimeProber>,
 }
 
 pub(crate) struct DockerPreflight {
@@ -312,6 +318,10 @@ impl DockerRuntimeExecutor {
             Arc::clone(&preflight.runner),
             preflight.caddy_container.clone(),
         );
+        let uptime = Arc::new(UptimeProber::new(
+            Arc::clone(&preflight.runner),
+            preflight.caddy_container.clone(),
+        ));
         Self {
             workspace,
             inspector,
@@ -343,6 +353,7 @@ impl DockerRuntimeExecutor {
             restorer: std::sync::Mutex::new(ReplicaRestorer::new(restore_policy)),
             jobs: RunningJobs::default(),
             one_offs: Arc::default(),
+            uptime,
         }
     }
 
@@ -2680,6 +2691,20 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
 
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeExecutionError> {
         self.containers.workload_metrics().await.map_err(Into::into)
+    }
+
+    async fn probe_workloads(
+        &self,
+        round_deadline: std::time::Duration,
+    ) -> Result<Vec<WorkloadProbe>, RuntimeExecutionError> {
+        probe_round(
+            self.containers.as_ref(),
+            &self.uptime,
+            &self.project_locks,
+            round_deadline,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     async fn workload_traffic(&self) -> Option<Vec<WorkloadTraffic>> {

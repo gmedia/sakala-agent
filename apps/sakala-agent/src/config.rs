@@ -11,11 +11,15 @@ use sakala_agent_core::{
         object_storage::ObjectStorageIdentity,
     },
     ports::SecretString,
+    probes::{
+        DEFAULT_WORKLOAD_PROBE_INTERVAL_SECONDS, MAX_WORKLOAD_PROBE_INTERVAL,
+        MIN_WORKLOAD_PROBE_INTERVAL, WORKLOAD_PROBE_INTERVAL_ENV,
+    },
 };
 use sakala_agent_protocol::{
     CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, IMAGE_REUSE_CAPABILITY, IMAGE_ROLLBACK_CAPABILITY,
     MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY, Region,
-    SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
+    SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     DEFAULT_MAX_REPLICAS_PER_PROJECT, DEFAULT_RELEASE_COMMAND_TIMEOUT,
@@ -223,6 +227,10 @@ pub struct AppConfig {
     pub image_gc_interval: Duration,
     /// How often heartbeats sample `workloads.metrics`.
     pub metrics_interval: Duration,
+    /// How often one round of uptime probes runs; `None` when probing is off.
+    /// Always `None` on a runtime other than `docker`, which has nothing to
+    /// probe.
+    pub workload_probe_interval: Option<Duration>,
     /// `None` unless the node is a database host.
     pub database: Option<DatabaseHostConfig>,
     /// `None` unless the node is an object storage host.
@@ -308,6 +316,9 @@ struct Cli {
 
     #[arg(long, env = METRICS_INTERVAL_ENV)]
     metrics_interval_seconds: Option<String>,
+
+    #[arg(long, env = WORKLOAD_PROBE_INTERVAL_ENV)]
+    workload_probe_interval_seconds: Option<String>,
 
     #[arg(long, env = "SAKALA_MIN_WORKSPACE_FREE_MB")]
     min_workspace_free_mb: Option<String>,
@@ -511,6 +522,11 @@ pub fn load() -> Result<AppConfig, CoreError> {
     );
     insert(
         &mut values,
+        WORKLOAD_PROBE_INTERVAL_ENV,
+        cli.workload_probe_interval_seconds,
+    );
+    insert(
+        &mut values,
         "SAKALA_MIN_WORKSPACE_FREE_MB",
         cli.min_workspace_free_mb,
     );
@@ -672,6 +688,13 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
             .capabilities
             .push(MANAGED_VALKEY_CAPABILITY.to_owned());
     }
+    let workload_probe_interval =
+        workload_probe_interval(values)?.filter(|_| runtime_driver == RuntimeDriver::Docker);
+    if workload_probe_interval.is_some() {
+        agent
+            .capabilities
+            .push(WORKLOAD_PROBES_CAPABILITY.to_owned());
+    }
     let resource_safety = resource_safety(values)?;
     let min_workspace_free_bytes = positive_u64(values, "SAKALA_MIN_WORKSPACE_FREE_MB", 1_024)?
         .checked_mul(1_024 * 1_024)
@@ -783,6 +806,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
             3_600,
         )?),
         metrics_interval: metrics_interval(values)?,
+        workload_probe_interval,
         database,
         object_storage,
         valkey,
@@ -859,6 +883,38 @@ fn shorter_than_command(
         )));
     }
     Ok(Duration::from_secs(seconds))
+}
+
+/// `0` turns uptime probes off; any other value must leave a round of probes
+/// room to finish, and must not leave an outage unreported for long.
+fn workload_probe_interval(
+    values: &HashMap<String, String>,
+) -> Result<Option<Duration>, CoreError> {
+    let seconds = values
+        .get(WORKLOAD_PROBE_INTERVAL_ENV)
+        .map_or_else(
+            || DEFAULT_WORKLOAD_PROBE_INTERVAL_SECONDS.to_string(),
+            Clone::clone,
+        )
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| {
+            CoreError::InvalidConfiguration(format!(
+                "{WORKLOAD_PROBE_INTERVAL_ENV} must be a number"
+            ))
+        })?;
+    if seconds == 0 {
+        return Ok(None);
+    }
+    let interval = Duration::from_secs(seconds);
+    if !(MIN_WORKLOAD_PROBE_INTERVAL..=MAX_WORKLOAD_PROBE_INTERVAL).contains(&interval) {
+        return Err(CoreError::InvalidConfiguration(format!(
+            "{WORKLOAD_PROBE_INTERVAL_ENV} must be 0 (off) or between {} and {} seconds, received {seconds}",
+            MIN_WORKLOAD_PROBE_INTERVAL.as_secs(),
+            MAX_WORKLOAD_PROBE_INTERVAL.as_secs()
+        )));
+    }
+    Ok(Some(interval))
 }
 
 /// One sample keeps Docker busy for about two seconds and the control plane
@@ -1955,6 +2011,60 @@ mod tests {
 
         let error = from_values(&values).expect_err("zero interval must be rejected");
         assert!(error.to_string().contains("must be greater than zero"));
+    }
+
+    #[test]
+    fn workload_probes_are_off_by_default_and_advertised_only_when_on() {
+        let docker = |interval: Option<&str>| {
+            let mut values =
+                HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), "docker".to_owned())]);
+            if let Some(interval) = interval {
+                values.insert(WORKLOAD_PROBE_INTERVAL_ENV.to_owned(), interval.to_owned());
+            }
+            from_values(&values)
+        };
+        let advertises = |config: &AppConfig| {
+            config
+                .agent
+                .capabilities
+                .contains(&WORKLOAD_PROBES_CAPABILITY.to_owned())
+        };
+
+        for off in [None, Some("0")] {
+            let config = docker(off).expect("off is valid");
+            assert_eq!(config.workload_probe_interval, None);
+            assert!(!advertises(&config));
+        }
+        for accepted in ["15", "60", "600"] {
+            let config = docker(Some(accepted)).expect("a value in range is accepted");
+            assert_eq!(
+                config
+                    .workload_probe_interval
+                    .map(|interval| interval.as_secs().to_string()),
+                Some(accepted.to_owned())
+            );
+            assert!(advertises(&config));
+        }
+        for (rejected, message) in [
+            ("14", "0 (off) or between 15 and 600 seconds"),
+            ("601", "0 (off) or between 15 and 600 seconds"),
+            ("60s", "must be a number"),
+        ] {
+            let error = docker(Some(rejected)).expect_err("out-of-range interval must be rejected");
+            assert!(error.to_string().contains(message), "{rejected}: {error}");
+        }
+        assert_eq!(WORKLOAD_PROBES_CAPABILITY, "workload-probes");
+
+        let noop = from_values(&HashMap::from([(
+            WORKLOAD_PROBE_INTERVAL_ENV.to_owned(),
+            "60".to_owned(),
+        )]))
+        .expect("noop config is valid");
+        assert_eq!(
+            noop.workload_probe_interval, None,
+            "noop has nothing to probe"
+        );
+        assert!(!advertises(&noop));
     }
 
     #[test]
