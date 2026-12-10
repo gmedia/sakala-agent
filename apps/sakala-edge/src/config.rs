@@ -11,6 +11,10 @@ use thiserror::Error;
 use crate::{
     caddy::{CaddyCommand, DEFAULT_RELOAD_COMMAND, DEFAULT_VALIDATE_COMMAND},
     files::CUSTOM_DOMAINS_FILE,
+    hold::{
+        self, DEFAULT_MAX_PER_PROJECT, DEFAULT_MAX_TOTAL, DEFAULT_SOCKET, DEFAULT_TIMEOUT,
+        HoldConfig, HoldLimits, MAX_HOLDS, MAX_TIMEOUT, MIN_TIMEOUT, WakeUrlTemplate,
+    },
     sync::SyncTiming,
     table::{RoutePolicy, UpstreamAllowlist},
 };
@@ -27,11 +31,20 @@ pub const CUSTOM_DOMAIN_FORBIDDEN_ZONES: &str = "SAKALA_EDGE_CUSTOM_DOMAIN_FORBI
 pub const CADDY_VALIDATE_CMD: &str = "SAKALA_EDGE_CADDY_VALIDATE_CMD";
 pub const CADDY_RELOAD_CMD: &str = "SAKALA_EDGE_CADDY_RELOAD_CMD";
 pub const LOG_LEVEL: &str = "SAKALA_EDGE_LOG_LEVEL";
+pub const HOLD_ENABLED: &str = "SAKALA_EDGE_HOLD_ENABLED";
+pub const HOLD_WAKE_URL: &str = "SAKALA_EDGE_HOLD_WAKE_URL";
+pub const HOLD_TIMEOUT_SECONDS: &str = "SAKALA_EDGE_HOLD_TIMEOUT_SECONDS";
+pub const HOLD_MAX_PER_PROJECT: &str = "SAKALA_EDGE_HOLD_MAX_PER_PROJECT";
+pub const HOLD_MAX_TOTAL: &str = "SAKALA_EDGE_HOLD_MAX_TOTAL";
+pub const HOLD_SOCKET: &str = "SAKALA_EDGE_HOLD_SOCKET";
 
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;
 pub const DEFAULT_MAX_BACKOFF_SECONDS: u64 = 60;
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/sakala-edge";
 pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// The two values a switch such as [`HOLD_ENABLED`] takes.
+const ENABLED: &str = "true";
+const DISABLED: &str = "false";
 /// The token placeholder in examples, refused so a copied example never polls.
 const PLACEHOLDER_TOKEN: &str = "change-me";
 
@@ -52,6 +65,9 @@ pub struct EdgeConfig {
     pub validate_command: CaddyCommand,
     pub reload_command: CaddyCommand,
     pub log_level: String,
+    /// Set when `SAKALA_EDGE_HOLD_ENABLED=true`: navigations to a waking
+    /// project are held until it is back.
+    pub hold: Option<HoldConfig>,
 }
 
 #[derive(Debug, Parser)]
@@ -85,6 +101,18 @@ struct Cli {
     caddy_reload_cmd: Option<String>,
     #[arg(long, env = LOG_LEVEL)]
     log_level: Option<String>,
+    #[arg(long, env = HOLD_ENABLED)]
+    hold_enabled: Option<String>,
+    #[arg(long, env = HOLD_WAKE_URL)]
+    hold_wake_url: Option<String>,
+    #[arg(long, env = HOLD_TIMEOUT_SECONDS)]
+    hold_timeout_seconds: Option<String>,
+    #[arg(long, env = HOLD_MAX_PER_PROJECT)]
+    hold_max_per_project: Option<String>,
+    #[arg(long, env = HOLD_MAX_TOTAL)]
+    hold_max_total: Option<String>,
+    #[arg(long, env = HOLD_SOCKET)]
+    hold_socket: Option<String>,
 }
 
 pub fn load() -> Result<EdgeConfig, ConfigError> {
@@ -106,6 +134,12 @@ pub fn load() -> Result<EdgeConfig, ConfigError> {
         (CADDY_VALIDATE_CMD, cli.caddy_validate_cmd),
         (CADDY_RELOAD_CMD, cli.caddy_reload_cmd),
         (LOG_LEVEL, cli.log_level),
+        (HOLD_ENABLED, cli.hold_enabled),
+        (HOLD_WAKE_URL, cli.hold_wake_url),
+        (HOLD_TIMEOUT_SECONDS, cli.hold_timeout_seconds),
+        (HOLD_MAX_PER_PROJECT, cli.hold_max_per_project),
+        (HOLD_MAX_TOTAL, cli.hold_max_total),
+        (HOLD_SOCKET, cli.hold_socket),
     ] {
         if let Some(value) = value {
             values.insert(key.to_owned(), value);
@@ -159,7 +193,72 @@ pub fn from_values(values: &HashMap<String, String>) -> Result<EdgeConfig, Confi
         log_level: set(values, LOG_LEVEL)
             .unwrap_or(DEFAULT_LOG_LEVEL)
             .to_owned(),
+        hold: hold(values)?,
     })
+}
+
+/// The hold settings, `None` unless [`HOLD_ENABLED`] is `true`. While it is
+/// not, the other `HOLD_*` variables are not read at all.
+fn hold(values: &HashMap<String, String>) -> Result<Option<HoldConfig>, ConfigError> {
+    match set(values, HOLD_ENABLED) {
+        None | Some(DISABLED) => return Ok(None),
+        Some(ENABLED) => {}
+        Some(_) => {
+            return Err(ConfigError(format!(
+                "{HOLD_ENABLED} must be {ENABLED} or {DISABLED}"
+            )));
+        }
+    }
+    let wake_url = set(values, HOLD_WAKE_URL)
+        .map(|value| {
+            WakeUrlTemplate::parse(value)
+                .map_err(|reason| ConfigError(format!("{HOLD_WAKE_URL} {reason}")))
+        })
+        .transpose()?;
+    let timeout = seconds(values, HOLD_TIMEOUT_SECONDS, DEFAULT_TIMEOUT.as_secs())?;
+    if !(MIN_TIMEOUT..=MAX_TIMEOUT).contains(&timeout) {
+        return Err(ConfigError(format!(
+            "{HOLD_TIMEOUT_SECONDS} must be from {} to {} seconds",
+            MIN_TIMEOUT.as_secs(),
+            MAX_TIMEOUT.as_secs()
+        )));
+    }
+    let max_per_project = hold_count(values, HOLD_MAX_PER_PROJECT, DEFAULT_MAX_PER_PROJECT)?;
+    let max_total = hold_count(values, HOLD_MAX_TOTAL, DEFAULT_MAX_TOTAL)?;
+    if max_total < max_per_project {
+        return Err(ConfigError(format!(
+            "{HOLD_MAX_TOTAL} ({max_total}) must be at least {HOLD_MAX_PER_PROJECT} ({max_per_project})"
+        )));
+    }
+    let socket = hold::check_socket_path(set(values, HOLD_SOCKET).unwrap_or(DEFAULT_SOCKET))
+        .map_err(|reason| ConfigError(format!("{HOLD_SOCKET} {reason}")))?;
+    Ok(Some(HoldConfig {
+        wake_url,
+        limits: HoldLimits {
+            timeout,
+            max_per_project,
+            max_total,
+        },
+        socket,
+    }))
+}
+
+/// A number of holds, from 1 to [`MAX_HOLDS`].
+fn hold_count(
+    values: &HashMap<String, String>,
+    key: &str,
+    default: usize,
+) -> Result<usize, ConfigError> {
+    let count = match set(values, key) {
+        None => default,
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| ConfigError(format!("{key} must be a whole number")))?,
+    };
+    if !(1..=MAX_HOLDS).contains(&count) {
+        return Err(ConfigError(format!("{key} must be from 1 to {MAX_HOLDS}")));
+    }
+    Ok(count)
 }
 
 /// A value that is present and not blank. Blank means unset, as in an env file
@@ -262,6 +361,106 @@ mod tests {
             PathBuf::from("/var/lib/sakala-edge/custom-domains.caddy")
         );
         assert_eq!(config.log_level, "info");
+        assert_eq!(config.hold, None);
+    }
+
+    #[test]
+    fn the_hold_is_off_unless_enabled_and_its_settings_are_then_ignored() {
+        for enabled in ["", "false"] {
+            let config = from_values(&values(&[
+                (HOLD_ENABLED, enabled),
+                (HOLD_TIMEOUT_SECONDS, "not checked"),
+                (HOLD_SOCKET, "relative"),
+            ]))
+            .expect("valid");
+            assert_eq!(config.hold, None, "{enabled:?}");
+        }
+    }
+
+    #[test]
+    fn an_enabled_hold_has_the_agreed_defaults() {
+        let hold = from_values(&values(&[(HOLD_ENABLED, "true")]))
+            .expect("valid")
+            .hold
+            .expect("enabled");
+
+        assert_eq!(hold.wake_url, None);
+        assert_eq!(hold.limits.timeout, Duration::from_secs(30));
+        assert_eq!(hold.limits.max_per_project, 50);
+        assert_eq!(hold.limits.max_total, 500);
+        assert_eq!(hold.socket, PathBuf::from("/run/sakala-edge/hold.sock"));
+    }
+
+    #[test]
+    fn every_hold_setting_can_be_overridden() {
+        let hold = from_values(&values(&[
+            (HOLD_ENABLED, "true"),
+            (
+                HOLD_WAKE_URL,
+                "https://api.sakala.dev/api/v1/public/projects/{label}/wake",
+            ),
+            (HOLD_TIMEOUT_SECONDS, "60"),
+            (HOLD_MAX_PER_PROJECT, "5"),
+            (HOLD_MAX_TOTAL, "5"),
+            (HOLD_SOCKET, "/run/edge/hold.sock"),
+        ]))
+        .expect("valid")
+        .hold
+        .expect("enabled");
+
+        assert_eq!(
+            hold.wake_url.expect("wake URL").for_label("blog").as_str(),
+            "https://api.sakala.dev/api/v1/public/projects/blog/wake"
+        );
+        assert_eq!(hold.limits.timeout, Duration::from_secs(60));
+        assert_eq!(hold.limits.max_per_project, 5);
+        assert_eq!(hold.limits.max_total, 5);
+        assert_eq!(hold.socket, PathBuf::from("/run/edge/hold.sock"));
+    }
+
+    #[test]
+    fn the_hold_caps_go_up_to_their_bound() {
+        let hold = from_values(&values(&[
+            (HOLD_ENABLED, "true"),
+            (HOLD_MAX_PER_PROJECT, "2000"),
+            (HOLD_MAX_TOTAL, "2000"),
+        ]))
+        .expect("valid")
+        .hold
+        .expect("enabled");
+        assert_eq!(hold.limits.max_per_project, MAX_HOLDS);
+        assert_eq!(hold.limits.max_total, MAX_HOLDS);
+    }
+
+    #[test]
+    fn invalid_hold_settings_stop_the_service_with_the_variable_name() {
+        for (pairs, expected) in [
+            (vec![(HOLD_ENABLED, "yes")], HOLD_ENABLED),
+            (
+                vec![(HOLD_WAKE_URL, "https://api.sakala.dev/wake")],
+                HOLD_WAKE_URL,
+            ),
+            (vec![(HOLD_TIMEOUT_SECONDS, "0")], HOLD_TIMEOUT_SECONDS),
+            (vec![(HOLD_TIMEOUT_SECONDS, "61")], HOLD_TIMEOUT_SECONDS),
+            (vec![(HOLD_MAX_PER_PROJECT, "0")], HOLD_MAX_PER_PROJECT),
+            (vec![(HOLD_MAX_PER_PROJECT, "many")], HOLD_MAX_PER_PROJECT),
+            (vec![(HOLD_MAX_TOTAL, "10")], HOLD_MAX_TOTAL),
+            (vec![(HOLD_MAX_TOTAL, "2001")], HOLD_MAX_TOTAL),
+            (
+                vec![(HOLD_MAX_TOTAL, "18446744073709551615")],
+                HOLD_MAX_TOTAL,
+            ),
+            (vec![(HOLD_MAX_PER_PROJECT, "2001")], HOLD_MAX_PER_PROJECT),
+            (vec![(HOLD_SOCKET, "hold.sock")], HOLD_SOCKET),
+            (vec![(HOLD_SOCKET, "/run/{env.HOME}")], HOLD_SOCKET),
+        ] {
+            let mut pairs = pairs;
+            if expected != HOLD_ENABLED {
+                pairs.push((HOLD_ENABLED, "true"));
+            }
+            let error = from_values(&values(&pairs)).expect_err(expected);
+            assert!(error.to_string().contains(expected), "{pairs:?}: {error}");
+        }
     }
 
     #[test]

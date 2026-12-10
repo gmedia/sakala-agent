@@ -23,6 +23,15 @@ RestartSec=5s
 # /var/lib/sakala-edge, owned by sakala-edge and readable by Caddy.
 StateDirectory=sakala-edge
 StateDirectoryMode=0755
+# /run/sakala-edge, for the socket of the hold handler when
+# SAKALA_EDGE_HOLD_ENABLED=true. Caddy connects to it as its own user; the
+# socket is 0666 and this directory keeps anyone else from replacing it.
+# systemd removes it when the service stops, so Caddy sends held navigations
+# to the node instead.
+RuntimeDirectory=sakala-edge
+RuntimeDirectoryMode=0755
+# Each held navigation keeps one connection from Caddy open.
+LimitNOFILE=4096
 UMask=0022
 
 NoNewPrivileges=yes

@@ -16,7 +16,7 @@ use crate::{
     atomic_file::{self, FileMode},
     routing::{
         CaddyReloader, KnownRoutes, ROUTER_PORT, RouteIdentity, RouteManager, RouteSpec,
-        SleepingRouteSpec, site_addresses, sleeping_page,
+        SLEEPING_HEADER, SleepingRouteSpec, site_addresses, sleeping_page,
     },
 };
 use sakala_agent_core::ports::RuntimeStaleRoute;
@@ -71,6 +71,8 @@ const SET_COOKIE_HEADER: &str = "Set-Cookie";
 /// Written for Go's RE2 inside a double-quoted Caddyfile token, so it holds no
 /// `"`, and no `{`, which Caddy would read as a placeholder.
 const COOKIE_DOMAIN_ATTRIBUTE_PATTERN: &str = r"(?i);\s*domain\s*=[^;]*";
+/// Caddy's `header_down` prefix that deletes a response header.
+const DELETE_HEADER_PREFIX: &str = "-";
 
 /// What the first line of a route file says about its owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,6 +326,13 @@ fn serving_route(route: &RouteSpec) -> String {
     let _ = writeln!(
         content,
         "\t\theader_down {SET_COOKIE_HEADER} \"{COOKIE_DOMAIN_ATTRIBUTE_PATTERN}\" \"\""
+    );
+    // Only the Agent's own sleeping pages may carry the marker Sakala Edge
+    // holds navigations on. An app that sent it would have its visitors held
+    // for nothing and use hold slots every other project shares.
+    let _ = writeln!(
+        content,
+        "\t\theader_down {DELETE_HEADER_PREFIX}{SLEEPING_HEADER}"
     );
     content.push_str("\t}\n}\n");
     content
@@ -705,7 +714,8 @@ mod tests {
     }
 
     #[test]
-    fn one_replica_proxies_with_the_client_address_and_makes_cookies_host_only() {
+    fn one_replica_proxies_with_the_client_address_makes_cookies_host_only_and_drops_the_sleeping_marker()
+     {
         assert_eq!(
             serving_route(&route(&["app"])),
             "# Managed by sakala-agent for project ff66ed4a-6303-4be6-8ef4-63c28b112680 deployment 4f1f21ef-730d-42d5-a46d-d965353cb993.\n\
@@ -714,6 +724,7 @@ mod tests {
              \t\theader_up X-Forwarded-For {client_ip}\n\
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
+             \t\theader_down -Sakala-Sleeping\n\
              \t}\n\
              }\n"
         );
@@ -741,6 +752,7 @@ mod tests {
              \t\theader_up X-Forwarded-For {client_ip}\n\
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
+             \t\theader_down -Sakala-Sleeping\n\
              \t}\n\
              }\n"
         );

@@ -21,8 +21,8 @@ use sakala_agent_runtime::{
     DockerRuntimeConfig, DockerRuntimeExecutor, TokioProcessRunner,
     routing::{
         CaddyFileRouteManager, DockerExecCaddyMetrics, DockerExecCaddyReloader, RouteIdentity,
-        RouteManager, RouteSpec, SleepingRoutePage, SleepingRouteSpec, check_public_console_url,
-        wake_url,
+        RouteManager, RouteSpec, SLEEPING_HEADER, SLEEPING_UNAVAILABLE, SLEEPING_WAKING,
+        SleepingRoutePage, SleepingRouteSpec, check_public_console_url, wake_url,
     },
 };
 use tempfile::TempDir;
@@ -248,11 +248,14 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     println!("--- response\n{response}");
     let (head, body) = response.split_once("\r\n\r\n").expect("headers and body");
     assert!(head.starts_with("HTTP/1.0 503"), "{head}");
+    // The marker Sakala Edge holds a page navigation on, as Caddy sends it.
+    let waking_marker = format!("{SLEEPING_HEADER}: {SLEEPING_WAKING}");
     for header in [
         "Retry-After: 5",
         "Cache-Control: no-store",
         "Content-Type: text/html; charset=utf-8",
         "X-Robots-Tag: noindex",
+        waking_marker.as_str(),
     ] {
         assert!(
             head.lines().any(|line| line == header),
@@ -409,10 +412,13 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     println!("--- response\n{response}");
     let (head, body) = response.split_once("\r\n\r\n").expect("headers and body");
     assert!(head.starts_with("HTTP/1.0 503"), "{head}");
+    // Marked too, but as a page Edge never holds.
+    let unavailable_marker = format!("{SLEEPING_HEADER}: {SLEEPING_UNAVAILABLE}");
     for header in [
         "Cache-Control: no-store",
         "Content-Type: text/html; charset=utf-8",
         "X-Robots-Tag: noindex",
+        unavailable_marker.as_str(),
     ] {
         assert!(
             head.lines().any(|line| line == header),

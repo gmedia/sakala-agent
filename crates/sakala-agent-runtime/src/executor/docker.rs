@@ -81,6 +81,14 @@ use crate::{
 const IMAGES_RETAINED_EVENT: &str = "deployment.images.retained";
 /// `UpdateProjectDomains` changed the hosts the project's route serves.
 const CUSTOM_DOMAINS_UPDATED_EVENT: &str = "workload.domains.updated";
+/// `phase` of the operator log lines a wake writes, in order: the node
+/// admitted the project, one per container started, one replica answered,
+/// and the serving route replaced the sleeping page. Each line carries the
+/// milliseconds since the wake began, which is how a slow wake is taken apart.
+const WAKE_PHASE_ADMITTED: &str = "admitted";
+const WAKE_PHASE_STARTED: &str = "container_started";
+const WAKE_PHASE_READY: &str = "ready";
+const WAKE_PHASE_ROUTED: &str = "route_switched";
 /// Longest part of a refused custom domain quoted back in the error.
 const MAX_QUOTED_DOMAIN_CHARS: usize = 80;
 /// How long a job's outcome waits for the removal of its container. A
@@ -1580,15 +1588,40 @@ impl DockerRuntimeExecutor {
         swap: RouteSwap,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
-        let first = &workloads[0];
+        self.wait_until_routable(workloads, swap).await?;
+        self.write_serving_route(workloads, custom_domains, swap, reporter)
+            .await
+    }
+
+    /// The first half of [`Self::activate_workload`]: the router joins the
+    /// project network, and one replica answers, polled faster during a wake.
+    async fn wait_until_routable(
+        &self,
+        workloads: &[ManagedWorkload],
+        swap: RouteSwap,
+    ) -> Result<(), RuntimeError> {
         // A recreated router container has lost its project networks.
-        self.containers.attach_router(first.project_id).await?;
+        self.containers
+            .attach_router(workloads[0].project_id)
+            .await?;
         self.wait_until_any_ready(
             workloads,
             self.timeout_safety.max_start_timeout,
             swap.early_polling(),
         )
-        .await?;
+        .await
+    }
+
+    /// The second half of [`Self::activate_workload`]: the serving route to
+    /// every replica, validated by the router first unless `swap` is a wake.
+    async fn write_serving_route(
+        &self,
+        workloads: &[ManagedWorkload],
+        custom_domains: Vec<String>,
+        swap: RouteSwap,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        let first = &workloads[0];
         let route = RouteSpec {
             project_id: first.project_id,
             deployment_id: first.deployment_id,
@@ -2094,12 +2127,14 @@ impl DockerRuntimeExecutor {
         let custom_domains = self
             .custom_domains_for(request.project_id, &request.custom_domains)
             .await?;
+        let timer = WakeTimer::start(workload.project_id);
         // Same admission as a deployment: a full node refuses the wake, and the
         // sleeping page stays until there is room for every replica and worker.
         let admission = self.container_admission.lock().await;
         self.containers
             .ensure_capacity(workload.project_id, replica_count(workloads.len()))
             .await?;
+        timer.phase(WAKE_PHASE_ADMITTED, None);
         let mut started = Vec::new();
         for replica in &workloads {
             if replica.is_running() {
@@ -2110,6 +2145,7 @@ impl DockerRuntimeExecutor {
                 self.stop_failed_wake(&started).await;
                 return Err(error);
             }
+            timer.phase(WAKE_PHASE_STARTED, Some(&replica.name));
             started.push(replica.clone());
         }
         drop(admission);
@@ -2120,15 +2156,21 @@ impl DockerRuntimeExecutor {
                 ..replica.clone()
             })
             .collect::<Vec<_>>();
+        if let Err(error) = self.wait_until_routable(&woken, RouteSwap::Wake).await {
+            self.stop_failed_wake(&started).await;
+            return Err(error);
+        }
+        timer.phase(WAKE_PHASE_READY, None);
         // Writes the serving route over the sleeping one in one rename, and puts
         // the sleeping page back when the router refuses the new route.
         if let Err(error) = self
-            .activate_workload(&woken, custom_domains, RouteSwap::Wake, reporter.as_ref())
+            .write_serving_route(&woken, custom_domains, RouteSwap::Wake, reporter.as_ref())
             .await
         {
             self.stop_failed_wake(&started).await;
             return Err(error);
         }
+        timer.phase(WAKE_PHASE_ROUTED, None);
         emit_event(
             reporter.as_ref(),
             "workload.wake.completed",
@@ -3113,6 +3155,33 @@ impl RouteSwap {
             Self::Checked => None,
             Self::Wake => Some(WAKE_READINESS_POLLING),
         }
+    }
+}
+
+/// Times the phases of one wake for the operator log.
+struct WakeTimer {
+    project_id: Uuid,
+    started: Instant,
+}
+
+impl WakeTimer {
+    fn start(project_id: Uuid) -> Self {
+        Self {
+            project_id,
+            started: Instant::now(),
+        }
+    }
+
+    /// One `wake phase` line: the phase, the container it concerns if any,
+    /// and the milliseconds since [`Self::start`].
+    fn phase(&self, phase: &'static str, container: Option<&str>) {
+        tracing::info!(
+            project_id = %self.project_id,
+            phase,
+            container,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "wake phase"
+        );
     }
 }
 

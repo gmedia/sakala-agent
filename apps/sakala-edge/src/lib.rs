@@ -9,6 +9,7 @@
 pub mod caddy;
 pub mod config;
 pub mod files;
+pub mod hold;
 pub mod render;
 pub mod source;
 pub mod sync;
