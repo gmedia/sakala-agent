@@ -739,3 +739,139 @@ async fn a_route_file_the_agent_does_not_own_is_never_updated() {
         "portfolio.example:80 {\n}\n"
     );
 }
+
+/// Counts each kind of router check the route manager asks for.
+#[derive(Default)]
+struct CountingReloader {
+    validated: AtomicUsize,
+    reloaded_only: AtomicUsize,
+}
+
+#[async_trait]
+impl CaddyReloader for CountingReloader {
+    async fn validate_and_reload(
+        &self,
+        _reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.validated.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn reload(&self, _reporter: &dyn RuntimeReporter) -> Result<(), RuntimeError> {
+        self.reloaded_only.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn reload_after_rollback(&self) {}
+}
+
+#[tokio::test]
+async fn a_wake_reloads_without_validating_and_every_other_route_change_validates() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let project_id = Uuid::new_v4();
+    let reloader = Arc::new(CountingReloader::default());
+    let manager = CaddyFileRouteManager::new(temp.path().to_owned(), reloader.clone());
+    let spec = route(project_id);
+
+    manager
+        .activate_after_wake(&spec, &NoopReporter)
+        .await
+        .expect("wake route");
+    assert_eq!(reloader.reloaded_only.load(Ordering::Relaxed), 1);
+    assert_eq!(reloader.validated.load(Ordering::Relaxed), 0);
+    let woken = std::fs::read_to_string(temp.path().join(format!("{project_id}.Caddyfile")))
+        .expect("route");
+
+    manager
+        .activate(&spec, &NoopReporter)
+        .await
+        .expect("deploy route");
+    assert_eq!(reloader.validated.load(Ordering::Relaxed), 1);
+    assert_eq!(reloader.reloaded_only.load(Ordering::Relaxed), 1);
+    // Both write the same serving route.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join(format!("{project_id}.Caddyfile")))
+            .expect("route"),
+        woken
+    );
+}
+
+#[tokio::test]
+async fn a_refused_wake_reload_puts_the_previous_route_back() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let project_id = Uuid::new_v4();
+    let route_path = temp.path().join(format!("{project_id}.Caddyfile"));
+    std::fs::write(&route_path, "sleeping page\n").expect("previous route");
+    let reloader = Arc::new(FailingReloader::default());
+    let manager = CaddyFileRouteManager::new(temp.path().to_owned(), reloader.clone());
+
+    manager
+        .activate_after_wake(&route(project_id), &NoopReporter)
+        .await
+        .expect_err("refused");
+
+    assert_eq!(
+        std::fs::read_to_string(&route_path).expect("route"),
+        "sleeping page\n"
+    );
+    assert_eq!(reloader.rollback_reloads.load(Ordering::Relaxed), 1);
+}
+
+/// Records each command and answers with success.
+#[derive(Default)]
+struct RecordingRunner {
+    commands: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl ProcessRunner for RecordingRunner {
+    async fn run(
+        &self,
+        spec: &CommandSpec,
+        _sink: &dyn ProcessOutputSink,
+    ) -> Result<ProcessOutput, RuntimeError> {
+        self.commands.lock().expect("commands").push(
+            spec.args
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect(),
+        );
+        Ok(ProcessOutput {
+            success: true,
+            code: Some(0),
+            ..ProcessOutput::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_docker_reloader_skips_validate_only_when_asked_to_reload() {
+    let runner = Arc::new(RecordingRunner::default());
+    let reloader = DockerExecCaddyReloader::new(runner.clone(), "sakala-caddy".to_owned());
+    let action = |command: &Vec<String>| command[3].clone();
+
+    reloader
+        .validate_and_reload(&NoopReporter)
+        .await
+        .expect("validate and reload");
+    reloader.reload(&NoopReporter).await.expect("reload");
+
+    let commands = runner.commands.lock().expect("commands").clone();
+    assert_eq!(
+        commands.iter().map(action).collect::<Vec<_>>(),
+        ["validate", "reload", "reload"]
+    );
+    assert_eq!(
+        commands[2],
+        [
+            "exec",
+            "sakala-caddy",
+            "caddy",
+            "reload",
+            "--config",
+            "/etc/caddy/Caddyfile",
+            "--adapter",
+            "caddyfile"
+        ]
+    );
+}

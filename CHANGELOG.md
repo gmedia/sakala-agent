@@ -10,6 +10,10 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 - `WakeProject` mencatat log operator `wake phase` dengan `phase` (`admitted`, `container_started` per container, `ready`, `route_switched`) dan `elapsed_ms` sejak wake dimulai, untuk mengurai wake yang lambat.
 - Smoke test Caddy sungguhan `real_caddy_holds_a_navigation_until_the_node_wakes` (opt-in, `--ignored`) dan test `edge_hold_test` untuk handler tahan. Smoke test halaman tidur kini juga memastikan Caddy mengirim header `Sakala-Sleeping`.
 
+### Changed
+
+- Wake lebih cepat saat node sibuk atau aplikasi cepat naik. `WakeProject` boleh memakai slot cadangan scheduler (`SAKALA_RESERVED_WAKE_SLOTS`, default 1) saat semua slot `SAKALA_MAX_CONCURRENT_COMMANDS` terpakai, jadi wake tidak lagi antre di belakang build; wake tetap memegang lock project dan tetap melalui admission container. Selama wake, readiness dicek setiap 250 ms selama 15 detik pertama, lalu kembali ke interval biasa. Saat wake mengembalikan route serving di atas halaman tidur, router hanya menjalankan `caddy reload` tanpa `caddy validate` terpisah, karena `caddy reload` sendiri menolak konfigurasi yang tidak valid dan tetap menjalankan yang lama (dibuktikan di `caddy:2.11.3-alpine`); bila ditolak, halaman tidur dipulihkan. Deploy, restart, sleep, dan refresh tetap memvalidasi dulu. Konfigurasi baru: `SAKALA_RESERVED_WAKE_SLOTS`.
+
 ### Security
 
 - `serde_json` naik dari 1.0.154 ke 1.0.157 untuk menutup RUSTSEC-2026-0649 (`RawValue` yang di-deserialize dari map tidak divalidasi sebagai JSON) dan RUSTSEC-2026-0650 (parsing `Value` dari input tak tepercaya bisa menghabiskan stack). Hanya `Cargo.lock` yang berubah.

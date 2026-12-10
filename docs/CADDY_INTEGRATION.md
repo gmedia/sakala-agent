@@ -213,7 +213,7 @@ Domain, URL wake, dan URL Console dibatasi ke karakter yang tidak punya arti di 
 
 Route tidur ikut aturan kepemilikan yang sama dengan route biasa:
 
-- `WakeProject` menulis route biasa di atas route tidur, halaman mana pun yang terpasang, lewat rename atomik yang sama, lalu validate dan reload. Bila Caddy menolaknya, route tidur dipulihkan.
+- `WakeProject` menulis route biasa di atas route tidur, halaman mana pun yang terpasang, lewat rename atomik yang sama, lalu hanya menjalankan `caddy reload`, tanpa `caddy validate` terpisah, untuk menghemat satu `docker exec` saat pengunjung menunggu. `caddy reload` sendiri menolak konfigurasi yang tidak valid dan tetap menjalankan konfigurasi lama; ini dibuktikan di `caddy:2.11.3-alpine` untuk error adapt (directive tidak dikenal), module yang tidak ada, dan error provisioning (file sertifikat yang tidak ada), dengan exit code 1 dan konfigurasi lama tetap melayani. Bila Caddy menolaknya, route tidur dipulihkan. Perubahan route lain (deploy, restart, sleep, refresh) tetap validate lalu reload.
 - `StopProject` dan redeploy menghapus atau menimpa route tidur. Command untuk deployment lain tidak menyentuhnya.
 - Discovery route basi menganggap route tidur masih dipakai selama container deployment-nya masih ada dalam status apa pun, biasanya `exited`. Route tidur yang containernya sudah hilang dianggap basi. Route biasa tetap butuh container yang berjalan.
 
