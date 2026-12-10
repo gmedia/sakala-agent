@@ -188,6 +188,19 @@ const VISIT_GAP_SECONDS: u32 = 60;
 const RETRY_AFTER_SECONDS: u32 = 5;
 const MILLIS_PER_SECOND: u32 = 1_000;
 
+/// Response header that marks a sleeping page, so a proxy in front of the
+/// node can tell it from a 503 the app sent itself (Laravel's
+/// `artisan down --retry` also answers 503 with `Retry-After`). Sakala Edge
+/// holds a page navigation that gets [`SLEEPING_WAKING`] until the project
+/// is back. Its value is one of the two below, never anything the project
+/// chose.
+pub const SLEEPING_HEADER: &str = "Sakala-Sleeping";
+/// [`SLEEPING_HEADER`] on the waking page: the project wakes when asked.
+pub const SLEEPING_WAKING: &str = "waking";
+/// [`SLEEPING_HEADER`] on the unavailable page, for debugging only. A visit
+/// must not wake such a project, so nothing ever holds it.
+pub const SLEEPING_UNAVAILABLE: &str = "unavailable";
+
 /// How long a wake usually takes, as visitors and owners read it. The Console
 /// shows the same words for a sleeping project (`WAKE_ESTIMATE` in
 /// sakala-console), so both say the same thing. Every measured wake (see
@@ -464,9 +477,9 @@ fn unavailable_page(console_url: Option<&Url>) -> Page {
 }
 
 /// The Caddyfile site block of a sleeping route: HTTP 503,
-/// `Cache-Control: no-store`, `X-Robots-Tag: noindex`, the page's
-/// `Content-Security-Policy`, and the page. Only the waking page sends
-/// `Retry-After`.
+/// `Cache-Control: no-store`, `X-Robots-Tag: noindex`, [`SLEEPING_HEADER`]
+/// naming the page, the page's `Content-Security-Policy`, and the page. Only
+/// the waking page sends `Retry-After`.
 pub(crate) fn site_block(route: &SleepingRouteSpec) -> Result<String, RuntimeError> {
     if !std::iter::once(&route.domain)
         .chain(&route.custom_domains)
@@ -483,7 +496,7 @@ pub(crate) fn site_block(route: &SleepingRouteSpec) -> Result<String, RuntimeErr
                 .to_owned(),
         ));
     }
-    let (page, retry_after) = match &route.page {
+    let (page, retry_after, marker) = match &route.page {
         SleepingRoutePage::Waking { wake_url } => {
             if !page_safe(wake_url.as_str()) {
                 return Err(RuntimeError::InvalidCommand(
@@ -494,9 +507,14 @@ pub(crate) fn site_block(route: &SleepingRouteSpec) -> Result<String, RuntimeErr
             (
                 waking_page(wake_url, console_url),
                 format!("\t\tRetry-After \"{RETRY_AFTER_SECONDS}\"\n"),
+                SLEEPING_WAKING,
             )
         }
-        SleepingRoutePage::Unavailable => (unavailable_page(console_url), String::new()),
+        SleepingRoutePage::Unavailable => (
+            unavailable_page(console_url),
+            String::new(),
+            SLEEPING_UNAVAILABLE,
+        ),
     };
     let mut block = format!(
         "{addresses} {{\n\
@@ -505,6 +523,7 @@ pub(crate) fn site_block(route: &SleepingRouteSpec) -> Result<String, RuntimeErr
          \t\tCache-Control \"no-store\"\n\
          {retry_after}\
          \t\tX-Robots-Tag \"noindex\"\n\
+         \t\t{SLEEPING_HEADER} \"{marker}\"\n\
          \t\tContent-Security-Policy \"{policy}\"\n\
          \t}}\n\
          \trespond <<{HEREDOC_MARKER}\n",
@@ -697,6 +716,7 @@ mod tests {
                  \t\tCache-Control \"no-store\"\n\
                  \t\tRetry-After \"5\"\n\
                  \t\tX-Robots-Tag \"noindex\"\n\
+                 \t\tSakala-Sleeping \"waking\"\n\
                  \t\tContent-Security-Policy \"default-src 'none'; script-src 'sha256-"
             ),
             "{block}"
@@ -775,6 +795,7 @@ mod tests {
                  \t\tContent-Type \"text/html; charset=utf-8\"\n\
                  \t\tCache-Control \"no-store\"\n\
                  \t\tX-Robots-Tag \"noindex\"\n\
+                 \t\tSakala-Sleeping \"unavailable\"\n\
                  \t\tContent-Security-Policy \"default-src 'none'; style-src 'sha256-"
             ),
             "{block}"
