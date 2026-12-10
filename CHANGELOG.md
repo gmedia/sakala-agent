@@ -6,6 +6,7 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ### Security
 
+- `serde_json` naik dari 1.0.154 ke 1.0.157 untuk menutup RUSTSEC-2026-0649 (`RawValue` yang di-deserialize dari map tidak divalidasi sebagai JSON) dan RUSTSEC-2026-0650 (parsing `Value` dari input tak tepercaya bisa menghabiskan stack). Hanya `Cargo.lock` yang berubah.
 - Redaksi log kini menyamarkan seluruh credential di header `Authorization`, `Proxy-Authorization`, dan `X-Authorization`, apa pun skemanya. Sebelumnya hanya `Bearer` yang dikenali, sehingga `Authorization: Basic <credential>` terkirim sebagai `Authorization: [REDACTED] <credential>` dengan credential-nya tetap terbaca, begitu juga `Token` dan skema lain. Sekarang skemanya tetap terlihat dan credential-nya disamarkan (`Authorization: Basic [REDACTED]`), nilai tanpa skema disamarkan utuh, dan parameter `Digest` disamarkan sampai akhir nilai, termasuk di dalam JSON yang di-escape. Bentuk ini sama dengan yang disimpan sakala-api, dan nilai yang sudah `[REDACTED]` atau `<skema> [REDACTED]` dibiarkan, jadi redaksi dua kali tidak mengubah apa pun. Bentuk `Bearer` juga berubah: `Authorization: Bearer x` kini menjadi `Authorization: Bearer [REDACTED]` (sebelumnya `Authorization: [REDACTED]`), di header maupun di JSON.
 
 ### Fixed
