@@ -460,7 +460,10 @@ Daftar `error_code` dan pesannya ada di
 
 Command `RestartProject`, `WakeProject`, `RefreshRoute`, dan aksi `restore_route`
 memakai probe yang sama dengan deadline `SAKALA_START_TIMEOUT_SECONDS`, karena
-payload-nya tidak membawa deadline sendiri. `HealthCheck` juga memakai probe yang
+payload-nya tidak membawa deadline sendiri. Selama `WakeProject`, saat pengunjung
+menunggu, probe berjalan setiap 250 ms selama 15 detik pertama, lalu kembali ke
+interval biasa (1 detik). Wake yang tercatat di production selesai dalam 3 sampai 11
+detik, jadi sebagian besar wake selesai di jendela cepat itu. `HealthCheck` juga memakai probe yang
 sama, tetapi hanya menunggu 10 detik, karena ia bertanya tentang keadaan sekarang,
 dan melaporkan hasilnya pada field `ready`, `reason`, dan `error_code`.
 

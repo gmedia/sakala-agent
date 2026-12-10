@@ -29,6 +29,31 @@ pub struct ReadinessRequest {
     /// The domain visitors use. When set, an answer of 400 or 403 is checked once
     /// more with this `Host`, so a framework that refuses it fails readiness.
     pub host: Option<String>,
+    /// A faster pace for the start of the wait, when someone is waiting on it.
+    /// `None` keeps the checker's own interval throughout.
+    pub early_polling: Option<EarlyPolling>,
+}
+
+/// Checks every `interval` for the first `window` after
+/// [`ReadinessRequest::started_at`], then at the checker's own interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EarlyPolling {
+    pub interval: Duration,
+    pub window: Duration,
+}
+
+impl ReadinessRequest {
+    /// The pause before the next check at `now`: the early pace inside its
+    /// window, never slower than `default`, and `default` after it.
+    #[must_use]
+    pub fn poll_interval(&self, default: Duration, now: Instant) -> Duration {
+        match self.early_polling {
+            Some(early) if now.saturating_duration_since(self.started_at) < early.window => {
+                early.interval.min(default)
+            }
+            _ => default,
+        }
+    }
 }
 
 /// What must hold for a worker to count as started: it keeps running,
@@ -52,4 +77,51 @@ pub trait HealthChecker: Send + Sync {
     /// [`RuntimeError::WorkerStartFailed`] as soon as the container exits or
     /// Docker restarts it, whatever its exit code.
     async fn wait_until_stable(&self, request: &StabilityRequest) -> Result<(), RuntimeError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USUAL: Duration = Duration::from_secs(1);
+    const EARLY: EarlyPolling = EarlyPolling {
+        interval: Duration::from_millis(250),
+        window: Duration::from_secs(15),
+    };
+
+    fn request(early_polling: Option<EarlyPolling>, started_at: Instant) -> ReadinessRequest {
+        ReadinessRequest {
+            container: "app".to_owned(),
+            port: 3000,
+            started_at,
+            timeout: Duration::from_secs(60),
+            expected_restarts: None,
+            operation: "test",
+            host: None,
+            early_polling,
+        }
+    }
+
+    #[test]
+    fn early_polling_is_faster_inside_its_window_and_usual_after_it() {
+        let started = Instant::now();
+        let request = request(Some(EARLY), started);
+
+        assert_eq!(request.poll_interval(USUAL, started), EARLY.interval);
+        assert_eq!(
+            request.poll_interval(USUAL, started + Duration::from_millis(14_999)),
+            EARLY.interval
+        );
+        assert_eq!(request.poll_interval(USUAL, started + EARLY.window), USUAL);
+        // Never slower than the checker's own interval.
+        let quick = Duration::from_millis(100);
+        assert_eq!(request.poll_interval(quick, started), quick);
+    }
+
+    #[test]
+    fn without_early_polling_the_usual_interval_holds_throughout() {
+        let started = Instant::now();
+        let request = request(None, started);
+        assert_eq!(request.poll_interval(USUAL, started), USUAL);
+    }
 }

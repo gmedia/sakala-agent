@@ -131,13 +131,17 @@ portfolio.sakala.app:80 {
 		header_up X-Forwarded-For {client_ip}
 		header_up X-Real-IP {client_ip}
 		header_down Set-Cookie "(?i);\s*domain\s*=[^;]*" ""
+		header_down -Sakala-Sleeping
 	}
 }
 ```
 
 Deployment satu replika mendapat `reverse_proxy <container>:<port>` dengan blok yang
-hanya berisi dua baris `header_up` dan satu baris `header_down`. Ketiganya ada di setiap
-route project. Baris `header_up` memberi aplikasi tepat satu alamat klien; lihat
+hanya berisi dua baris `header_up` dan dua baris `header_down`. Keempatnya ada di setiap
+route project. Baris `header_down -Sakala-Sleeping` membuang penanda halaman tidur dari
+respons aplikasi, supaya hanya halaman tidur milik Agent yang membawanya dan aplikasi
+tidak bisa membuat pengunjungnya ditahan Sakala Edge (lihat
+[Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun)). Baris `header_up` memberi aplikasi tepat satu alamat klien; lihat
 [Alamat klien dan header forwarded](#alamat-klien-dan-header-forwarded). Baris
 `header_down` membuat cookie dari aplikasi menjadi host-only; alasannya ada di
 [Cookie host-only](RUNTIME_HARDENING.md#cookie-host-only-di-route-project). Opsi load
@@ -181,6 +185,8 @@ portfolio.sakala.app:80 {
 		Cache-Control "no-store"
 		Retry-After "5"
 		X-Robots-Tag "noindex"
+		Sakala-Sleeping "waking"
+		Content-Security-Policy "..."
 	}
 	respond <<SAKALA_SLEEPING_PAGE
 		<!doctype html>
@@ -189,7 +195,7 @@ portfolio.sakala.app:80 {
 }
 ```
 
-Isi halamannya dipilih lewat field `page` pada payload `SleepProject` (lihat [Sakala Agent API](AGENT_API.md#workload-lifecycle-commands)). Keduanya menjawab HTTP 503 dengan `Cache-Control: no-store`, `X-Robots-Tag: noindex`, dan `Content-Security-Policy`, dan keduanya memakai penanda `(sleeping)` yang sama. Keduanya berdiri sendiri: style, script, dan simbol Sakala ditulis inline, tidak ada font, gambar, atau file lain yang dimuat. CSP-nya `default-src 'none'` dan hanya mengizinkan blok `<style>` dan `<script>` halaman itu lewat hash SHA-256-nya, ditambah origin endpoint wake untuk `connect-src`, `form-action`, dan `frame-src` di halaman `waking`. Halaman tidak pernah menampilkan nama project, domain, atau teks lain yang ditulis pengguna.
+Isi halamannya dipilih lewat field `page` pada payload `SleepProject` (lihat [Sakala Agent API](AGENT_API.md#workload-lifecycle-commands)). Keduanya menjawab HTTP 503 dengan `Cache-Control: no-store`, `X-Robots-Tag: noindex`, dan `Content-Security-Policy`, dan keduanya memakai penanda `(sleeping)` yang sama. Keduanya juga mengirim header `Sakala-Sleeping` dengan nama halamannya, `waking` atau `unavailable`, supaya proxy di depan node bisa membedakan halaman tidur dari 503 yang dikirim aplikasi sendiri. Sakala Edge menahan navigasi halaman yang mendapat `waking` sampai project bangun (lihat [Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun)); `unavailable` hanya untuk debug dan tidak pernah ditahan. Nama header dan nilainya adalah konstanta `SLEEPING_HEADER`, `SLEEPING_WAKING`, dan `SLEEPING_UNAVAILABLE` di `sakala_agent_runtime::routing`, yang juga dipakai `sakala-edge`. Keduanya berdiri sendiri: style, script, dan simbol Sakala ditulis inline, tidak ada font, gambar, atau file lain yang dimuat. CSP-nya `default-src 'none'` dan hanya mengizinkan blok `<style>` dan `<script>` halaman itu lewat hash SHA-256-nya, ditambah origin endpoint wake untuk `connect-src`, `form-action`, dan `frame-src` di halaman `waking`. Halaman tidak pernah menampilkan nama project, domain, atau teks lain yang ditulis pengguna.
 
 Bila `SAKALA_PUBLIC_CONSOLE_URL` diisi, kedua halaman menautkan pemilik project ke Console ("Kalau ini proyekmu, ... di Console Sakala"). Tanpa itu kalimatnya tetap ada, tanpa tautan. Di bawah halaman ada simbol Sakala dan teks "Di-host di Sakala".
 
@@ -207,7 +213,7 @@ Domain, URL wake, dan URL Console dibatasi ke karakter yang tidak punya arti di 
 
 Route tidur ikut aturan kepemilikan yang sama dengan route biasa:
 
-- `WakeProject` menulis route biasa di atas route tidur, halaman mana pun yang terpasang, lewat rename atomik yang sama, lalu validate dan reload. Bila Caddy menolaknya, route tidur dipulihkan.
+- `WakeProject` menulis route biasa di atas route tidur, halaman mana pun yang terpasang, lewat rename atomik yang sama, lalu hanya menjalankan `caddy reload`, tanpa `caddy validate` terpisah, untuk menghemat satu `docker exec` saat pengunjung menunggu. `caddy reload` sendiri menolak konfigurasi yang tidak valid dan tetap menjalankan konfigurasi lama; ini dibuktikan di `caddy:2.11.3-alpine` untuk error adapt (directive tidak dikenal), module yang tidak ada, dan error provisioning (file sertifikat yang tidak ada), dengan exit code 1 dan konfigurasi lama tetap melayani. Bila Caddy menolaknya, route tidur dipulihkan. Perubahan route lain (deploy, restart, sleep, refresh) tetap validate lalu reload.
 - `StopProject` dan redeploy menghapus atau menimpa route tidur. Command untuk deployment lain tidak menyentuhnya.
 - Discovery route basi menganggap route tidur masih dipakai selama container deployment-nya masih ada dalam status apa pun, biasanya `exited`. Route tidur yang containernya sudah hilang dianggap basi. Route biasa tetap butuh container yang berjalan.
 

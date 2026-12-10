@@ -555,7 +555,10 @@ Agent tidak pernah menolak `SleepProject` karena payload-nya: nilai `page` yang 
 dikenal, `page: null`, atau payload yang bukan object dibaca sebagai `waking` dan
 dicatat sebagai peringatan di log operator, karena menolak sleep berarti project yang
 sepi tetap berjalan. Keduanya menjawab HTTP 503 dengan `Cache-Control: no-store` dan
-`X-Robots-Tag: noindex`; hanya `waking` yang mengirim `Retry-After: 5`. Keduanya
+`X-Robots-Tag: noindex`; hanya `waking` yang mengirim `Retry-After: 5`. Halaman
+`waking` mengirim `Sakala-Sleeping: waking` dan halaman `unavailable` mengirim
+`Sakala-Sleeping: unavailable`; Sakala Edge hanya menahan yang pertama (lihat
+[Sakala Edge](EDGE.md#menahan-navigasi-sampai-aplikasi-bangun)). Keduanya
 memakai penanda kepemilikan route `(sleeping)` yang sama, jadi `WakeProject`,
 `StopProject`, redeploy, dan cleanup route basi memperlakukannya sama. `WakeProject`
 tetap menulis route biasa di atas halaman `unavailable`; API yang memutuskan apakah

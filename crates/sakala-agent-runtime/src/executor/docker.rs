@@ -58,7 +58,9 @@ use crate::{
         StopGrace, UnfollowedWorkload, image_name, job_container_name, release_container_name,
         replicas::resolve_replicas,
     },
-    health::{DockerHealthChecker, HealthChecker, ReadinessRequest, StabilityRequest},
+    health::{
+        DockerHealthChecker, EarlyPolling, HealthChecker, ReadinessRequest, StabilityRequest,
+    },
     inspections::{ProjectInspector, RailpackProjectInspector},
     logs::{emit_event, emit_event_at},
     railpack::{RailpackSandbox, is_pinned_image},
@@ -79,6 +81,14 @@ use crate::{
 const IMAGES_RETAINED_EVENT: &str = "deployment.images.retained";
 /// `UpdateProjectDomains` changed the hosts the project's route serves.
 const CUSTOM_DOMAINS_UPDATED_EVENT: &str = "workload.domains.updated";
+/// `phase` of the operator log lines a wake writes, in order: the node
+/// admitted the project, one per container started, one replica answered,
+/// and the serving route replaced the sleeping page. Each line carries the
+/// milliseconds since the wake began, which is how a slow wake is taken apart.
+const WAKE_PHASE_ADMITTED: &str = "admitted";
+const WAKE_PHASE_STARTED: &str = "container_started";
+const WAKE_PHASE_READY: &str = "ready";
+const WAKE_PHASE_ROUTED: &str = "route_switched";
 /// Longest part of a refused custom domain quoted back in the error.
 const MAX_QUOTED_DOMAIN_CHARS: usize = 80;
 /// How long a job's outcome waits for the removal of its container. A
@@ -912,6 +922,7 @@ impl DockerRuntimeExecutor {
                         expected_restarts: Some(0),
                         operation: "deployment-start",
                         host: Some(payload.domain.clone()),
+                        early_polling: None,
                     })
                     .await
                 {
@@ -1534,6 +1545,7 @@ impl DockerRuntimeExecutor {
         &self,
         workload: &ManagedWorkload,
         timeout: std::time::Duration,
+        early_polling: Option<EarlyPolling>,
     ) -> ReadinessRequest {
         ReadinessRequest {
             container: workload.name.clone(),
@@ -1545,6 +1557,7 @@ impl DockerRuntimeExecutor {
             // The deployment already passed this check, and the image has not
             // changed since.
             host: None,
+            early_polling,
         }
     }
 
@@ -1671,29 +1684,58 @@ impl DockerRuntimeExecutor {
         &self,
         workloads: &[ManagedWorkload],
         custom_domains: Vec<String>,
+        swap: RouteSwap,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.wait_until_routable(workloads, swap).await?;
+        self.write_serving_route(workloads, custom_domains, swap, reporter)
+            .await
+    }
+
+    /// The first half of [`Self::activate_workload`]: the router joins the
+    /// project network, and one replica answers, polled faster during a wake.
+    async fn wait_until_routable(
+        &self,
+        workloads: &[ManagedWorkload],
+        swap: RouteSwap,
+    ) -> Result<(), RuntimeError> {
+        // A recreated router container has lost its project networks.
+        self.containers
+            .attach_router(workloads[0].project_id)
+            .await?;
+        self.wait_until_any_ready(
+            workloads,
+            self.timeout_safety.max_start_timeout,
+            swap.early_polling(),
+        )
+        .await
+    }
+
+    /// The second half of [`Self::activate_workload`]: the serving route to
+    /// every replica, validated by the router first unless `swap` is a wake.
+    async fn write_serving_route(
+        &self,
+        workloads: &[ManagedWorkload],
+        custom_domains: Vec<String>,
+        swap: RouteSwap,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
         let first = &workloads[0];
-        // A recreated router container has lost its project networks.
-        self.containers.attach_router(first.project_id).await?;
-        self.wait_until_any_ready(workloads, self.timeout_safety.max_start_timeout)
-            .await?;
-        self.routes
-            .activate(
-                &RouteSpec {
-                    project_id: first.project_id,
-                    deployment_id: first.deployment_id,
-                    domain: first.domain.clone(),
-                    custom_domains,
-                    upstreams: workloads
-                        .iter()
-                        .map(|workload| workload.name.clone())
-                        .collect(),
-                    port: first.port,
-                },
-                reporter,
-            )
-            .await
+        let route = RouteSpec {
+            project_id: first.project_id,
+            deployment_id: first.deployment_id,
+            domain: first.domain.clone(),
+            custom_domains,
+            upstreams: workloads
+                .iter()
+                .map(|workload| workload.name.clone())
+                .collect(),
+            port: first.port,
+        };
+        match swap {
+            RouteSwap::Checked => self.routes.activate(&route, reporter).await,
+            RouteSwap::Wake => self.routes.activate_after_wake(&route, reporter).await,
+        }
     }
 
     /// A requested list of custom domains, checked against the node's rules,
@@ -1796,14 +1838,15 @@ impl DockerRuntimeExecutor {
         &self,
         workloads: &[ManagedWorkload],
         timeout: std::time::Duration,
+        early_polling: Option<EarlyPolling>,
     ) -> Result<(), RuntimeError> {
         if let [workload] = workloads {
             return self
                 .health
-                .wait_until_ready(&self.workload_readiness(workload, timeout))
+                .wait_until_ready(&self.workload_readiness(workload, timeout, early_polling))
                 .await;
         }
-        let mut checks = self.spawn_readiness(workloads, timeout);
+        let mut checks = self.spawn_readiness(workloads, timeout, early_polling);
         let mut first_failure: Option<(usize, RuntimeError)> = None;
         while let Some(joined) = checks.join_next().await {
             let (index, result) = joined.map_err(readiness_task_failed)?;
@@ -1829,7 +1872,7 @@ impl DockerRuntimeExecutor {
         workloads: &[ManagedWorkload],
         timeout: std::time::Duration,
     ) -> Result<Vec<Result<(), RuntimeError>>, RuntimeError> {
-        let mut checks = self.spawn_readiness(workloads, timeout);
+        let mut checks = self.spawn_readiness(workloads, timeout, None);
         let mut results = (0..workloads.len()).map(|_| None).collect::<Vec<_>>();
         while let Some(joined) = checks.join_next().await {
             let (index, result) = joined.map_err(readiness_task_failed)?;
@@ -1847,12 +1890,13 @@ impl DockerRuntimeExecutor {
         &self,
         workloads: &[ManagedWorkload],
         timeout: std::time::Duration,
+        early_polling: Option<EarlyPolling>,
     ) -> JoinSet<(usize, Result<(), RuntimeError>)> {
         let mut checks = JoinSet::new();
         for (index, workload) in workloads.iter().enumerate() {
             let health = Arc::clone(&self.health);
             let running = workload.is_running();
-            let request = self.workload_readiness(workload, timeout);
+            let request = self.workload_readiness(workload, timeout, early_polling);
             checks.spawn(async move {
                 let result = if running {
                     health.wait_until_ready(&request).await
@@ -1912,8 +1956,13 @@ impl DockerRuntimeExecutor {
                 ..workload.clone()
             })
             .collect::<Vec<_>>();
-        self.activate_workload(&restarted, custom_domains, reporter.as_ref())
-            .await?;
+        self.activate_workload(
+            &restarted,
+            custom_domains,
+            RouteSwap::Checked,
+            reporter.as_ref(),
+        )
+        .await?;
         let workload = &web[0];
         emit_event(
             reporter.as_ref(),
@@ -2177,12 +2226,14 @@ impl DockerRuntimeExecutor {
         let custom_domains = self
             .custom_domains_for(request.project_id, &request.custom_domains)
             .await?;
+        let timer = WakeTimer::start(workload.project_id);
         // Same admission as a deployment: a full node refuses the wake, and the
         // sleeping page stays until there is room for every replica and worker.
         let admission = self.container_admission.lock().await;
         self.containers
             .ensure_capacity(workload.project_id, replica_count(workloads.len()))
             .await?;
+        timer.phase(WAKE_PHASE_ADMITTED, None);
         let mut started = Vec::new();
         for replica in &workloads {
             if replica.is_running() {
@@ -2193,6 +2244,7 @@ impl DockerRuntimeExecutor {
                 self.stop_failed_wake(&started).await;
                 return Err(error);
             }
+            timer.phase(WAKE_PHASE_STARTED, Some(&replica.name));
             started.push(replica.clone());
         }
         drop(admission);
@@ -2203,15 +2255,21 @@ impl DockerRuntimeExecutor {
                 ..replica.clone()
             })
             .collect::<Vec<_>>();
+        if let Err(error) = self.wait_until_routable(&woken, RouteSwap::Wake).await {
+            self.stop_failed_wake(&started).await;
+            return Err(error);
+        }
+        timer.phase(WAKE_PHASE_READY, None);
         // Writes the serving route over the sleeping one in one rename, and puts
         // the sleeping page back when the router refuses the new route.
         if let Err(error) = self
-            .activate_workload(&woken, custom_domains, reporter.as_ref())
+            .write_serving_route(&woken, custom_domains, RouteSwap::Wake, reporter.as_ref())
             .await
         {
             self.stop_failed_wake(&started).await;
             return Err(error);
         }
+        timer.phase(WAKE_PHASE_ROUTED, None);
         emit_event(
             reporter.as_ref(),
             "workload.wake.completed",
@@ -2271,8 +2329,13 @@ impl DockerRuntimeExecutor {
         let custom_domains = self
             .custom_domains_for(request.project_id, &request.custom_domains)
             .await?;
-        self.activate_workload(&workloads, custom_domains, reporter.as_ref())
-            .await?;
+        self.activate_workload(
+            &workloads,
+            custom_domains,
+            RouteSwap::Checked,
+            reporter.as_ref(),
+        )
+        .await?;
         Ok(CommandOutput::with_result(json!({ "status": "ready" })))
     }
 
@@ -2982,8 +3045,13 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
                     let custom_domains = self
                         .custom_domains_for(request.project_id, &RequestedCustomDomains::Absent)
                         .await?;
-                    self.activate_workload(&web, custom_domains, reporter.as_ref())
-                        .await?;
+                    self.activate_workload(
+                        &web,
+                        custom_domains,
+                        RouteSwap::Checked,
+                        reporter.as_ref(),
+                    )
+                    .await?;
                     actions_applied.push(json!({ "action": "restore_route" }));
                 }
             }
@@ -3181,6 +3249,62 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
 /// The status a container listed as stopped has once a command started it
 /// again; the listing is not read a second time.
 const RESTARTED_STATUS: &str = "Up";
+
+/// How readiness is waited for during a wake, while a visitor waits on it:
+/// four checks a second for the first 15 seconds, which covers most measured
+/// wakes (3 to 11 seconds in production), then the usual `health_interval`.
+const WAKE_READINESS_POLLING: EarlyPolling = EarlyPolling {
+    interval: std::time::Duration::from_millis(250),
+    window: std::time::Duration::from_secs(15),
+};
+
+/// How a serving route takes over from what the router serves now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteSwap {
+    /// Deploys, restarts, and restores: readiness at `health_interval`, and
+    /// the router validates the route before reloading.
+    Checked,
+    /// A wake puts the serving route back over the sleeping page while a
+    /// visitor waits: readiness at [`WAKE_READINESS_POLLING`], and the router
+    /// reloads without a separate validation.
+    Wake,
+}
+
+impl RouteSwap {
+    const fn early_polling(self) -> Option<EarlyPolling> {
+        match self {
+            Self::Checked => None,
+            Self::Wake => Some(WAKE_READINESS_POLLING),
+        }
+    }
+}
+
+/// Times the phases of one wake for the operator log.
+struct WakeTimer {
+    project_id: Uuid,
+    started: Instant,
+}
+
+impl WakeTimer {
+    fn start(project_id: Uuid) -> Self {
+        Self {
+            project_id,
+            started: Instant::now(),
+        }
+    }
+
+    /// One `wake phase` line: the phase, the container it concerns if any,
+    /// and the milliseconds since [`Self::start`].
+    fn phase(&self, phase: &'static str, container: Option<&str>) {
+        tracing::info!(
+            project_id = %self.project_id,
+            phase,
+            container,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "wake phase"
+        );
+    }
+}
 
 /// What a deployment has done so far, for the cleanup after it ends.
 #[derive(Clone, Copy)]

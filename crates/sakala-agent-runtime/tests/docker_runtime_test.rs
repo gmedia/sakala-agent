@@ -2435,6 +2435,93 @@ async fn wake_replaces_the_sleeping_page_with_the_serving_route() {
     let started = command_position(&runner, |args| args.first().is_some_and(|a| a == "start"))
         .expect("docker start");
     assert!(capacity < started);
+    // The serving route goes back with `caddy reload` alone: Caddy's reload
+    // refuses an invalid route and keeps the sleeping page, so a separate
+    // `caddy validate` would only add a `docker exec` while a visitor waits.
+    let reloaded =
+        command_position(&runner, |args| args.iter().any(|a| a == "reload")).expect("caddy reload");
+    assert!(started < reloaded);
+    assert_eq!(
+        command_position(&runner, |args| args.iter().any(|a| a == "validate")),
+        None
+    );
+}
+
+/// Refuses every `caddy reload`, as Caddy does for a route it cannot load;
+/// everything else goes to `FakeRunner`.
+struct ReloadRefusingRunner(FakeRunner);
+
+#[async_trait]
+impl ProcessRunner for ReloadRefusingRunner {
+    async fn run(
+        &self,
+        spec: &CommandSpec,
+        sink: &dyn ProcessOutputSink,
+    ) -> Result<ProcessOutput, RuntimeError> {
+        if spec.program == "docker" && spec.args.iter().any(|a| a == "reload") {
+            self.0
+                .commands
+                .lock()
+                .expect("command lock")
+                .push(spec.clone());
+            return Ok(ProcessOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "Error: loading new config: simulated".to_owned(),
+            });
+        }
+        self.0.run(spec, sink).await
+    }
+}
+
+#[tokio::test]
+async fn a_wake_whose_route_the_router_refuses_keeps_the_sleeping_page() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(ReloadRefusingRunner(
+        FakeRunner::new(true).with_docker_ps(EXITED_WORKLOAD),
+    ));
+    let config = runtime_config(&temp);
+    let sleeping = sleeping_route(PROJECT, DEPLOYMENT);
+    let route = write_route(&config, PROJECT, &sleeping);
+    let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
+
+    RuntimeExecutor::wake_project(
+        &executor,
+        lifecycle_request(),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect_err("a route the router refuses cannot wake the project");
+
+    assert_eq!(fs::read_to_string(&route).expect("route"), sleeping);
+    assert_eq!(stops_of(&runner.0), [["stop", "--time", "10", "sleeping"]]);
+    assert_eq!(
+        command_position(&runner.0, |args| args.iter().any(|a| a == "validate")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_deploy_still_validates_the_route_before_reloading() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(RUNNING_WORKLOAD));
+    let config = runtime_config(&temp);
+    let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
+
+    RuntimeExecutor::restart_project(
+        &executor,
+        lifecycle_request(),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("restart writes the serving route");
+
+    let validated = command_position(&runner, |args| args.iter().any(|a| a == "validate"))
+        .expect("caddy validate");
+    let reloaded =
+        command_position(&runner, |args| args.iter().any(|a| a == "reload")).expect("caddy reload");
+    assert!(validated < reloaded);
 }
 
 fn sleep_request(page: SleepingPage) -> WorkloadLifecycleRequest {
@@ -9161,7 +9248,7 @@ fn replica_rows(count: u32, status: &str) -> String {
 
 /// The lines every serving route carries: the client address the router
 /// resolved, as the only forwarded address, and host-only upstream cookies.
-const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n";
+const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\t\theader_down -Sakala-Sleeping\n";
 
 fn balanced_route(upstreams: &[String]) -> String {
     let upstreams = upstreams

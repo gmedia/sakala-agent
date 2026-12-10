@@ -18,6 +18,7 @@ use sakala_agent_runtime::{
 use sakala_edge::{
     caddy::CaddyControl,
     files::EdgeFiles,
+    hold::{HoldIndex, HoldRender},
     source::{
         APPLIED_REVISION_HEADER, NO_APPLIED_REVISION, ROUTES_PATH, RouteSource, STATUS_HEADER,
         STATUS_OK, USER_AGENT,
@@ -181,6 +182,73 @@ async fn synced(server: &MockServer, dir: &Path, caddy: &Arc<FakeCaddy>) -> Edge
         SyncOutcome::Applied
     );
     sync
+}
+
+#[tokio::test]
+async fn with_the_hold_the_routes_hold_navigations_and_the_served_hosts_are_published() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let caddy = Arc::new(FakeCaddy::default());
+    serve(
+        &server,
+        ResponseTemplate::new(200).set_body_json(two_routes("rev-1")),
+    )
+    .await;
+    let (index, served) = tokio::sync::watch::channel(HoldIndex::default());
+    let mut sync = edge(&server.uri(), dir.path(), &caddy).with_hold(
+        HoldRender {
+            socket: "/run/sakala-edge/hold.sock".into(),
+            timeout: Duration::from_secs(30),
+        },
+        index,
+    );
+
+    assert_eq!(
+        sync.sync_once().await.expect("first sync"),
+        SyncOutcome::Applied
+    );
+
+    let routes = read(dir.path().join("routes.caddy"));
+    for host in ["blog_sakala_app", "shop_sakala_app"] {
+        assert!(
+            routes.contains(&format!("handle @sakala_hold_{host} {{\n")),
+            "{routes}"
+        );
+        assert!(
+            routes.contains(&format!("handle @sakala_edge_{host} {{\n")),
+            "{routes}"
+        );
+    }
+    assert!(routes.contains("reverse_proxy unix//run/sakala-edge/hold.sock 10.0.47.201:8180 {"));
+    let index = served.borrow().clone();
+    assert_eq!(index.len(), 2);
+    let blog = index.get("blog.sakala.app").expect("published");
+    assert_eq!(blog.label.as_deref(), Some("blog"));
+    assert_eq!(blog.upstreams.len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_table_publishes_nothing_to_the_hold_handler() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let caddy = Arc::new(FakeCaddy::default());
+    caddy.fail(Some("validate"));
+    serve(
+        &server,
+        ResponseTemplate::new(200).set_body_json(two_routes("rev-1")),
+    )
+    .await;
+    let (index, served) = tokio::sync::watch::channel(HoldIndex::default());
+    let mut sync = edge(&server.uri(), dir.path(), &caddy).with_hold(
+        HoldRender {
+            socket: "/run/sakala-edge/hold.sock".into(),
+            timeout: Duration::from_secs(30),
+        },
+        index,
+    );
+
+    assert!(sync.sync_once().await.is_err());
+    assert!(served.borrow().is_empty());
 }
 
 #[tokio::test]

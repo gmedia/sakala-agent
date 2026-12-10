@@ -293,11 +293,18 @@ impl HealthChecker for DockerHealthChecker {
                 Err(error) => debug!(%error, "container state is not available yet"),
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 return Err(progress.verdict(request, &self.router_container));
             }
-            sleep(self.interval.max(MIN_POLL_INTERVAL).min(remaining)).await;
+            sleep(
+                request
+                    .poll_interval(self.interval, now)
+                    .max(MIN_POLL_INTERVAL)
+                    .min(remaining),
+            )
+            .await;
         }
     }
 
