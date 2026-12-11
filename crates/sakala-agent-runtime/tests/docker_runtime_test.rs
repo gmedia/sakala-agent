@@ -1768,6 +1768,7 @@ async fn restarted_log_follower_reports_under_the_original_deploy_command() {
             max_line_length: Some(1024),
             max_batch_lines: Some(20),
             max_total_bytes: Some(65536),
+            runtime_max_bytes_per_day: None,
         }
     );
     let follower_logs = follower_reporter.logs.lock().expect("log lock").clone();
@@ -3235,6 +3236,130 @@ async fn explicit_health_check_returns_structured_unready_state_for_stopped_work
             .as_str()
             .is_some_and(|reason| reason.contains("not running"))
     );
+}
+
+/// `log_bounds.runtime_max_bytes_per_day` of the daily guard tests, in bytes.
+const RUNTIME_DAILY_GUARD: u64 = 4_194_304;
+
+async fn deploy_with_log_bounds(
+    log_bounds: serde_json::Value,
+) -> (
+    Arc<FakeRunner>,
+    Arc<RecordingReporterFactory>,
+    Arc<RecordingReporter>,
+    DockerRuntimeExecutor,
+    TempDir,
+) {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_follow_lines(&["app listening on :3000"])
+            .with_follow_delay(Duration::from_secs(60)),
+    );
+    let factory = Arc::new(RecordingReporterFactory::default());
+    let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone())
+        .with_reporter_factory(factory.clone());
+    let mut command = deploy_command("auto");
+    command.payload["log_bounds"] = log_bounds;
+    let reporter = Arc::new(RecordingReporter::default());
+    RuntimeExecutor::deploy_project(
+        &executor,
+        DeployProjectRequest {
+            command_id: command.id,
+            project_id: command.project_id.expect("project id"),
+            deployment_id: command.deployment_id.expect("deployment id"),
+            payload: command.deploy_payload().expect("deployment payload"),
+            repository_credential: None,
+            cancellation: CancellationToken::new(),
+        },
+        reporter.clone(),
+    )
+    .await
+    .expect("deployment succeeds");
+    runner.wait_for_followers(1).await;
+    (runner, factory, reporter, executor, temp)
+}
+
+fn has_message(logs: &Mutex<Vec<DeploymentLog>>, message: &str) -> bool {
+    logs.lock()
+        .expect("log lock")
+        .iter()
+        .any(|log| log.message == message)
+}
+
+/// With a daily guard the follower reports through a reporter of its own
+/// under the same command, so its lines never use up the budget the build
+/// and release lines need, and the guard survives on the container's labels.
+#[tokio::test]
+async fn with_a_daily_guard_the_follower_reports_through_a_reporter_of_its_own() {
+    let (runner, factory, reporter, executor, _temp) = deploy_with_log_bounds(json!({
+        "max_total_bytes": 10_485_760,
+        "runtime_max_bytes_per_day": RUNTIME_DAILY_GUARD,
+    }))
+    .await;
+    tokio::time::timeout(FOLLOWER_START_TIMEOUT, async {
+        loop {
+            let reporters = factory.reporters.lock().expect("factory lock").clone();
+            if reporters.first().is_some_and(|(_, _, follower)| {
+                has_message(&follower.logs, "[runtime] app listening on :3000")
+            }) {
+                break;
+            }
+            drop(reporters);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the follower reports through its own reporter");
+
+    let reporters = factory.reporters.lock().expect("factory lock").clone();
+    assert_eq!(reporters.len(), 1, "one reporter per follower");
+    let (command_id, bounds, _) = &reporters[0];
+    assert_eq!(
+        command_id.to_string(),
+        "b3c8cb55-3bc8-4725-a004-e69d9917d40b"
+    );
+    assert_eq!(bounds.runtime_max_bytes_per_day, Some(RUNTIME_DAILY_GUARD));
+    assert!(
+        !has_message(&reporter.logs, "[runtime] app listening on :3000"),
+        "the deployment's reporter carries no follower line"
+    );
+    let label = format!("dev.sakala.log-runtime-max-bytes-per-day={RUNTIME_DAILY_GUARD}");
+    assert!(
+        workload_runs(&runner)
+            .iter()
+            .all(|run| run.contains(&label)),
+        "the guard is kept for followers attached later"
+    );
+    RuntimeExecutor::shutdown(&executor)
+        .await
+        .expect("follower stops");
+}
+
+/// From an API that keeps no runtime logs per day the follower shares the
+/// deployment's reporter and its lifetime budget, as before.
+#[tokio::test]
+async fn without_a_daily_guard_the_follower_shares_the_deployment_reporter() {
+    let (runner, factory, reporter, executor, _temp) =
+        deploy_with_log_bounds(json!({ "max_total_bytes": 10_485_760 })).await;
+    tokio::time::timeout(FOLLOWER_START_TIMEOUT, async {
+        while !has_message(&reporter.logs, "[runtime] app listening on :3000") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the follower reports through the deployment's reporter");
+
+    assert_eq!(factory.created.load(Ordering::SeqCst), 0);
+    assert!(
+        workload_runs(&runner).iter().all(|run| !run
+            .iter()
+            .any(|argument| argument.starts_with("dev.sakala.log-runtime-max-bytes-per-day"))),
+        "no guard label without the field"
+    );
+    RuntimeExecutor::shutdown(&executor)
+        .await
+        .expect("follower stops");
 }
 
 #[tokio::test]
