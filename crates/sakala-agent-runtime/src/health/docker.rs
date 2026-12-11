@@ -27,18 +27,18 @@ const NO_HEALTHCHECK: &str = "none";
 const EXIT_CODE_ATTRIBUTE: &str = "exitCode";
 /// Exit code of a SIGKILL, which is what the kernel OOM killer sends.
 const SIGKILL_EXIT_CODE: i32 = 137;
-const FIRST_SERVER_ERROR: u16 = 500;
+pub(super) const FIRST_SERVER_ERROR: u16 = 500;
 const BYTES_PER_MB: u64 = 1_048_576;
 /// Slowest network read one probe attempt tolerates before trying again.
-const MAX_PROBE_READ_SECONDS: u64 = 5;
+pub(super) const MAX_PROBE_READ_SECONDS: u64 = 5;
 /// Lets the request's own `timeout` end it before the process is killed.
-const PROBE_PROCESS_GRACE: Duration = Duration::from_secs(2);
+pub(super) const PROBE_PROCESS_GRACE: Duration = Duration::from_secs(2);
 /// Every attempt gets this long even at the deadline, so a zero window still
 /// performs one complete check.
 const MIN_ATTEMPT: Duration = Duration::from_secs(1);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// `Accept` of the readiness probe, as BusyBox `wget` sent it before.
-const PROBE_ACCEPT: &str = "*/*";
+pub(super) const PROBE_ACCEPT: &str = "*/*";
 const EXIT_HISTORY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Decides readiness from Docker's state and an HTTP probe of the app, sent
@@ -94,8 +94,11 @@ impl DockerHealthChecker {
             &self.router_container,
             &request.container,
             request.port,
-            &format!("{}:{}", request.container, request.port),
-            PROBE_ACCEPT,
+            &http_request::RequestHeaders {
+                host: &format!("{}:{}", request.container, request.port),
+                accept: PROBE_ACCEPT,
+                user_agent: http_request::READINESS_USER_AGENT,
+            },
             read_seconds,
         )
         .timeout(bound);
@@ -504,7 +507,7 @@ impl ExitHistory {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum ProbeOutcome {
+pub(super) enum ProbeOutcome {
     /// The app replied with this status. The first reply to `/` is all that
     /// matters: the goal is "the app answers", and a redirect is not followed.
     Answered(u16),
@@ -523,7 +526,7 @@ impl ProbeOutcome {
     /// may have been cut off at its size limit or its time limit after the
     /// status arrived. Otherwise the exit code of the request script decides.
     /// The app wrote stdout, so nothing from it may reach a message.
-    fn classify(output: &ProcessOutput) -> Self {
+    pub(super) fn classify(output: &ProcessOutput) -> Self {
         if let Some(status) = http_request::status(&output.stdout) {
             return Self::Answered(status);
         }

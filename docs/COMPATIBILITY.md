@@ -561,6 +561,27 @@ the lifetime budget until they are redeployed (design risk R1).
 Rolling the Agent back: an older Agent ignores the label and the field, and followers
 stop again after a wake or restart. Nothing on the node needs cleaning up.
 
+## Revision 4 additions for workload probes
+
+Still revision 4. The heartbeat field is new and only sent by a node that advertises
+`workload-probes`, which a node does only while `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`
+is above 0 (default 0). An API that does not know the field ignores it; the current API
+strips lists from stored heartbeat metadata, and the new API adds `probes` to that list.
+Deploying either side first is safe.
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `workload-probes` | Advertised by the `docker` runtime only while the probe interval is above 0. | Not advertised by `noop`, which runs no container. |
+| `metadata.workloads.probes` and `metadata.detail_counts.probes` | Sent only in the first heartbeat after a finished round, bound 200. | Items `{ project_id, deployment_id, checked_at, outcome: up \| down, status_code: 100..599 \| null, failure: http_5xx \| no_connection \| timeout \| unresolved \| null, duration_ms }`, every key always present; `failure` is `null` exactly when `outcome` is `up`. One item per running web deployment; inconclusive deployments are left out. Example in `examples/heartbeat/workload-probes.json`. See [Probe uptime](AGENT_API.md#probe-uptime). |
+| User-Agent `sakala-uptime` | Sent by the probe only. | The API hides log lines that contain it from runtime log search by default. Readiness and the host check keep `sakala-agent-readiness`. |
+
+New configuration: `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`, see
+[Configuration](CONFIGURATION.md).
+
+Rolling the Agent back: an older Agent sends no probes, and the API moves its projects
+to `not_monitored` once their last check is older than its stale threshold. Nothing on
+the node needs cleaning up.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.

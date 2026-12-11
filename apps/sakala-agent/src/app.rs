@@ -216,6 +216,20 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         Arc::clone(&scheduler_metrics),
         shutdown_rx.clone(),
     ));
+    let probe_rounds = config
+        .workload_probe_interval
+        .map(|_| Arc::new(sakala_agent_core::probes::ProbeRounds::default()));
+    let probe_task = config
+        .workload_probe_interval
+        .zip(probe_rounds.clone())
+        .map(|(interval, rounds)| {
+            tokio::spawn(sakala_agent_core::probes::worker::run(
+                Arc::clone(&runtime),
+                interval,
+                rounds,
+                shutdown_rx.clone(),
+            ))
+        });
     let heartbeat_task = tokio::spawn(heartbeat::worker::run(
         config.agent.clone(),
         client.clone(),
@@ -234,6 +248,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                     max_metric_items,
                 )
             }),
+            probes: probe_rounds,
             database: database.as_ref().map(|(admin, endpoint)| {
                 heartbeat::databases::DatabaseHeartbeat::new(Arc::clone(admin), endpoint.clone())
             }),
@@ -282,6 +297,11 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     network_task
         .await
         .context("project network worker task failed")?;
+    if let Some(probe_task) = probe_task {
+        probe_task
+            .await
+            .context("uptime probe worker task failed")?;
+    }
     runtime
         .shutdown()
         .await

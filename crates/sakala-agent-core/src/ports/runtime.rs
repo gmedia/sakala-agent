@@ -5,7 +5,7 @@ use sakala_agent_protocol::{
     CrashedWorkloadDetail, DeployProjectPayload, DeploymentEvent, DeploymentLog,
     DesiredWorkloadState, InspectProjectPayload, LogBounds, ReconcileWorkloadAction,
     RequestedCustomDomains, RunJobPayload, RuntimeCleanupTarget, SleepingPage, WorkloadMetrics,
-    WorkloadTraffic,
+    WorkloadProbe, WorkloadTraffic,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -534,6 +534,18 @@ pub trait RuntimeExecutor: Send + Sync {
     /// list out; it never sends part of a sample. A runtime that runs no
     /// containers has nothing to sample.
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeExecutionError> {
+        Ok(Vec::new())
+    }
+
+    /// One round of uptime probes: one result per running web deployment,
+    /// from `GET /` to each replica through the router, `up` when any replica
+    /// answers below 500. A deployment whose probe was inconclusive is left
+    /// out. The round ends within `round_deadline`. A runtime that runs no
+    /// containers has nothing to probe.
+    async fn probe_workloads(
+        &self,
+        _round_deadline: Duration,
+    ) -> Result<Vec<WorkloadProbe>, RuntimeExecutionError> {
         Ok(Vec::new())
     }
 

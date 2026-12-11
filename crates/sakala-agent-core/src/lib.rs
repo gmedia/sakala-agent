@@ -11,6 +11,7 @@ pub mod logs;
 pub mod networks;
 pub mod node_state;
 pub mod ports;
+pub mod probes;
 pub mod reporting;
 pub mod repositories;
 pub mod scheduler;

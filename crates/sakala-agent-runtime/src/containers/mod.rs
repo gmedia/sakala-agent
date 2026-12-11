@@ -150,6 +150,19 @@ impl OneOffExit {
     }
 }
 
+/// A running web replica the uptime probe checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeTarget {
+    pub project_id: Uuid,
+    pub deployment_id: Uuid,
+    pub container_id: String,
+    /// The container name, which the router resolves.
+    pub name: String,
+    pub port: u16,
+    /// When its current run started, `None` when Docker gave no usable time.
+    pub started_at: Option<time::OffsetDateTime>,
+}
+
 /// A running workload container without a log follower.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnfollowedWorkload {
@@ -265,6 +278,10 @@ pub trait ContainerEngine: Send + Sync {
 
     /// Running managed workloads with their domain label, in one listing.
     async fn routed_workloads(&self) -> Result<Vec<RoutedWorkload>, RuntimeError>;
+
+    /// The running web replicas of every deployment, for the uptime probe.
+    /// Workers and one-off containers are never listed.
+    async fn probe_targets(&self) -> Result<Vec<ProbeTarget>, RuntimeError>;
 
     /// Resolves the crash details of snapshot workloads Docker is restarting.
     async fn crashed_workloads(

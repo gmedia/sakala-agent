@@ -54,7 +54,9 @@ pub use deployments::{
 };
 pub use events::{DeploymentEvent, DeploymentEventLevel};
 pub use heartbeat::{
-    CrashedWorkloadDetail, HeartbeatPayload, WorkloadMetrics, WorkloadReplicas, WorkloadTraffic,
+    CrashedWorkloadDetail, HeartbeatPayload, MAX_HTTP_STATUS, MAX_WORKLOAD_PROBES, MIN_HTTP_STATUS,
+    WORKLOAD_PROBES_CAPABILITY, WorkloadMetrics, WorkloadProbe, WorkloadProbeFailure,
+    WorkloadProbeOutcome, WorkloadReplicas, WorkloadTraffic,
 };
 pub use inspections::{
     DatabaseEngine, DatabaseHint, DatabaseSignal, DatabaseSignalKind, EnvExample, EnvExampleEntry,
