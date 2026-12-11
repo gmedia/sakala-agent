@@ -4,6 +4,8 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-11
+
 ### Added
 
 - `sakala-edge` bisa menahan navigasi halaman ke project yang tidur sampai aplikasinya bangun, di belakang `SAKALA_EDGE_HOLD_ENABLED` yang mati secara default. Halaman tidur kini mengirim header `Sakala-Sleeping: waking` (halaman `unavailable` mengirim `Sakala-Sleeping: unavailable`, hanya untuk debug). Dengan fitur menyala, `routes.caddy` dan `custom-domains.caddy` mengirim `GET` dengan `Sec-Fetch-Mode: navigate` yang mendapat 503 berpenanda `waking` ke handler tahan di unix socket (`SAKALA_EDGE_HOLD_SOCKET`, default `/run/sakala-edge/hold.sock`). Handler membangunkan project lewat endpoint wake publik (`SAKALA_EDGE_HOLD_WAKE_URL` dengan `{label}`, tanpa kredensial, segera lalu setiap 15 detik), mengecek node setiap 500 ms dengan `HEAD`, lalu menjawab 204 saat tidak ada node yang menjawab `waking`, saat waktu habis (`SAKALA_EDGE_HOLD_TIMEOUT_SECONDS`, default 30), saat wake ditolak (409, atau 4xx lain seperti 404 dan 403 yang berarti wake URL tidak bisa dipakai), atau saat Edge berhenti. Caddy lalu mem-proxy request asli ke node sekali lagi, jadi pengunjung langsung mendapat aplikasinya, atau halaman tunggu seperti sebelumnya. Batas tahanan per project dan total (`SAKALA_EDGE_HOLD_MAX_PER_PROJECT` 50, `SAKALA_EDGE_HOLD_MAX_TOTAL` 500), cooldown 120 detik setelah waktu habis atau wake ditolak, dan satu baris log per tahanan dengan `outcome` dan `waited_ms`. Setiap route serving di router node kini membuang `Sakala-Sleeping` dari respons aplikasi (`header_down -Sakala-Sleeping`), jadi aplikasi tidak bisa memalsukan penanda itu dan memakai slot tahanan bersama. Route yang sudah ada mendapat baris ini setelah project dideploy, di-restart, dibangunkan, atau route-nya di-refresh. Node adalah upstream kedua proxy handler, jadi handler yang mati menghasilkan halaman tunggu, bukan 502. Dengan fitur mati, kedua file sama byte per byte seperti sebelumnya. Lihat [Sakala Edge](docs/EDGE.md#menahan-navigasi-sampai-aplikasi-bangun) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-holding-navigations-at-edge).
@@ -439,7 +441,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/gmedia/sakala-agent/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/gmedia/sakala-agent/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gmedia/sakala-agent/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/gmedia/sakala-agent/compare/v0.18.1...v0.18.2
