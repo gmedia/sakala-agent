@@ -16,7 +16,7 @@ use crate::{
     atomic_file::{self, FileMode},
     routing::{
         CaddyReloader, KnownRoutes, ROUTER_PORT, RouteIdentity, RouteManager, RouteSpec,
-        SleepingRouteSpec, site_addresses, sleeping_page,
+        SLEEPING_HEADER, SleepingRouteSpec, site_addresses, sleeping_page,
     },
 };
 use sakala_agent_core::ports::RuntimeStaleRoute;
@@ -71,6 +71,8 @@ const SET_COOKIE_HEADER: &str = "Set-Cookie";
 /// Written for Go's RE2 inside a double-quoted Caddyfile token, so it holds no
 /// `"`, and no `{`, which Caddy would read as a placeholder.
 const COOKIE_DOMAIN_ATTRIBUTE_PATTERN: &str = r"(?i);\s*domain\s*=[^;]*";
+/// Caddy's `header_down` prefix that deletes a response header.
+const DELETE_HEADER_PREFIX: &str = "-";
 
 /// What the first line of a route file says about its owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,9 +188,28 @@ impl CaddyFileRouteManager {
         custom_domains: &[String],
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
+        self.replace_route_with(
+            project_id,
+            content,
+            custom_domains,
+            RouterCheck::ValidateThenReload,
+            reporter,
+        )
+        .await
+    }
+
+    async fn replace_route_with(
+        &self,
+        project_id: Uuid,
+        content: String,
+        custom_domains: &[String],
+        check: RouterCheck,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
         let _mutation_guard = self.mutation_lock.lock().await;
         ensure_unclaimed(&self.sites_dir, project_id, custom_domains).await?;
-        self.write_and_reload(project_id, content, reporter).await
+        self.write_and_reload_with(project_id, content, check, reporter)
+            .await
     }
 
     async fn write_and_reload(
@@ -197,8 +218,28 @@ impl CaddyFileRouteManager {
         content: String,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
+        self.write_and_reload_with(
+            project_id,
+            content,
+            RouterCheck::ValidateThenReload,
+            reporter,
+        )
+        .await
+    }
+
+    async fn write_and_reload_with(
+        &self,
+        project_id: Uuid,
+        content: String,
+        check: RouterCheck,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
         let snapshot = write_route(&self.sites_dir, project_id, content).await?;
-        if let Err(error) = self.reloader.validate_and_reload(reporter).await {
+        let applied = match check {
+            RouterCheck::ValidateThenReload => self.reloader.validate_and_reload(reporter).await,
+            RouterCheck::ReloadOnly => self.reloader.reload(reporter).await,
+        };
+        if let Err(error) = applied {
             snapshot.restore().await?;
             self.reloader.reload_after_rollback().await;
             return Err(error);
@@ -239,6 +280,19 @@ async fn ensure_unclaimed(
     Ok(())
 }
 
+/// How the router takes a written route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouterCheck {
+    /// `caddy validate`, then `caddy reload`: every route change but a wake.
+    ValidateThenReload,
+    /// `caddy reload` alone. Caddy's reload refuses an invalid configuration
+    /// and keeps serving the running one, which is all the validation adds;
+    /// verified on `caddy:2.11.3-alpine` for an adapt error, an unknown module,
+    /// and a provisioning error. Used when a wake puts the serving route back,
+    /// to save one `docker exec` while a visitor waits.
+    ReloadOnly,
+}
+
 struct RouteSnapshot {
     path: PathBuf,
     previous: Option<Vec<u8>>,
@@ -272,6 +326,13 @@ fn serving_route(route: &RouteSpec) -> String {
     let _ = writeln!(
         content,
         "\t\theader_down {SET_COOKIE_HEADER} \"{COOKIE_DOMAIN_ATTRIBUTE_PATTERN}\" \"\""
+    );
+    // Only the Agent's own sleeping pages may carry the marker Sakala Edge
+    // holds navigations on. An app that sent it would have its visitors held
+    // for nothing and use hold slots every other project shares.
+    let _ = writeln!(
+        content,
+        "\t\theader_down {DELETE_HEADER_PREFIX}{SLEEPING_HEADER}"
     );
     content.push_str("\t}\n}\n");
     content
@@ -559,6 +620,21 @@ impl RouteManager for CaddyFileRouteManager {
         .await
     }
 
+    async fn activate_after_wake(
+        &self,
+        route: &RouteSpec,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        self.replace_route_with(
+            route.project_id,
+            serving_route(route),
+            &route.custom_domains,
+            RouterCheck::ReloadOnly,
+            reporter,
+        )
+        .await
+    }
+
     async fn activate_sleeping(
         &self,
         route: &SleepingRouteSpec,
@@ -638,7 +714,8 @@ mod tests {
     }
 
     #[test]
-    fn one_replica_proxies_with_the_client_address_and_makes_cookies_host_only() {
+    fn one_replica_proxies_with_the_client_address_makes_cookies_host_only_and_drops_the_sleeping_marker()
+     {
         assert_eq!(
             serving_route(&route(&["app"])),
             "# Managed by sakala-agent for project ff66ed4a-6303-4be6-8ef4-63c28b112680 deployment 4f1f21ef-730d-42d5-a46d-d965353cb993.\n\
@@ -647,6 +724,7 @@ mod tests {
              \t\theader_up X-Forwarded-For {client_ip}\n\
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
+             \t\theader_down -Sakala-Sleeping\n\
              \t}\n\
              }\n"
         );
@@ -674,6 +752,7 @@ mod tests {
              \t\theader_up X-Forwarded-For {client_ip}\n\
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
+             \t\theader_down -Sakala-Sleeping\n\
              \t}\n\
              }\n"
         );

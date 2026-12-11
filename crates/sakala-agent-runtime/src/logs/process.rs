@@ -42,6 +42,12 @@ pub(crate) async fn emit_event_at(
         .map_err(Into::into)
 }
 
+/// The `phase` of every line a workload container writes, so its lines reach
+/// the control plane as `[runtime] <line>`. The control plane tells runtime
+/// output apart from build and release output by that prefix, which makes it
+/// part of the contract (`docs/AGENT_API.md`): never change it.
+pub(crate) const RUNTIME_LOG_PHASE: &str = "runtime";
+
 pub struct ReporterOutputSink<'a> {
     reporter: &'a dyn RuntimeReporter,
     phase: &'a str,
@@ -160,6 +166,23 @@ mod tests {
         let lines = reporter.lines.lock().expect("lock").clone();
         assert_eq!(lines, ["[build] #5 0.1 downloading", "[build] #5 1.0 done"]);
         assert!(lines.iter().all(|line| !line.contains('\r')));
+    }
+
+    /// The control plane counts a line as runtime output when its message
+    /// starts with exactly `"[runtime] "`, with one space (sakala-api
+    /// `deployment_logs.runtime`).
+    #[tokio::test]
+    async fn runtime_lines_start_with_the_prefix_the_control_plane_matches() {
+        let reporter = RecordingReporter::default();
+        let sink = ReporterOutputSink::new(&reporter, RUNTIME_LOG_PHASE);
+
+        sink.line(ProcessStream::Stdout, "GET / 200")
+            .await
+            .expect("a runtime line is reportable");
+
+        let lines = reporter.lines.lock().expect("lock").clone();
+        assert_eq!(lines, ["[runtime] GET / 200"]);
+        assert!(lines[0].starts_with("[runtime] "));
     }
 
     #[tokio::test]

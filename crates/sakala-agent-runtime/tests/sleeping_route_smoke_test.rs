@@ -21,8 +21,8 @@ use sakala_agent_runtime::{
     DockerRuntimeConfig, DockerRuntimeExecutor, TokioProcessRunner,
     routing::{
         CaddyFileRouteManager, DockerExecCaddyMetrics, DockerExecCaddyReloader, RouteIdentity,
-        RouteManager, RouteSpec, SleepingRoutePage, SleepingRouteSpec, check_public_console_url,
-        wake_url,
+        RouteManager, RouteSpec, SLEEPING_HEADER, SLEEPING_UNAVAILABLE, SLEEPING_WAKING,
+        SleepingRoutePage, SleepingRouteSpec, check_public_console_url, wake_url,
     },
 };
 use tempfile::TempDir;
@@ -33,6 +33,11 @@ const ROUTER: &str = "sakala-smsleep-caddy";
 const APP: &str = "sakala-smsleep-app";
 const IMAGE: &str = "caddy:2.11.3-alpine";
 const DOMAIN: &str = "portfolio.run.sakala.localhost";
+/// A host an operator's own site file already serves on the router, so a
+/// route that also serves it is ambiguous and Caddy refuses the whole config.
+const TAKEN_HOST: &str = "taken.contoh-sakala.test";
+/// That operator's site file, which the Agent does not own.
+const OPERATOR_SITE: &str = "zz-operator.Caddyfile";
 
 /// What the runtime Caddyfile of a node looks like once idle sleep is enabled.
 const ROUTER_CADDYFILE: &str = "{
@@ -243,11 +248,14 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     println!("--- response\n{response}");
     let (head, body) = response.split_once("\r\n\r\n").expect("headers and body");
     assert!(head.starts_with("HTTP/1.0 503"), "{head}");
+    // The marker Sakala Edge holds a page navigation on, as Caddy sends it.
+    let waking_marker = format!("{SLEEPING_HEADER}: {SLEEPING_WAKING}");
     for header in [
         "Retry-After: 5",
         "Cache-Control: no-store",
         "Content-Type: text/html; charset=utf-8",
         "X-Robots-Tag: noindex",
+        waking_marker.as_str(),
     ] {
         assert!(
             head.lines().any(|line| line == header),
@@ -310,9 +318,10 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     let (_, visited) = traffic_of_project().await.flatten().expect("listed");
     assert!(visited > first_read, "{visited} after {first_read}");
 
-    // Wake writes the serving route over the sleeping one; Caddy accepts it.
+    // Wake writes the serving route over the sleeping one with `caddy reload`
+    // alone; Caddy accepts it.
     routes
-        .activate(
+        .activate_after_wake(
             &RouteSpec {
                 custom_domains: Vec::new(),
                 project_id,
@@ -332,6 +341,43 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
         .activate_sleeping(&route, &NoopReporter)
         .await
         .expect("sleeping route again");
+
+    // A wake route Caddy refuses. A wake runs `caddy reload` without a
+    // separate `caddy validate`, so the reload itself must turn it down: the
+    // router keeps serving the sleeping page and the route file goes back.
+    let route_file = sites.join(format!("{project_id}.Caddyfile"));
+    let sleeping_file = std::fs::read_to_string(&route_file).expect("sleeping route file");
+    std::fs::write(
+        sites.join(OPERATOR_SITE),
+        format!("{TAKEN_HOST}:80 {{\n\trespond \"operator site\" 200\n}}\n"),
+    )
+    .expect("operator site");
+    let refused = routes
+        .activate_after_wake(
+            &RouteSpec {
+                custom_domains: vec![TAKEN_HOST.to_owned()],
+                project_id,
+                deployment_id,
+                domain: DOMAIN.to_owned(),
+                upstreams: vec![APP.to_owned()],
+                port: 3000,
+            },
+            &NoopReporter,
+        )
+        .await;
+    println!("--- refused wake route: {refused:?}");
+    assert!(refused.is_err(), "Caddy took an ambiguous wake route");
+    let response = request(DOMAIN);
+    assert!(response.starts_with("HTTP/1.0 503"), "{response}");
+    assert!(
+        response.contains("<title>Aplikasi ini sedang dinyalakan</title>"),
+        "{response}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&route_file).expect("route file"),
+        sleeping_file
+    );
+    std::fs::remove_file(sites.join(OPERATOR_SITE)).expect("operator site removed");
     assert!(
         routes
             .deactivate(
@@ -366,10 +412,13 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     println!("--- response\n{response}");
     let (head, body) = response.split_once("\r\n\r\n").expect("headers and body");
     assert!(head.starts_with("HTTP/1.0 503"), "{head}");
+    // Marked too, but as a page Edge never holds.
+    let unavailable_marker = format!("{SLEEPING_HEADER}: {SLEEPING_UNAVAILABLE}");
     for header in [
         "Cache-Control: no-store",
         "Content-Type: text/html; charset=utf-8",
         "X-Robots-Tag: noindex",
+        unavailable_marker.as_str(),
     ] {
         assert!(
             head.lines().any(|line| line == header),
@@ -394,7 +443,8 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
     }
     assert!(!body.contains('\t'), "the heredoc indentation is stripped");
 
-    // Wake swaps the unavailable page for the serving route like any other.
+    // The serving route over the unavailable page through `activate`, which a
+    // restart or deploy uses: `caddy validate`, then `caddy reload`.
     routes
         .activate(
             &RouteSpec {

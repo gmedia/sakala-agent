@@ -3,6 +3,7 @@ use std::{collections::HashMap, env, fmt, path::PathBuf, str::FromStr, time::Dur
 use clap::Parser;
 use sakala_agent_core::{
     AgentConfig, CoreError, EDGE_ADDRESS_ENV, MAX_CONCURRENT_JOBS_ENV, REGION_ENV,
+    RESERVED_WAKE_SLOTS_ENV,
     heartbeat::{
         metrics::{
             DEFAULT_METRICS_INTERVAL, MAX_METRICS_INTERVAL, METRICS_INTERVAL_ENV,
@@ -18,8 +19,9 @@ use sakala_agent_core::{
 };
 use sakala_agent_protocol::{
     CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, IMAGE_REUSE_CAPABILITY, IMAGE_ROLLBACK_CAPABILITY,
-    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY, Region,
-    SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
+    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
+    RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
+    WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     DEFAULT_MAX_REPLICAS_PER_PROJECT, DEFAULT_RELEASE_COMMAND_TIMEOUT,
@@ -368,6 +370,9 @@ struct Cli {
     #[arg(long, env = MAX_CONCURRENT_JOBS_ENV)]
     max_concurrent_jobs: Option<String>,
 
+    #[arg(long, env = RESERVED_WAKE_SLOTS_ENV)]
+    reserved_wake_slots: Option<String>,
+
     #[arg(long, env = "SAKALA_MAX_CONCURRENT_BUILDS")]
     max_concurrent_builds: Option<String>,
 
@@ -580,6 +585,11 @@ pub fn load() -> Result<AppConfig, CoreError> {
         &mut values,
         MAX_CONCURRENT_JOBS_ENV,
         cli.max_concurrent_jobs,
+    );
+    insert(
+        &mut values,
+        RESERVED_WAKE_SLOTS_ENV,
+        cli.reserved_wake_slots,
     );
     insert(
         &mut values,
@@ -968,6 +978,10 @@ fn capabilities(runtime_driver: RuntimeDriver) -> Vec<String> {
             // `custom_domains` on route-writing commands, `UpdateProjectDomains`,
             // and traffic counted for custom hosts (ADR-024).
             CUSTOM_DOMAINS_CAPABILITY,
+            // `log_bounds.runtime_max_bytes_per_day`: a reporter of its own per
+            // log follower, under a guard per UTC day instead of the command's
+            // lifetime budget.
+            RUNTIME_LOG_WINDOW_CAPABILITY,
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1641,6 +1655,27 @@ mod tests {
     }
 
     #[test]
+    fn one_slot_is_reserved_for_wakes_by_default() {
+        let config = from_values(&HashMap::new()).expect("default app config should load");
+        assert_eq!(config.agent.reserved_wake_slots, 1);
+
+        let config = from_values(&HashMap::from([(
+            "SAKALA_RESERVED_WAKE_SLOTS".to_owned(),
+            "2".to_owned(),
+        )]))
+        .expect("custom value loads");
+        assert_eq!(config.agent.reserved_wake_slots, 2);
+        assert_eq!(config.agent.max_concurrent_commands, 4, "independent");
+
+        let error = from_values(&HashMap::from([(
+            "SAKALA_RESERVED_WAKE_SLOTS".to_owned(),
+            "0".to_owned(),
+        )]))
+        .expect_err("zero is refused");
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+    }
+
+    #[test]
     fn worker_and_job_settings_have_the_adr_starting_values() {
         let config = from_values(&HashMap::new()).expect("default app config should load");
         assert_eq!(config.agent.max_concurrent_jobs, 2);
@@ -1733,6 +1768,26 @@ mod tests {
                 .agent
                 .capabilities
                 .contains(&IMAGE_REUSE_CAPABILITY.to_owned())
+        );
+    }
+
+    #[test]
+    fn the_runtime_log_window_is_advertised_by_the_docker_runtime() {
+        let docker = HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), "docker".to_owned())]);
+        let docker = from_values(&docker).expect("Docker app config should load");
+        assert!(
+            docker
+                .agent
+                .capabilities
+                .contains(&RUNTIME_LOG_WINDOW_CAPABILITY.to_owned())
+        );
+        assert_eq!(RUNTIME_LOG_WINDOW_CAPABILITY, "runtime-log-window");
+        let noop = from_values(&HashMap::new()).expect("default app config should load");
+        assert!(
+            !noop
+                .agent
+                .capabilities
+                .contains(&RUNTIME_LOG_WINDOW_CAPABILITY.to_owned())
         );
     }
 

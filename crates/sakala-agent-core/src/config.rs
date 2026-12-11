@@ -17,6 +17,14 @@ pub const MAX_CONCURRENT_JOBS_ENV: &str = "SAKALA_MAX_CONCURRENT_JOBS";
 /// Default of [`MAX_CONCURRENT_JOBS_ENV`] (ADR-022).
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
 
+/// How many slots only `WakeProject` may use, once every slot of
+/// `SAKALA_MAX_CONCURRENT_COMMANDS` is taken, so a wake never waits behind
+/// builds.
+pub const RESERVED_WAKE_SLOTS_ENV: &str = "SAKALA_RESERVED_WAKE_SLOTS";
+
+/// Default of [`RESERVED_WAKE_SLOTS_ENV`].
+pub const DEFAULT_RESERVED_WAKE_SLOTS: usize = 1;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AgentMode {
     #[default]
@@ -60,6 +68,9 @@ pub struct AgentConfig {
     /// Slots of `RunJob`, apart from `max_concurrent_commands`, so a long job
     /// never holds back a deploy.
     pub max_concurrent_jobs: usize,
+    /// Slots only `WakeProject` may use, once `max_concurrent_commands` are
+    /// all taken.
+    pub reserved_wake_slots: usize,
     pub shutdown_grace_seconds: u64,
     pub runtime_network: String,
     pub capabilities: Vec<String>,
@@ -113,6 +124,11 @@ impl AgentConfig {
                 values,
                 MAX_CONCURRENT_JOBS_ENV,
                 DEFAULT_MAX_CONCURRENT_JOBS,
+            )?,
+            reserved_wake_slots: positive_usize(
+                values,
+                RESERVED_WAKE_SLOTS_ENV,
+                DEFAULT_RESERVED_WAKE_SLOTS,
             )?,
             shutdown_grace_seconds: positive_number(values, "SAKALA_SHUTDOWN_GRACE_SECONDS", 30)?,
             runtime_network: get(values, "SAKALA_RUNTIME_NETWORK", "sakala-runtime"),

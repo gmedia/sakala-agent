@@ -1463,3 +1463,165 @@ async fn client_errors_are_not_retried() {
         );
     }
 }
+
+/// `runtime_max_bytes_per_day`, in bytes, of the follower tests below.
+const FOLLOWER_DAILY_GUARD: u64 = 20;
+/// `max_total_bytes` of the same tests, below what one day may send.
+const COMMAND_LIFETIME_BUDGET: u64 = 10;
+
+fn follower_reporter(server: &MockServer, bounds: LogBounds) -> ApiRuntimeReporter {
+    ApiRuntimeReporter::for_log_follower_with_policy(
+        client(server),
+        command_id(),
+        bounds,
+        LogDeliveryPolicy {
+            flush_interval: Duration::from_millis(50),
+            ..LogDeliveryPolicy::default()
+        },
+    )
+}
+
+fn log_at(message: &str, recorded_at: OffsetDateTime) -> DeploymentLog {
+    DeploymentLog {
+        recorded_at,
+        ..log(message)
+    }
+}
+
+async fn sent_messages(server: &MockServer) -> Vec<String> {
+    log_requests(server)
+        .await
+        .iter()
+        .flat_map(log_messages)
+        .collect()
+}
+
+/// With `runtime_max_bytes_per_day` the follower of a running container has
+/// no lifetime budget: it sends up to the guard on each UTC day.
+#[tokio::test]
+async fn a_follower_with_a_daily_guard_has_no_lifetime_budget_and_starts_again_each_utc_day() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(AcceptWholeBatch)
+        .mount(&server)
+        .await;
+    let follower = follower_reporter(
+        &server,
+        LogBounds {
+            max_total_bytes: Some(COMMAND_LIFETIME_BUDGET),
+            runtime_max_bytes_per_day: Some(FOLLOWER_DAILY_GUARD),
+            ..LogBounds::default()
+        },
+    );
+    let today = OffsetDateTime::now_utc();
+    let yesterday = today - time::Duration::days(1);
+
+    for message in ["aaaaaaaaaa", "bbbbbbbbbb", "dropped yesterday"] {
+        follower
+            .log(log_at(message, yesterday))
+            .await
+            .expect("a line past the guard is dropped quietly");
+    }
+    follower
+        .log(log_at("cccccccccc", today))
+        .await
+        .expect("a new UTC day has a guard of its own");
+    follower.flush().await.expect("every kept line delivered");
+
+    assert_eq!(
+        sent_messages(&server).await,
+        ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]
+    );
+}
+
+/// A worker's follower gets the same kind of budget as the web one.
+#[tokio::test]
+async fn a_worker_follower_keeps_the_daily_guard() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(AcceptWholeBatch)
+        .mount(&server)
+        .await;
+    let follower = follower_reporter(
+        &server,
+        LogBounds {
+            max_total_bytes: Some(COMMAND_LIFETIME_BUDGET),
+            runtime_max_bytes_per_day: Some(FOLLOWER_DAILY_GUARD),
+            ..LogBounds::default()
+        },
+    );
+    let worker = follower
+        .for_process("queue")
+        .expect("an API reporter makes one per process");
+
+    for message in ["aaaaaaaaaa", "bbbbbbbbbb", "dropped today"] {
+        worker
+            .log(log(message))
+            .await
+            .expect("a line past the guard is dropped quietly");
+    }
+    worker.flush().await.expect("every kept line delivered");
+
+    assert_eq!(sent_messages(&server).await, ["aaaaaaaaaa", "bbbbbbbbbb"]);
+}
+
+/// Without the field, as from an API that keeps no runtime logs per day, a
+/// follower keeps the command's lifetime budget, as before.
+#[tokio::test]
+async fn a_follower_without_a_daily_guard_keeps_the_lifetime_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(AcceptWholeBatch)
+        .mount(&server)
+        .await;
+    let follower = follower_reporter(
+        &server,
+        LogBounds {
+            max_total_bytes: Some(COMMAND_LIFETIME_BUDGET),
+            ..LogBounds::default()
+        },
+    );
+
+    for message in ["aaaaaaaaaa", "over the lifetime budget"] {
+        follower
+            .log(log(message))
+            .await
+            .expect("a line past the budget is dropped quietly");
+    }
+    follower.flush().await.expect("the kept line delivered");
+
+    assert_eq!(sent_messages(&server).await, ["aaaaaaaaaa"]);
+}
+
+/// The command's own reporter carries build and release lines, which keep
+/// `max_total_bytes` whatever the daily guard says.
+#[tokio::test]
+async fn build_and_release_lines_keep_the_lifetime_budget_under_a_daily_guard() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(logs_path()))
+        .respond_with(AcceptWholeBatch)
+        .mount(&server)
+        .await;
+    let deployment = reporter(
+        &server,
+        LogBounds {
+            max_total_bytes: Some(COMMAND_LIFETIME_BUDGET),
+            runtime_max_bytes_per_day: Some(FOLLOWER_DAILY_GUARD),
+            ..LogBounds::default()
+        },
+    );
+
+    for message in ["aaaaaaaaaa", "over the lifetime budget"] {
+        deployment
+            .log(log(message))
+            .await
+            .expect("a line past the budget is dropped quietly");
+    }
+    deployment.flush().await.expect("the kept line delivered");
+
+    assert_eq!(sent_messages(&server).await, ["aaaaaaaaaa"]);
+}

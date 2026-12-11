@@ -18,8 +18,8 @@ pub mod scheduler;
 pub mod support;
 
 pub use config::{
-    AgentConfig, AgentMode, DEFAULT_MAX_CONCURRENT_JOBS, EDGE_ADDRESS_ENV, MAX_CONCURRENT_JOBS_ENV,
-    REGION_ENV,
+    AgentConfig, AgentMode, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_RESERVED_WAKE_SLOTS,
+    EDGE_ADDRESS_ENV, MAX_CONCURRENT_JOBS_ENV, REGION_ENV, RESERVED_WAKE_SLOTS_ENV,
 };
 pub use error::CoreError;
 pub use node_state::{NodeLifecycle, NodeLifecycleState};

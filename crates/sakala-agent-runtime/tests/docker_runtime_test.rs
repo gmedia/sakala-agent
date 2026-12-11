@@ -1768,6 +1768,7 @@ async fn restarted_log_follower_reports_under_the_original_deploy_command() {
             max_line_length: Some(1024),
             max_batch_lines: Some(20),
             max_total_bytes: Some(65536),
+            runtime_max_bytes_per_day: None,
         }
     );
     let follower_logs = follower_reporter.logs.lock().expect("log lock").clone();
@@ -2434,6 +2435,93 @@ async fn wake_replaces_the_sleeping_page_with_the_serving_route() {
     let started = command_position(&runner, |args| args.first().is_some_and(|a| a == "start"))
         .expect("docker start");
     assert!(capacity < started);
+    // The serving route goes back with `caddy reload` alone: Caddy's reload
+    // refuses an invalid route and keeps the sleeping page, so a separate
+    // `caddy validate` would only add a `docker exec` while a visitor waits.
+    let reloaded =
+        command_position(&runner, |args| args.iter().any(|a| a == "reload")).expect("caddy reload");
+    assert!(started < reloaded);
+    assert_eq!(
+        command_position(&runner, |args| args.iter().any(|a| a == "validate")),
+        None
+    );
+}
+
+/// Refuses every `caddy reload`, as Caddy does for a route it cannot load;
+/// everything else goes to `FakeRunner`.
+struct ReloadRefusingRunner(FakeRunner);
+
+#[async_trait]
+impl ProcessRunner for ReloadRefusingRunner {
+    async fn run(
+        &self,
+        spec: &CommandSpec,
+        sink: &dyn ProcessOutputSink,
+    ) -> Result<ProcessOutput, RuntimeError> {
+        if spec.program == "docker" && spec.args.iter().any(|a| a == "reload") {
+            self.0
+                .commands
+                .lock()
+                .expect("command lock")
+                .push(spec.clone());
+            return Ok(ProcessOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "Error: loading new config: simulated".to_owned(),
+            });
+        }
+        self.0.run(spec, sink).await
+    }
+}
+
+#[tokio::test]
+async fn a_wake_whose_route_the_router_refuses_keeps_the_sleeping_page() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(ReloadRefusingRunner(
+        FakeRunner::new(true).with_docker_ps(EXITED_WORKLOAD),
+    ));
+    let config = runtime_config(&temp);
+    let sleeping = sleeping_route(PROJECT, DEPLOYMENT);
+    let route = write_route(&config, PROJECT, &sleeping);
+    let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
+
+    RuntimeExecutor::wake_project(
+        &executor,
+        lifecycle_request(),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect_err("a route the router refuses cannot wake the project");
+
+    assert_eq!(fs::read_to_string(&route).expect("route"), sleeping);
+    assert_eq!(stops_of(&runner.0), [["stop", "--time", "10", "sleeping"]]);
+    assert_eq!(
+        command_position(&runner.0, |args| args.iter().any(|a| a == "validate")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_deploy_still_validates_the_route_before_reloading() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(FakeRunner::new(true).with_docker_ps(RUNNING_WORKLOAD));
+    let config = runtime_config(&temp);
+    let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
+
+    RuntimeExecutor::restart_project(
+        &executor,
+        lifecycle_request(),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("restart writes the serving route");
+
+    let validated = command_position(&runner, |args| args.iter().any(|a| a == "validate"))
+        .expect("caddy validate");
+    let reloaded =
+        command_position(&runner, |args| args.iter().any(|a| a == "reload")).expect("caddy reload");
+    assert!(validated < reloaded);
 }
 
 fn sleep_request(page: SleepingPage) -> WorkloadLifecycleRequest {
@@ -3148,6 +3236,130 @@ async fn explicit_health_check_returns_structured_unready_state_for_stopped_work
             .as_str()
             .is_some_and(|reason| reason.contains("not running"))
     );
+}
+
+/// `log_bounds.runtime_max_bytes_per_day` of the daily guard tests, in bytes.
+const RUNTIME_DAILY_GUARD: u64 = 4_194_304;
+
+async fn deploy_with_log_bounds(
+    log_bounds: serde_json::Value,
+) -> (
+    Arc<FakeRunner>,
+    Arc<RecordingReporterFactory>,
+    Arc<RecordingReporter>,
+    DockerRuntimeExecutor,
+    TempDir,
+) {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let runner = Arc::new(
+        FakeRunner::new(true)
+            .with_follow_lines(&["app listening on :3000"])
+            .with_follow_delay(Duration::from_secs(60)),
+    );
+    let factory = Arc::new(RecordingReporterFactory::default());
+    let executor = DockerRuntimeExecutor::with_runner(runtime_config(&temp), runner.clone())
+        .with_reporter_factory(factory.clone());
+    let mut command = deploy_command("auto");
+    command.payload["log_bounds"] = log_bounds;
+    let reporter = Arc::new(RecordingReporter::default());
+    RuntimeExecutor::deploy_project(
+        &executor,
+        DeployProjectRequest {
+            command_id: command.id,
+            project_id: command.project_id.expect("project id"),
+            deployment_id: command.deployment_id.expect("deployment id"),
+            payload: command.deploy_payload().expect("deployment payload"),
+            repository_credential: None,
+            cancellation: CancellationToken::new(),
+        },
+        reporter.clone(),
+    )
+    .await
+    .expect("deployment succeeds");
+    runner.wait_for_followers(1).await;
+    (runner, factory, reporter, executor, temp)
+}
+
+fn has_message(logs: &Mutex<Vec<DeploymentLog>>, message: &str) -> bool {
+    logs.lock()
+        .expect("log lock")
+        .iter()
+        .any(|log| log.message == message)
+}
+
+/// With a daily guard the follower reports through a reporter of its own
+/// under the same command, so its lines never use up the budget the build
+/// and release lines need, and the guard survives on the container's labels.
+#[tokio::test]
+async fn with_a_daily_guard_the_follower_reports_through_a_reporter_of_its_own() {
+    let (runner, factory, reporter, executor, _temp) = deploy_with_log_bounds(json!({
+        "max_total_bytes": 10_485_760,
+        "runtime_max_bytes_per_day": RUNTIME_DAILY_GUARD,
+    }))
+    .await;
+    tokio::time::timeout(FOLLOWER_START_TIMEOUT, async {
+        loop {
+            let reporters = factory.reporters.lock().expect("factory lock").clone();
+            if reporters.first().is_some_and(|(_, _, follower)| {
+                has_message(&follower.logs, "[runtime] app listening on :3000")
+            }) {
+                break;
+            }
+            drop(reporters);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the follower reports through its own reporter");
+
+    let reporters = factory.reporters.lock().expect("factory lock").clone();
+    assert_eq!(reporters.len(), 1, "one reporter per follower");
+    let (command_id, bounds, _) = &reporters[0];
+    assert_eq!(
+        command_id.to_string(),
+        "b3c8cb55-3bc8-4725-a004-e69d9917d40b"
+    );
+    assert_eq!(bounds.runtime_max_bytes_per_day, Some(RUNTIME_DAILY_GUARD));
+    assert!(
+        !has_message(&reporter.logs, "[runtime] app listening on :3000"),
+        "the deployment's reporter carries no follower line"
+    );
+    let label = format!("dev.sakala.log-runtime-max-bytes-per-day={RUNTIME_DAILY_GUARD}");
+    assert!(
+        workload_runs(&runner)
+            .iter()
+            .all(|run| run.contains(&label)),
+        "the guard is kept for followers attached later"
+    );
+    RuntimeExecutor::shutdown(&executor)
+        .await
+        .expect("follower stops");
+}
+
+/// From an API that keeps no runtime logs per day the follower shares the
+/// deployment's reporter and its lifetime budget, as before.
+#[tokio::test]
+async fn without_a_daily_guard_the_follower_shares_the_deployment_reporter() {
+    let (runner, factory, reporter, executor, _temp) =
+        deploy_with_log_bounds(json!({ "max_total_bytes": 10_485_760 })).await;
+    tokio::time::timeout(FOLLOWER_START_TIMEOUT, async {
+        while !has_message(&reporter.logs, "[runtime] app listening on :3000") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the follower reports through the deployment's reporter");
+
+    assert_eq!(factory.created.load(Ordering::SeqCst), 0);
+    assert!(
+        workload_runs(&runner).iter().all(|run| !run
+            .iter()
+            .any(|argument| argument.starts_with("dev.sakala.log-runtime-max-bytes-per-day"))),
+        "no guard label without the field"
+    );
+    RuntimeExecutor::shutdown(&executor)
+        .await
+        .expect("follower stops");
 }
 
 #[tokio::test]
@@ -9036,7 +9248,7 @@ fn replica_rows(count: u32, status: &str) -> String {
 
 /// The lines every serving route carries: the client address the router
 /// resolved, as the only forwarded address, and host-only upstream cookies.
-const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n";
+const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\t\theader_down -Sakala-Sleeping\n";
 
 fn balanced_route(upstreams: &[String]) -> String {
     let upstreams = upstreams

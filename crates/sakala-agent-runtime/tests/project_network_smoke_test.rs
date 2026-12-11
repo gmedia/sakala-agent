@@ -289,6 +289,7 @@ async fn projects_reach_only_the_router_and_leave_no_network_behind() {
                 expected_restarts: Some(0),
                 operation: "smoke",
                 host: None,
+                early_polling: None,
             })
             .await
             .expect("the router reaches the workload by name");

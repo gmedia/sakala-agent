@@ -121,9 +121,9 @@ Batasan yang disengaja:
 - **Deployment satu replika** tidak dipulihkan, karena container yang berhenti tidak
   bisa dibedakan dari project yang tidur. Perilakunya sama seperti sebelumnya:
   control plane yang memutuskan lewat heartbeat dan `ReconcileWorkload`.
-- **Log follower** replika yang dipulihkan tidak dipasang ulang, sama seperti
-  setelah `WakeProject`. Control plane bisa memintanya dengan aksi
-  `restart_log_follower` pada `ReconcileWorkload`.
+- **Log follower** replika yang dipulihkan dipasang ulang oleh putaran worker yang
+  sama, sesudah pemulihan, seperti container lain yang berjalan tanpa follower.
+  Lihat [Follower yang hilang](AGENT_API.md#follower-yang-hilang).
 
 Worker ini **tidak** melakukan restart otomatis, dan Agent tidak memutuskan
 recovery. Docker sendiri yang terus me-restart container yang crash sesuai policy.
@@ -131,9 +131,9 @@ Keputusan produk atas laporan itu berada di `sakala-api`.
 
 ## Runtime Log Lifecycle
 
-Setelah candidate sehat, route aktif, dan startup log terkirim, runtime memulai follower `docker logs --follow --tail 0`. Follower berjalan sebagai task milik `DockerContainerEngine`, sehingga bukan task yang terlepas dari lifecycle agent. Saat shutdown, seluruh task follower dibatalkan dan process group subprocess dihentikan sebelum binary keluar.
+Setelah candidate sehat, route aktif, dan startup log terkirim, runtime memulai follower `docker logs --follow --timestamps --tail 0`. Follower berjalan sebagai task milik `DockerContainerEngine`, sehingga bukan task yang terlepas dari lifecycle agent. Saat shutdown, seluruh task follower dibatalkan dan process group subprocess dihentikan sebelum binary keluar.
 
-Follower memakai reporter deployment yang sama dan seluruh baris tetap melewati redaction core. Kegagalan reporting menghentikan follower dengan warning operator; retry/cursor belum diterapkan sampai API memiliki kontrak resume yang eksplisit.
+Seluruh baris follower tetap melewati redaction core. Tanpa `log_bounds.runtime_max_bytes_per_day` follower deployment memakai reporter deployment yang sama; dengan field itu setiap follower mendapat reporter sendiri. Kegagalan reporting menghentikan reporter follower itu dengan warning operator. Follower yang berhenti karena container-nya berhenti dipasang lagi oleh worker kesehatan runtime, membaca tepat setelah baris terakhir yang sudah diteruskan (lihat [Follower yang hilang](AGENT_API.md#follower-yang-hilang)). Resume setelah restart Agent tetap `--tail 0`.
 
 ## Capacity Guard
 

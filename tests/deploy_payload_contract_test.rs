@@ -3,11 +3,11 @@ use sakala_agent_protocol::{
     DatabaseExtension, DeployProjectResult, FinalizationDeferredReason, HeartbeatPayload,
     MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
     ManagedBucketUsage, ManagedDatabaseSize, ManagedName, ManagedValkeyUsage, NodePlacement,
-    ObjectStorageMetadata, RequestedImageReuse, RequestedProcesses, RequestedReplicas,
-    SCHEDULED_JOBS_CAPABILITY, SleepingPage, VALKEY_NAME_PREFIX, ValkeyHostMetadata, ValkeyMode,
-    WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY, WorkloadMetrics, WorkloadProbe,
-    WorkloadProbeFailure, WorkloadProbeOutcome, WorkloadReplicas, WorkloadTraffic,
-    valkey_resource_name,
+    ObjectStorageMetadata, RUNTIME_LOG_WINDOW_CAPABILITY, RequestedImageReuse, RequestedProcesses,
+    RequestedReplicas, SCHEDULED_JOBS_CAPABILITY, SleepingPage, VALKEY_NAME_PREFIX,
+    ValkeyHostMetadata, ValkeyMode, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
+    WorkloadMetrics, WorkloadProbe, WorkloadProbeFailure, WorkloadProbeOutcome, WorkloadReplicas,
+    WorkloadTraffic, valkey_resource_name,
 };
 
 #[test]
@@ -26,6 +26,28 @@ fn api_deploy_project_fixture_deserializes_with_runtime_limits() {
     assert_eq!(payload.log_bounds.max_line_length, Some(4096));
     assert_eq!(payload.log_bounds.max_batch_lines, Some(500));
     assert_eq!(payload.log_bounds.max_total_bytes, Some(10_485_760));
+}
+
+/// `log_bounds.runtime_max_bytes_per_day` is additive: an API that keeps no
+/// runtime logs per day leaves it out, and the payload reads as before.
+#[test]
+fn the_runtime_log_window_is_an_optional_log_bound() {
+    let mut command: AgentCommand =
+        serde_json::from_str(include_str!("../examples/commands/deploy-project.json"))
+            .expect("API DeployProject fixture must deserialize");
+    let without = command.deploy_payload().expect("payload without the field");
+    assert_eq!(without.log_bounds.runtime_max_bytes_per_day, None);
+    assert!(
+        serde_json::to_value(without.log_bounds).expect("serialize")["runtime_max_bytes_per_day"]
+            .is_null(),
+        "an absent field is not written back"
+    );
+
+    command.payload["log_bounds"]["runtime_max_bytes_per_day"] = serde_json::json!(4_194_304);
+    let with = command.deploy_payload().expect("payload with the field");
+    assert_eq!(with.log_bounds.runtime_max_bytes_per_day, Some(4_194_304));
+    assert_eq!(with.log_bounds.max_total_bytes, Some(10_485_760));
+    assert_eq!(RUNTIME_LOG_WINDOW_CAPABILITY, "runtime-log-window");
 }
 
 #[test]

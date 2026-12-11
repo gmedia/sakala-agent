@@ -7,7 +7,7 @@ use sakala_agent_core::{
     heartbeat,
     ports::{
         DatabaseAdmin, ObjectStorageAdmin, RuntimeExecutor, RuntimePreflightReport,
-        RuntimeReconciliationReport, ValkeyAdmin,
+        RuntimeReconciliationReport, RuntimeReporterFactory, ValkeyAdmin,
     },
     reporting::ApiRuntimeReporterFactory,
     scheduler,
@@ -54,9 +54,20 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let max_metric_items =
         max_traffic_items.saturating_mul(config.docker_runtime.max_replicas_per_project as usize);
     let reconciliation = Arc::new(RwLock::new(RuntimeReconciliationReport::default()));
+    // Log followers report under the command that deployed their container,
+    // through reporters core makes, also after this process restarted.
+    let reporter_factory = client.clone().map(|client| {
+        Arc::new(ApiRuntimeReporterFactory::new(client)) as Arc<dyn RuntimeReporterFactory>
+    });
     let runtime: Arc<dyn RuntimeExecutor> = match config.runtime_driver {
         RuntimeDriver::Noop => Arc::new(NoopRuntimeExecutor),
-        RuntimeDriver::Docker => Arc::new(DockerRuntimeExecutor::new(config.docker_runtime)),
+        RuntimeDriver::Docker => {
+            let executor = DockerRuntimeExecutor::new(config.docker_runtime);
+            Arc::new(match &reporter_factory {
+                Some(factory) => executor.with_reporter_factory(Arc::clone(factory)),
+                None => executor,
+            })
+        }
     };
     let preflight = runtime
         .preflight()
@@ -124,10 +135,6 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
             );
         }
     }
-    let reporter_factory = client.clone().map(|client| {
-        Arc::new(ApiRuntimeReporterFactory::new(client))
-            as Arc<dyn sakala_agent_core::ports::RuntimeReporterFactory>
-    });
     let startup_reconciliation_at = time::OffsetDateTime::now_utc();
     match runtime.recover(reporter_factory).await {
         Ok(report) => {
