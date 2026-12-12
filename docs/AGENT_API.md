@@ -1256,7 +1256,7 @@ telemetry yang tidak dapat diketahui runtime dengan aman boleh bernilai `null`;
     "workload-probes"
   ],
   "metadata": {
-    "version": "0.22.0",
+    "version": "0.23.0",
     "protocol_version": 4,
     "runtime_driver": "docker",
     "lifecycle_state": "active",

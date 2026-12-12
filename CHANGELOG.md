@@ -4,6 +4,8 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-12
+
 ### Added
 
 - `sakala-edge` bisa menahan dan membangunkan project yang tidur untuk Googlebot dan bingbot yang terverifikasi, di belakang `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED` yang mati secara default dan hanya dibaca bersama `SAKALA_EDGE_HOLD_ENABLED=true` (desain `audit/DESIGN_SEO_SLEEP_2026-12-11.md`, bagian c). Dengan flag menyala, setiap route dan site custom domain yang punya node mendapat blok kedua setelah blok navigasi untuk `GET` dengan `User-Agent` yang menyebut `googlebot` atau `bingbot` sebagai kata utuh, untuk path apa pun termasuk `robots.txt`, karena 503 pada `robots.txt` menghentikan crawl Google selama 12 jam. Caddy mengirim `Sakala-Edge-Hold: crawler` dan `Sakala-Edge-Peer: {http.request.remote.host}` (peer TCP) ke handler lewat `header_up`, yang menimpa nilai kiriman klien, dan blok navigasi mengirim `Sakala-Edge-Hold: navigation`. Handler menahan request hanya kalau reverse DNS peer memberi nama di bawah `googlebot.com` (Googlebot) atau `search.msn.com` (bingbot), dicocokkan di batas label, dan forward lookup A atau AAAA nama itu kembali ke peer; `google.com` dan `googleusercontent.com` tidak diterima. Lookup memakai resolver host lewat `hickory-resolver`, tanpa file hosts, 2 detik per lookup, paling banyak 3 nama PTR. Request yang tidak lolos, termasuk saat lookup gagal, dilepas seketika tanpa wake (`crawler_unverified`). Paling banyak 5 tahanan crawler per project, dihitung di dalam batas 50 dan 500 yang sudah ada (`over_crawler_cap`); hasil verifikasi di-cache 6 jam bila positif dan 1 jam bila negatif, paling banyak 10.000 entri; paling banyak 16 verifikasi berjalan bersamaan, dan request di atas itu dilepas tanpa wake tanpa di-cache. Tahanan crawler memakai loop wake dan cooldown project yang sama, waktunya dihitung sejak request diterima, dan saat habis crawler mendapat halaman tunggu 503 dari node, tidak pernah 200. Baris log `hold released` kini memuat `kind`, dan untuk crawler juga `crawler`, `verified`, `verification`, dan `peer`, yang berisi alamat lengkap hanya untuk crawler terverifikasi dan jaringan `/24` atau `/48` untuk yang lain. Request yang sampai ke Edge lewat proxy lain, misalnya custom domain di belakang Cloudflare milik penyewa, tidak pernah lolos verifikasi; itu aman dan tercatat di dokumen. Dengan flag mati, kedua file sama byte per byte dengan fitur tahan sebelumnya. Lihat [Sakala Edge](docs/EDGE.md#crawler-mesin-pencari) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-holding-navigations-at-edge).
@@ -466,7 +468,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gmedia/sakala-agent/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/gmedia/sakala-agent/compare/v0.19.0...v0.20.0
