@@ -231,7 +231,7 @@ ke pembaca tar di thread blocking. Aturan pembacaannya ada di
 `<project>/<deployment>`, jadi router tidak pernah melihat situs setengah jadi di bawah
 nama deployment. Bila salinan berakhir dengan fallback atau dibatalkan, folder
 `.partial-<uuid>` dihapus, begitu juga folder `<project>` bila sesudahnya kosong. Hasilnya
-sama dengan fallback yang diputuskan sebelum menyalin: tidak ada folder baru yang
+sama dengan fallback yang diputuskan sebelum menyalin: folder yang dibuat salinan itu tidak
 tertinggal, dan folder deployment yang sedang disajikan tetap ada.
 
 `StopProject` dengan `remove_images: true`, yang dikirim API saat project dihapus,

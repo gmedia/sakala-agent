@@ -654,7 +654,7 @@ async fn remove_container(runner: &dyn ProcessRunner, name: &str) {
 
 /// Writes a site through `fill` into a partial folder of `project_dir`, then
 /// gives it the name `target`, so the router never sees half a site under
-/// that name. A fallback leaves nothing of the attempt behind: not the
+/// that name. A fallback while copying leaves nothing of the attempt behind: not the
 /// partial folder, and not `project_dir` when nothing else is in it, so the
 /// node looks as it does after a fallback decided before copying. A folder
 /// the router still serves keeps `project_dir` in place.
@@ -690,7 +690,16 @@ where
 {
     let io_failed = |error: std::io::Error| Fallback::copy_failed(error.to_string());
     create_directory(project_dir).await.map_err(io_failed)?;
-    create_directory(partial).await.map_err(io_failed)?;
+    match create_directory(partial).await {
+        Ok(()) => {}
+        // The cleanup of a cancelled attempt, still running in the
+        // background, removed the empty project folder in between.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_directory(project_dir).await.map_err(io_failed)?;
+            create_directory(partial).await.map_err(io_failed)?;
+        }
+        Err(error) => return Err(io_failed(error)),
+    }
     let extracted = match fill(partial.to_path_buf()).await? {
         Ok(extracted) => extracted,
         Err(ExtractError::Refused(reason)) => return Err(reason.into()),
