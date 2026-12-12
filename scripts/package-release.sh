@@ -9,6 +9,7 @@
 # The release workflow runs it on the release build, CI on the debug build.
 set -eu
 
+# Keep in step with `files:` of the publish step in .github/workflows/release.yml.
 binaries="sakala-agent sakala-edge"
 asset_suffix="-linux-x86_64"
 
