@@ -117,11 +117,19 @@ impl Crawler {
 
     /// Whether `name` is a host under [`Self::domain`]: at least one label
     /// before it, split at a dot, case and a final dot ignored. The domain
-    /// itself is not a crawler host.
+    /// itself is not a crawler host. Only letters, digits, `-`, `_`, and dots
+    /// are accepted, so a dot inside a label, which the resolver writes as
+    /// `\.`, can never pass for a label boundary.
     #[must_use]
     pub fn owns(self, name: &str) -> bool {
-        normalize(name)
-            .strip_suffix(self.domain())
+        let name = normalize(name);
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        name.strip_suffix(self.domain())
             .and_then(|host| host.strip_suffix('.'))
             .is_some_and(|host| !host.is_empty() && !host.ends_with('.'))
     }
@@ -608,6 +616,9 @@ pub(crate) mod tests {
             ("rate-limited-proxy-66-249-90-77.google.com", false),
             ("1.2.3.4.bc.googleusercontent.com", false),
             ("msnbot-157-55-39-1.search.msn.com", false),
+            // One label "x.googlebot" under com, as hickory writes it.
+            ("x\\.googlebot.com.", false),
+            ("crawl 1.googlebot.com", false),
         ] {
             assert_eq!(Crawler::Googlebot.owns(name), owned, "{name}");
         }
@@ -616,6 +627,8 @@ pub(crate) mod tests {
         assert!(!Crawler::Bingbot.owns("evil-search.msn.com.example"));
         assert!(!Crawler::Bingbot.owns("crawl-66-249-66-1.googlebot.com"));
         assert!(!Crawler::Bingbot.owns("x.notsearch.msn.com"));
+        // One label "x.search" under msn.com.
+        assert!(!Crawler::Bingbot.owns("a.x\\.search.msn.com."));
     }
 
     #[tokio::test]

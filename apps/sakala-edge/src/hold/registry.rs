@@ -358,13 +358,20 @@ impl<B: HoldBackend> Registry<B> {
             started,
             outcome: None,
         };
+        let deadline = started + self.inner.limits.timeout;
         let outcome = match target {
             None => Outcome::UnknownHost,
             Some(target) => {
                 let verified = match kind {
                     HoldKind::Navigation => true,
                     HoldKind::Crawler { crawler, peer } => {
-                        let verification = self.verify(crawler, peer).await;
+                        // A check that outlives the hold fails closed, so a
+                        // slow resolver never admits a hold that is already
+                        // over and starts a cooldown for nothing.
+                        let verification =
+                            tokio::time::timeout_at(deadline, self.verify(crawler, peer))
+                                .await
+                                .unwrap_or(Verification::LookupFailed);
                         log.verification = Some(verification);
                         verification.is_verified()
                     }
@@ -373,10 +380,7 @@ impl<B: HoldBackend> Registry<B> {
                     let crawler = matches!(kind, HoldKind::Crawler { .. });
                     match self.admit(host, target, crawler) {
                         Admission::Released(outcome) => outcome,
-                        Admission::Held(guard, phase) => {
-                            self.wait(guard, phase, started + self.inner.limits.timeout)
-                                .await
-                        }
+                        Admission::Held(guard, phase) => self.wait(guard, phase, deadline).await,
                     }
                 } else {
                     Outcome::CrawlerUnverified
@@ -799,6 +803,33 @@ mod tests {
             assert_eq!(outcome(handle).await, Outcome::Ready);
         }
         assert_eq!(registry.held(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verification_that_outlives_the_hold_fails_closed_without_a_cooldown() {
+        let registry = registry(
+            FakeBackend {
+                verify_delay: HoldLimits::default().timeout + Duration::from_secs(5),
+                ..crawler_backend()
+            },
+            HoldLimits::default(),
+        );
+        let started = Instant::now();
+
+        assert_eq!(
+            registry
+                .hold_as(HOST, Some(&target(1)), crawler(CRAWLER_PEER))
+                .await,
+            Outcome::CrawlerUnverified
+        );
+        assert_eq!(started.elapsed(), HoldLimits::default().timeout);
+        assert_eq!(registry.backend().wakes(), 0);
+        // No cooldown: a navigation is held right after.
+        let navigation = spawn_hold(&registry, 1);
+        settle().await;
+        assert_eq!(registry.held(), 1);
+        registry.backend().wake_up();
+        assert_eq!(outcome(navigation).await, Outcome::Ready);
     }
 
     #[tokio::test(start_paused = true)]

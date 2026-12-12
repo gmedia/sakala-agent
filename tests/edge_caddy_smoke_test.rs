@@ -1335,6 +1335,10 @@ const BING_NAME: &str = "msnbot-smoke.search.msn.com";
 const GOOGLEBOT_UA: &str =
     "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 const BINGBOT_UA: &str = "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)";
+/// A sleeping project that never wakes, for the navigation that names a
+/// crawler.
+const THIRD: &str = "third.sakala.app";
+const THIRD_PROJECT: &str = "0a6f7f3e-4f3b-4d0e-9b8e-1f1f1f1f1f1d";
 
 /// DNS for the crawler smoke test: [`FORGED_PEER`] is Googlebot, and the
 /// peer in `bing` is bingbot. Records every address it was asked about.
@@ -1498,6 +1502,10 @@ async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
         .activate_sleeping(&sleeping(LATE_PROJECT, LATE, "late"), &NoopReporter)
         .await
         .expect("late sleeps");
+    routes
+        .activate_sleeping(&sleeping(THIRD_PROJECT, THIRD, "third"), &NoopReporter)
+        .await
+        .expect("third sleeps");
 
     let api = Arc::new(MockServer::start().await);
     Mock::given(method("POST"))
@@ -1544,10 +1552,11 @@ async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
     let table = json!({
         "generated_at": "2026-12-12T03:00:00Z",
         "revision": "crawl-smoke-1",
-        "expected_minimum_routes": 2,
+        "expected_minimum_routes": 3,
         "routes": [
             { "host": BLOG, "project_id": BLOG_PROJECT, "upstreams": [node_address] },
             { "host": LATE, "project_id": LATE_PROJECT, "upstreams": [node_address] },
+            { "host": THIRD, "project_id": THIRD_PROJECT, "upstreams": [node_address] },
         ],
         "expected_minimum_custom_routes": 1,
         "custom_routes": [
@@ -1707,6 +1716,37 @@ async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
     assert!(page.is_waking_page(), "{} {}", page.status, page.body);
     assert!(page.took >= HOLD_TIMEOUT, "{:?}", page.took);
     assert!(wakes_of(&api, "late").await >= 1);
+
+    // 4. A browser navigation whose User-Agent names Googlebot and that
+    // forges both headers takes the navigation block, which comes first and
+    // overwrites the kind: it is held as a navigation, and no peer is looked
+    // up. Had the forged kind reached the handler, the forged peer would
+    // have been verified.
+    let asked = dns.asked.lock().expect("asked").len();
+    let started = Instant::now();
+    let page = client
+        .get(&base)
+        .header(HOST, THIRD)
+        .header(reqwest::header::USER_AGENT, GOOGLEBOT_UA)
+        .header("Sec-Fetch-Mode", "navigate")
+        .header(PEER_HEADER, FORGED_PEER)
+        .header(HOLD_KIND_HEADER, CRAWLER_KIND)
+        .send()
+        .await
+        .expect("request through Edge");
+    let took = started.elapsed();
+    println!(
+        "navigation naming Googlebot: {} after {took:?}",
+        page.status()
+    );
+    assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(took >= HOLD_TIMEOUT, "not held as a navigation: {took:?}");
+    assert!(wakes_of(&api, "third").await >= 1);
+    assert_eq!(
+        dns.asked.lock().expect("asked").len(),
+        asked,
+        "a navigation was verified as a crawler"
+    );
 
     shutdown.cancel();
     handler.await.expect("handler stopped");
