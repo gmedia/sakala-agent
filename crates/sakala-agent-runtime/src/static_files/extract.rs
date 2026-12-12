@@ -105,7 +105,9 @@ pub(crate) fn extract(
             extracted.directories += 1;
             continue;
         }
-        let size = if hidden { 0 } else { entry.header().size()? };
+        // The entry's size, which a PAX record overrides for files of 8 GiB
+        // and more; the header's own field says 0 for them.
+        let size = if hidden { 0 } else { entry.size() };
         if extracted.bytes.saturating_add(size) > limits.max_bytes {
             return refused(StaticFilesFallbackReason::TooLarge);
         }
@@ -492,6 +494,25 @@ mod tests {
                 bytes: 4,
             }
         );
+    }
+
+    /// Go's archive/tar, which Docker uses, writes the size of a file of 8 GiB
+    /// or more only in a PAX record and leaves 0 in the header.
+    #[test]
+    fn the_size_limit_reads_the_pax_size_not_the_header_field() {
+        const BLOCK: usize = 512;
+        const BODY: usize = 2_000;
+        let mut builder = ArchiveBuilder::new();
+        builder.raw(b"./pax", EntryType::XHeader, b"13 size=2000\n");
+        let mut file = header(EntryType::Regular, 0, 0o644);
+        file.set_path("./huge.bin").expect("path");
+        file.set_cksum();
+        let archive = builder.0.get_mut();
+        archive.extend_from_slice(file.as_bytes());
+        archive.extend(std::iter::repeat_n(0, BODY.div_ceil(BLOCK) * BLOCK));
+        let (destination, result) = extract_into(builder.bytes(), LIMITS);
+        assert_eq!(refusal(result), StaticFilesFallbackReason::TooLarge);
+        assert!(!destination.path().join("huge.bin").exists());
     }
 
     #[test]

@@ -506,8 +506,9 @@ pub(crate) fn replaced_image(
 
 /// [`replaced_image`] when routes that serve files are in play. The image the
 /// new deployment serves files from counts as live, like an image `current`
-/// runs. When no container of the project was replaced, the replaced route's
-/// files image is the replaced image.
+/// runs. When the replaced route served files, its image is the replaced one,
+/// whatever containers a failed cleanup left behind: the route is what served
+/// last.
 pub(crate) fn replaced_image_with_files(
     containers: &[ProjectContainer],
     current: &[String],
@@ -524,16 +525,20 @@ pub(crate) fn replaced_image_with_files(
         .filter(|container| !current.contains(&container.name))
         .collect::<Vec<_>>();
     let any_running = replaced.iter().any(|container| container.running);
-    replaced
-        .into_iter()
-        .filter(|container| container.running || !any_running)
-        .max_by(|left, right| {
-            left.created
-                .cmp(&right.created)
-                .then_with(|| left.name.cmp(&right.name))
+    files
+        .replaced
+        .map(str::to_owned)
+        .or_else(|| {
+            replaced
+                .into_iter()
+                .filter(|container| container.running || !any_running)
+                .max_by(|left, right| {
+                    left.created
+                        .cmp(&right.created)
+                        .then_with(|| left.name.cmp(&right.name))
+                })
+                .map(|container| container.image.clone())
         })
-        .map(|container| container.image.clone())
-        .or_else(|| files.replaced.map(str::to_owned))
         .filter(|image| !live.contains(image.as_str()))
 }
 
@@ -1304,6 +1309,15 @@ mod tests {
         assert_eq!(
             replaced_image_with_files(&[], &[], files(Some("i1"), None)),
             None
+        );
+    }
+
+    #[test]
+    fn the_replaced_routes_image_wins_over_a_container_a_failed_cleanup_left() {
+        let containers = [container("stale", "i3", true, "2026-01-03T00:00:00Z")];
+        assert_eq!(
+            replaced_image_with_files(&containers, &[], files(Some("i5"), Some("i4"))),
+            Some("i4".to_owned())
         );
     }
 

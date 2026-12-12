@@ -406,7 +406,16 @@ impl StaticFiles {
                 container,
                 &format!("{}/.", site.root),
                 SITE_COPY_TIMEOUT,
-                move |archive| extract(archive, &destination, limits),
+                move |archive| {
+                    let extracted = extract(archive, &destination, limits);
+                    // On this thread, after the last write: a cancelled copy
+                    // keeps running here until `docker cp` is killed, so a
+                    // removal from the dropped future could race it.
+                    if extracted.is_err() {
+                        let _ = std::fs::remove_dir_all(&destination);
+                    }
+                    extracted
+                },
             )
             .await?;
         let extracted = match extracted {
@@ -565,8 +574,7 @@ fn read_single_file(archive: impl Read) -> Result<String, StaticFilesFallbackRea
     let mut archive = tar::Archive::new(archive);
     let mut entries = archive.entries().map_err(|_| changed)?;
     let mut entry = entries.next().ok_or(changed)?.map_err(|_| changed)?;
-    if entry.header().entry_type() != tar::EntryType::Regular
-        || entry.header().size().map_err(|_| changed)? > MAX_CADDYFILE_BYTES
+    if entry.header().entry_type() != tar::EntryType::Regular || entry.size() > MAX_CADDYFILE_BYTES
     {
         return Err(changed);
     }

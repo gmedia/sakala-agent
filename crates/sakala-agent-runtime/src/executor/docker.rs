@@ -93,6 +93,10 @@ const WAKE_PHASE_ADMITTED: &str = "admitted";
 const WAKE_PHASE_STARTED: &str = "container_started";
 const WAKE_PHASE_READY: &str = "ready";
 const WAKE_PHASE_ROUTED: &str = "route_switched";
+/// Variables that change what a Railpack image's `/bin/bash -c "caddy run ..."`
+/// actually runs: a startup file bash sources, or another `caddy` on the path.
+/// A deployment that sets one runs as a container, which honours them.
+const SHELL_STARTUP_VARIABLES: [&str; 3] = ["BASH_ENV", "ENV", "PATH"];
 /// Longest part of a refused custom domain quoted back in the error.
 const MAX_QUOTED_DOMAIN_CHARS: usize = 80;
 /// How long a job's outcome waits for the removal of its container. A
@@ -1178,7 +1182,10 @@ impl DockerRuntimeExecutor {
             builder: build.builder,
             has_commands: command_field(payload.start_command.as_deref()).is_some()
                 || command_field(payload.release_command.as_deref()).is_some()
-                || !workers.is_empty(),
+                || !workers.is_empty()
+                || SHELL_STARTUP_VARIABLES
+                    .iter()
+                    .any(|name| payload.environment.contains_key(*name)),
         };
         match static_files
             .prepare(project_id, deployment_id, image, request)

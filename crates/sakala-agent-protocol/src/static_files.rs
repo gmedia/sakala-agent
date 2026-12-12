@@ -42,8 +42,9 @@ pub enum ServingMode {
 pub enum StaticFilesFallbackReason {
     /// The image was not built by Railpack.
     BuilderNotRailpack,
-    /// The deployment has a start command, a release command, or worker
-    /// processes, which only a container can run.
+    /// The deployment has a start command, a release command, worker
+    /// processes, or a `BASH_ENV`, `ENV`, or `PATH` variable that would change
+    /// what the image's shell runs, which only a container honours.
     CustomCommands,
     /// The image's command or working directory is not one of Railpack's two
     /// Caddy commands.

@@ -2366,7 +2366,7 @@ Keputusannya diambil dari image hasil build (atau image yang dipakai ulang), buk
 rencana build. Semua syarat ini harus terpenuhi:
 
 1. Builder-nya Railpack. Build Dockerfile selalu menjadi container.
-2. Tidak ada `start_command`, `release_command`, atau proses worker.
+2. Tidak ada `start_command`, `release_command`, proses worker, atau variabel `BASH_ENV`, `ENV`, atau `PATH` (ketiganya mengubah apa yang dijalankan `/bin/bash -c` di image).
 3. Image berjalan dari `/app` dengan entrypoint `["/bin/bash", "-c"]` dan command persis
    salah satu command Caddy bawaan Railpack v0.23.0:
    `caddy run --config /Caddyfile --adapter caddyfile 2>&1` (SPA JavaScript) atau
@@ -2385,7 +2385,7 @@ Bila satu syarat gagal, deployment berjalan sebagai container dan Agent mengirim
 | `reason` | Arti |
 |---|---|
 | `builder_not_railpack` | Image tidak dibangun Railpack. |
-| `custom_commands` | Ada start command, release command, atau proses worker. |
+| `custom_commands` | Ada start command, release command, proses worker, atau variabel `BASH_ENV`, `ENV`, atau `PATH`. |
 | `image_command` | Command, entrypoint, atau working directory image bukan milik Railpack. |
 | `caddyfile_changed` | Caddyfile di image bukan template Railpack, misalnya repository membawa sendiri. |
 | `root_outside_app` | Folder yang disajikan Caddyfile ada di luar `/app`. |
