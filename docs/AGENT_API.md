@@ -2406,7 +2406,10 @@ Deployment yang disajikan sebagai file mengirim `deployment.static_files.served`
   `<project>/<deployment>`. Setelah itu route `(files)` ditulis, divalidasi, di-reload,
   dan dicek dari dalam router (`docker exec <router> wget` ke `/health` dengan `Host`
   project, dan folder harus terlihat). Bila salah satu gagal, route lama dipulihkan,
-  folder baru dihapus, dan deployment gagal. Setelah cutover, semua container project
+  folder baru dihapus, dan deployment gagal. Fallback di tengah salinan
+  (`unsupported_entry`, `too_large`, `too_many_entries`, `copy_failed`) menghapus folder
+  `.partial-<uuid>` dan folder project bila kosong, jadi project yang belum pernah
+  disajikan sebagai file tidak meninggalkan folder. Setelah cutover, semua container project
   dihentikan dan dihapus, network project dilepas, folder deployment lain dihapus, dan
   image yang digantikan ditandai sebagai *previous*.
 - **Kembali ke container.** Deployment container berikutnya menandai image route

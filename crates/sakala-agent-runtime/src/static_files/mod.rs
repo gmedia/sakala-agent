@@ -384,8 +384,7 @@ impl StaticFiles {
         Ok((inspected.id, config))
     }
 
-    /// Writes the site into a partial folder, then gives it the deployment's
-    /// name, so the router never sees half a site under that name.
+    /// Copies the site out of `container` into the deployment's folder.
     async fn write_site(
         &self,
         container: &str,
@@ -393,42 +392,25 @@ impl StaticFiles {
         project_id: Uuid,
         deployment_id: Uuid,
     ) -> Result<Extracted, Fallback> {
-        let io_failed = |error: std::io::Error| Fallback::copy_failed(error.to_string());
-        let project_dir = self.project_dir(project_id);
-        create_directory(&project_dir).await.map_err(io_failed)?;
-        let partial =
-            RemoveOnDrop::new(project_dir.join(format!("{PARTIAL_PREFIX}{}", Uuid::new_v4())));
-        create_directory(partial.path()).await.map_err(io_failed)?;
-        let destination = partial.path().to_path_buf();
         let limits = self.config.limits;
-        let extracted = self
-            .copy_out(
-                container,
-                &format!("{}/.", site.root),
-                SITE_COPY_TIMEOUT,
-                move |archive| {
+        let path = format!("{}/.", site.root);
+        publish_site(
+            &self.project_dir(project_id),
+            &self.site_dir(project_id, deployment_id),
+            |destination| {
+                self.copy_out(container, &path, SITE_COPY_TIMEOUT, move |archive| {
                     let extracted = extract(archive, &destination, limits);
                     // On this thread, after the last write: a cancelled copy
                     // keeps running here until `docker cp` is killed, so a
                     // removal from the dropped future could race it.
                     if extracted.is_err() {
-                        let _ = std::fs::remove_dir_all(&destination);
+                        remove_with_empty_parent(&destination);
                     }
                     extracted
-                },
-            )
-            .await?;
-        let extracted = match extracted {
-            Ok(extracted) => extracted,
-            Err(ExtractError::Refused(reason)) => return Err(reason.into()),
-            Err(ExtractError::Io(error)) => return Err(io_failed(error)),
-        };
-        let target = self.site_dir(project_id, deployment_id);
-        replace_directory(partial.path(), &target, &project_dir)
-            .await
-            .map_err(io_failed)?;
-        partial.disarm();
-        Ok(extracted)
+                })
+            },
+        )
+        .await
     }
 
     /// Streams `docker cp <container>:<path> -` into `consume`, on a blocking
@@ -670,7 +652,78 @@ async fn remove_container(runner: &dyn ProcessRunner, name: &str) {
     }
 }
 
-/// A folder that is removed when dropped before [`RemoveOnDrop::disarm`].
+/// Writes a site through `fill` into a partial folder of `project_dir`, then
+/// gives it the name `target`, so the router never sees half a site under
+/// that name. A fallback while copying leaves nothing of the attempt behind: not the
+/// partial folder, and not `project_dir` when nothing else is in it, so the
+/// node looks as it does after a fallback decided before copying. A folder
+/// the router still serves keeps `project_dir` in place.
+async fn publish_site<F, Fut>(
+    project_dir: &Path,
+    target: &Path,
+    fill: F,
+) -> Result<Extracted, Fallback>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Result<Result<Extracted, ExtractError>, Fallback>>,
+{
+    let partial =
+        RemoveOnDrop::new(project_dir.join(format!("{PARTIAL_PREFIX}{}", Uuid::new_v4())));
+    let published = publish_through(project_dir, partial.path(), target, fill).await;
+    if published.is_ok() {
+        partial.disarm();
+    } else {
+        partial.remove().await;
+    }
+    published
+}
+
+async fn publish_through<F, Fut>(
+    project_dir: &Path,
+    partial: &Path,
+    target: &Path,
+    fill: F,
+) -> Result<Extracted, Fallback>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Result<Result<Extracted, ExtractError>, Fallback>>,
+{
+    let io_failed = |error: std::io::Error| Fallback::copy_failed(error.to_string());
+    create_directory(project_dir).await.map_err(io_failed)?;
+    match create_directory(partial).await {
+        Ok(()) => {}
+        // The cleanup of a cancelled attempt, still running in the
+        // background, removed the empty project folder in between.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_directory(project_dir).await.map_err(io_failed)?;
+            create_directory(partial).await.map_err(io_failed)?;
+        }
+        Err(error) => return Err(io_failed(error)),
+    }
+    let extracted = match fill(partial.to_path_buf()).await? {
+        Ok(extracted) => extracted,
+        Err(ExtractError::Refused(reason)) => return Err(reason.into()),
+        Err(ExtractError::Io(error)) => return Err(io_failed(error)),
+    };
+    replace_directory(partial, target, project_dir)
+        .await
+        .map_err(io_failed)?;
+    Ok(extracted)
+}
+
+/// Removes `path`, then its parent when that is left empty: the project's
+/// folder, when the site that fell back was the only thing to go in it.
+fn remove_with_empty_parent(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+    if let Some(parent) = path.parent() {
+        // Refused, and the folder kept, while it holds anything else, such
+        // as the folder of the deployment the router serves.
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// A folder that is removed, with its parent when that is left empty, when
+/// dropped before [`RemoveOnDrop::disarm`].
 struct RemoveOnDrop {
     path: Option<PathBuf>,
 }
@@ -687,6 +740,14 @@ impl RemoveOnDrop {
     fn disarm(mut self) {
         self.path = None;
     }
+
+    /// Removes the folder now, and waits for it, instead of when dropped.
+    async fn remove(mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || remove_with_empty_parent(&path)).await;
+    }
 }
 
 impl Drop for RemoveOnDrop {
@@ -696,13 +757,9 @@ impl Drop for RemoveOnDrop {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(path);
-                });
+                handle.spawn_blocking(move || remove_with_empty_parent(&path));
             }
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(path);
-            }
+            Err(_) => remove_with_empty_parent(&path),
         }
     }
 }
@@ -864,6 +921,128 @@ mod tests {
         assert!(!target.join("old.html").exists());
         let left = std::fs::read_dir(parent).expect("list").count();
         assert_eq!(left, 1, "only the deployment's folder stays");
+    }
+
+    const LIMITS: ExtractLimits = ExtractLimits {
+        max_bytes: DEFAULT_MAX_MB * BYTES_PER_MB,
+        max_entries: DEFAULT_MAX_ENTRIES,
+    };
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(directory)
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("UTF-8")
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// A site whose second entry is a symlink: refused after `index.html`
+    /// was already written.
+    fn site_with_symlink() -> Vec<u8> {
+        archive(&[
+            ("index.html", tar::EntryType::Regular, b"<p>home</p>"),
+            ("link", tar::EntryType::Symlink, b""),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_late_fallback_leaves_no_project_folder_behind() {
+        let temp = TempDir::new().expect("temp");
+        let project_dir = temp.path().join("project");
+        let target = project_dir.join("deployment");
+        let archive = site_with_symlink();
+
+        let refused = publish_site(&project_dir, &target, |destination| async move {
+            Ok(extract(archive.as_slice(), &destination, LIMITS))
+        })
+        .await
+        .expect_err("a symlink falls back");
+        assert_eq!(refused.reason, StaticFilesFallbackReason::UnsupportedEntry);
+        assert!(!project_dir.exists(), "the empty project folder is removed");
+
+        // Docker failing after part of the site was written, too.
+        let failed = publish_site(&project_dir, &target, |destination| async move {
+            std::fs::write(destination.join("index.html"), "partial").expect("write");
+            Err(Fallback::copy_failed("docker cp failed"))
+        })
+        .await
+        .expect_err("copy failed");
+        assert_eq!(failed.reason, StaticFilesFallbackReason::CopyFailed);
+        assert!(!project_dir.exists());
+        assert_eq!(entries(temp.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_late_fallback_keeps_the_folder_the_router_serves() {
+        let temp = TempDir::new().expect("temp");
+        let project_dir = temp.path().join("project");
+        let live = project_dir.join("live");
+        std::fs::create_dir_all(&live).expect("live");
+        std::fs::write(live.join("index.html"), "live").expect("live page");
+        let archive = site_with_symlink();
+
+        publish_site(
+            &project_dir,
+            &project_dir.join("next"),
+            |destination| async move { Ok(extract(archive.as_slice(), &destination, LIMITS)) },
+        )
+        .await
+        .expect_err("a symlink falls back");
+
+        assert_eq!(entries(&project_dir), ["live"]);
+        assert_eq!(
+            std::fs::read_to_string(live.join("index.html")).expect("live page"),
+            "live"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_published_site_takes_the_deployment_name() {
+        let temp = TempDir::new().expect("temp");
+        let project_dir = temp.path().join("project");
+        let target = project_dir.join("deployment");
+        let archive = archive(&[("index.html", tar::EntryType::Regular, b"<p>home</p>")]);
+
+        let extracted = publish_site(&project_dir, &target, |destination| async move {
+            Ok(extract(archive.as_slice(), &destination, LIMITS))
+        })
+        .await
+        .expect("published");
+
+        assert_eq!(extracted.files, 1);
+        assert_eq!(entries(&project_dir), ["deployment"]);
+        assert!(target.join("index.html").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_copy_leaves_no_project_folder_behind() {
+        let temp = TempDir::new().expect("temp");
+        let project_dir = temp.path().join("project");
+        let target = project_dir.join("deployment");
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            publish_site(&project_dir, &target, |destination| async move {
+                std::fs::write(destination.join("index.html"), "partial").expect("write");
+                std::future::pending().await
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the copy never finishes");
+
+        // Removed in the background once the future is dropped.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while project_dir.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!project_dir.exists());
     }
 
     #[tokio::test]
