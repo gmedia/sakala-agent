@@ -5,6 +5,7 @@
 use std::{
     convert::Infallible,
     io,
+    net::IpAddr,
     os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
@@ -14,7 +15,7 @@ use http_body_util::Empty;
 use hyper::{
     Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::HOST,
+    header::{HOST, USER_AGENT},
     server::conn::http1,
     service::service_fn,
 };
@@ -27,7 +28,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, info, warn};
 
 use super::{
-    CONNECTION_MARGIN, HEADER_READ_TIMEOUT, HoldIndex,
+    CONNECTION_MARGIN, CRAWLER_KIND, HEADER_READ_TIMEOUT, HOLD_KIND_HEADER, HoldIndex, HoldKind,
+    PEER_HEADER,
+    crawler::Crawler,
     registry::{HoldBackend, Registry},
 };
 
@@ -172,15 +175,28 @@ async fn handle<B: HoldBackend>(
     index: &watch::Receiver<HoldIndex>,
     request: &Request<Incoming>,
 ) -> Response<Empty<Bytes>> {
-    let host = request
-        .headers()
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+    let header = |name| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let host = header(HOST.as_str()).unwrap_or_default();
+    let kind =
+        if registry.backend().holds_crawlers() && header(HOLD_KIND_HEADER) == Some(CRAWLER_KIND) {
+            HoldKind::Crawler {
+                crawler: header(USER_AGENT.as_str()).and_then(Crawler::from_user_agent),
+                peer: header(PEER_HEADER).and_then(|peer| peer.parse::<IpAddr>().ok()),
+            }
+        } else {
+            // The routes file overwrites the kind of a navigation, and does not
+            // send the kind at all without crawlers.
+            HoldKind::Navigation
+        };
     // A snapshot of the served table, so a sync in the meantime does not
     // hold a lock for the whole hold.
     let index = index.borrow().clone();
-    registry.hold(host, index.get(host)).await;
+    registry.hold_as(host, index.get(host), kind).await;
     let mut response = Response::new(Empty::new());
     *response.status_mut() = StatusCode::NO_CONTENT;
     response

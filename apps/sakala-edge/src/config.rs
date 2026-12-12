@@ -37,6 +37,7 @@ pub const HOLD_TIMEOUT_SECONDS: &str = "SAKALA_EDGE_HOLD_TIMEOUT_SECONDS";
 pub const HOLD_MAX_PER_PROJECT: &str = "SAKALA_EDGE_HOLD_MAX_PER_PROJECT";
 pub const HOLD_MAX_TOTAL: &str = "SAKALA_EDGE_HOLD_MAX_TOTAL";
 pub const HOLD_SOCKET: &str = "SAKALA_EDGE_HOLD_SOCKET";
+pub const HOLD_CRAWLERS_ENABLED: &str = "SAKALA_EDGE_HOLD_CRAWLERS_ENABLED";
 
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;
 pub const DEFAULT_MAX_BACKOFF_SECONDS: u64 = 60;
@@ -113,6 +114,8 @@ struct Cli {
     hold_max_total: Option<String>,
     #[arg(long, env = HOLD_SOCKET)]
     hold_socket: Option<String>,
+    #[arg(long, env = HOLD_CRAWLERS_ENABLED)]
+    hold_crawlers_enabled: Option<String>,
 }
 
 pub fn load() -> Result<EdgeConfig, ConfigError> {
@@ -140,6 +143,7 @@ pub fn load() -> Result<EdgeConfig, ConfigError> {
         (HOLD_MAX_PER_PROJECT, cli.hold_max_per_project),
         (HOLD_MAX_TOTAL, cli.hold_max_total),
         (HOLD_SOCKET, cli.hold_socket),
+        (HOLD_CRAWLERS_ENABLED, cli.hold_crawlers_enabled),
     ] {
         if let Some(value) = value {
             values.insert(key.to_owned(), value);
@@ -198,16 +202,11 @@ pub fn from_values(values: &HashMap<String, String>) -> Result<EdgeConfig, Confi
 }
 
 /// The hold settings, `None` unless [`HOLD_ENABLED`] is `true`. While it is
-/// not, the other `HOLD_*` variables are not read at all.
+/// not, the other `HOLD_*` variables, [`HOLD_CRAWLERS_ENABLED`] included, are
+/// not read at all.
 fn hold(values: &HashMap<String, String>) -> Result<Option<HoldConfig>, ConfigError> {
-    match set(values, HOLD_ENABLED) {
-        None | Some(DISABLED) => return Ok(None),
-        Some(ENABLED) => {}
-        Some(_) => {
-            return Err(ConfigError(format!(
-                "{HOLD_ENABLED} must be {ENABLED} or {DISABLED}"
-            )));
-        }
+    if !switch(values, HOLD_ENABLED)? {
+        return Ok(None);
     }
     let wake_url = set(values, HOLD_WAKE_URL)
         .map(|value| {
@@ -240,7 +239,19 @@ fn hold(values: &HashMap<String, String>) -> Result<Option<HoldConfig>, ConfigEr
             max_total,
         },
         socket,
+        crawlers: switch(values, HOLD_CRAWLERS_ENABLED)?,
     }))
+}
+
+/// A switch: [`ENABLED`], or [`DISABLED`] when unset or blank.
+fn switch(values: &HashMap<String, String>, key: &str) -> Result<bool, ConfigError> {
+    match set(values, key) {
+        None | Some(DISABLED) => Ok(false),
+        Some(ENABLED) => Ok(true),
+        Some(_) => Err(ConfigError(format!(
+            "{key} must be {ENABLED} or {DISABLED}"
+        ))),
+    }
 }
 
 /// A number of holds, from 1 to [`MAX_HOLDS`].
@@ -371,6 +382,7 @@ mod tests {
                 (HOLD_ENABLED, enabled),
                 (HOLD_TIMEOUT_SECONDS, "not checked"),
                 (HOLD_SOCKET, "relative"),
+                (HOLD_CRAWLERS_ENABLED, "not checked"),
             ]))
             .expect("valid");
             assert_eq!(config.hold, None, "{enabled:?}");
@@ -389,6 +401,26 @@ mod tests {
         assert_eq!(hold.limits.max_per_project, 50);
         assert_eq!(hold.limits.max_total, 500);
         assert_eq!(hold.socket, PathBuf::from("/run/sakala-edge/hold.sock"));
+        assert!(!hold.crawlers, "crawlers are off unless enabled");
+        assert!(!hold.render().crawlers);
+    }
+
+    #[test]
+    fn crawlers_are_held_only_with_their_own_switch() {
+        for (value, crawlers) in [("", false), ("false", false), ("true", true)] {
+            let hold = from_values(&values(&[
+                (HOLD_ENABLED, "true"),
+                (HOLD_CRAWLERS_ENABLED, value),
+            ]))
+            .expect("valid")
+            .hold
+            .expect("enabled");
+            assert_eq!(hold.crawlers, crawlers, "{value:?}");
+            assert_eq!(hold.render().crawlers, crawlers, "{value:?}");
+        }
+        // The crawler switch alone holds nothing.
+        let config = from_values(&values(&[(HOLD_CRAWLERS_ENABLED, "true")])).expect("valid");
+        assert_eq!(config.hold, None);
     }
 
     #[test]
@@ -453,6 +485,8 @@ mod tests {
             (vec![(HOLD_MAX_PER_PROJECT, "2001")], HOLD_MAX_PER_PROJECT),
             (vec![(HOLD_SOCKET, "hold.sock")], HOLD_SOCKET),
             (vec![(HOLD_SOCKET, "/run/{env.HOME}")], HOLD_SOCKET),
+            (vec![(HOLD_CRAWLERS_ENABLED, "yes")], HOLD_CRAWLERS_ENABLED),
+            (vec![(HOLD_CRAWLERS_ENABLED, "TRUE")], HOLD_CRAWLERS_ENABLED),
         ] {
             let mut pairs = pairs;
             if expected != HOLD_ENABLED {

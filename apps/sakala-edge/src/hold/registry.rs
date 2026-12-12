@@ -1,11 +1,20 @@
 //! Admits holds within the caps, and runs one wake loop and one node check
 //! loop per project while it has holds.
 //!
+//! A crawler request is first verified ([`super::crawler`]); one that does
+//! not pass is released at once without a wake and never counts toward a
+//! cap. A verified one is admitted like a navigation, with one more cap.
+//!
 //! Admission, in this order:
 //! 1. a project that is cooling down is released without a wake;
 //! 2. when every hold slot is taken, the request is released, but the project
 //!    is still asked to wake, at most once per [`WAKE_REPEAT`];
-//! 3. when the project's slots are taken, the request is released.
+//! 3. when the project's slots are taken, the request is released;
+//! 4. when a crawler request finds [`MAX_CRAWLER_HOLDS_PER_PROJECT`] crawler
+//!    requests of the project held, it is released.
+//!
+//! A hold lasts at most the hold timeout from when the handler got the
+//! request, the time its verification took included.
 //!
 //! The first hold of a project starts its loops: a wake at once and then every
 //! [`WAKE_REPEAT`], and a check of every node every [`PROBE_INTERVAL`]. The
@@ -16,8 +25,9 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -33,7 +43,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::{
-    COOLDOWN, HoldLimits, HoldTarget, Outcome, PROBE_INTERVAL, WAKE_REPEAT, WakeUrlTemplate,
+    COOLDOWN, HoldKind, HoldLimits, HoldTarget, MAX_CRAWLER_HOLDS_PER_PROJECT, Outcome,
+    PROBE_INTERVAL, WAKE_REPEAT, WakeUrlTemplate,
+    crawler::{Crawler, CrawlerVerifier, HickoryResolver, Resolver, Verification, loggable_peer},
     probe::Prober,
     wake::{WakeAnswer, Waker},
 };
@@ -48,25 +60,59 @@ pub trait HoldBackend: Send + Sync + 'static {
     /// Whether any of `upstreams` still answers `host` with the waking page.
     fn any_waking(&self, host: &str, upstreams: &[SocketAddr])
     -> impl Future<Output = bool> + Send;
+    /// Whether crawler requests are verified and held. Without it, the
+    /// handler takes every request for a navigation.
+    fn holds_crawlers(&self) -> bool;
+    /// Whether `peer` is `crawler`.
+    fn verify_crawler(
+        &self,
+        crawler: Crawler,
+        peer: IpAddr,
+    ) -> impl Future<Output = Verification> + Send;
 }
 
-/// The real backend: the public wake endpoint and `HEAD` checks of the nodes.
-#[derive(Clone, Debug)]
-pub struct HttpBackend {
+/// The real backend: the public wake endpoint, `HEAD` checks of the nodes,
+/// and, when crawlers are held, DNS verification through `R`.
+pub struct HttpBackend<R = HickoryResolver> {
     waker: Option<Waker>,
     prober: Prober,
+    crawlers: Option<CrawlerVerifier<R>>,
+}
+
+impl<R> fmt::Debug for HttpBackend<R> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpBackend")
+            .field("waker", &self.waker)
+            .field("crawlers", &self.crawlers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpBackend {
+    /// A backend that holds navigations only.
     pub fn new(wake_url: Option<WakeUrlTemplate>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             waker: wake_url.map(Waker::new).transpose()?,
             prober: Prober::new()?,
+            crawlers: None,
         })
     }
 }
 
-impl HoldBackend for HttpBackend {
+impl<R> HttpBackend<R> {
+    /// The same backend, holding crawlers `verifier` verified as well.
+    #[must_use]
+    pub fn with_crawlers<S: Resolver>(self, verifier: CrawlerVerifier<S>) -> HttpBackend<S> {
+        HttpBackend {
+            waker: self.waker,
+            prober: self.prober,
+            crawlers: Some(verifier),
+        }
+    }
+}
+
+impl<R: Resolver> HoldBackend for HttpBackend<R> {
     fn wakes(&self) -> bool {
         self.waker.is_some()
     }
@@ -81,6 +127,19 @@ impl HoldBackend for HttpBackend {
     async fn any_waking(&self, host: &str, upstreams: &[SocketAddr]) -> bool {
         self.prober.any_waking(host, upstreams).await
     }
+
+    fn holds_crawlers(&self) -> bool {
+        self.crawlers.is_some()
+    }
+
+    async fn verify_crawler(&self, crawler: Crawler, peer: IpAddr) -> Verification {
+        match &self.crawlers {
+            Some(verifier) => verifier.verify(crawler, peer).await,
+            // Never asked: the handler only reads the kind when crawlers are
+            // held. Fails closed all the same.
+            None => Verification::NoCrawler,
+        }
+    }
 }
 
 /// Where a project with holds stands. Holds wait for anything but `Waiting`.
@@ -93,6 +152,8 @@ enum Phase {
 
 struct Project {
     holds: usize,
+    /// Of [`Self::holds`], the verified crawler requests.
+    crawler_holds: usize,
     phase: watch::Sender<Phase>,
     /// Stops the project's loops once it has no hold left.
     stop: CancellationToken,
@@ -158,11 +219,14 @@ impl<B> Inner<B> {
         }
     }
 
-    fn release(&self, project_id: Uuid) {
+    fn release(&self, project_id: Uuid, crawler: bool) {
         let mut state = self.state();
         state.total = state.total.saturating_sub(1);
         let empty = state.projects.get_mut(&project_id).is_some_and(|project| {
             project.holds = project.holds.saturating_sub(1);
+            if crawler {
+                project.crawler_holds = project.crawler_holds.saturating_sub(1);
+            }
             project.holds == 0
         });
         if empty && let Some(project) = state.projects.remove(&project_id) {
@@ -173,19 +237,33 @@ impl<B> Inner<B> {
 
 /// Writes the one `hold released` line of a hold when it ends, also when
 /// Caddy hangs up first and the request future is dropped mid-hold, which
-/// is logged as [`Outcome::Cancelled`].
+/// is logged as [`Outcome::Cancelled`]. A crawler request also logs the
+/// crawler, whether it was verified and how, and its peer: the address when
+/// verified, only its network otherwise.
 struct ReleaseLog<'a> {
     project_id: Option<Uuid>,
     host: &'a str,
+    kind: HoldKind,
+    verification: Option<Verification>,
     started: Instant,
     outcome: Option<Outcome>,
 }
 
 impl Drop for ReleaseLog<'_> {
     fn drop(&mut self) {
+        let (crawler, peer) = match self.kind {
+            HoldKind::Navigation => (None, None),
+            HoldKind::Crawler { crawler, peer } => (crawler, peer),
+        };
+        let verified = self.verification.map(Verification::is_verified);
         info!(
             project_id = self.project_id.map(tracing::field::display),
             host = self.host,
+            kind = self.kind.as_str(),
+            crawler = crawler.map(Crawler::as_str),
+            verified,
+            verification = self.verification.map(Verification::as_str),
+            peer = peer.map(|peer| loggable_peer(peer, verified == Some(true))),
             outcome = self.outcome.unwrap_or(Outcome::Cancelled).as_str(),
             waited_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "hold released"
@@ -198,11 +276,12 @@ impl Drop for ReleaseLog<'_> {
 struct HoldGuard<B> {
     inner: Arc<Inner<B>>,
     project_id: Uuid,
+    crawler: bool,
 }
 
 impl<B> Drop for HoldGuard<B> {
     fn drop(&mut self) {
-        self.inner.release(self.project_id);
+        self.inner.release(self.project_id, self.crawler);
     }
 }
 
@@ -259,24 +338,64 @@ impl<B: HoldBackend> Registry<B> {
     /// ends otherwise, and logs one line with the outcome. `target` is the
     /// host's entry in the served table, `None` for an unknown host.
     pub async fn hold(&self, host: &str, target: Option<&HoldTarget>) -> Outcome {
+        self.hold_as(host, target, HoldKind::Navigation).await
+    }
+
+    /// [`Self::hold`] for a request of `kind`. A crawler request of a known
+    /// host is verified first, and released at once unless it passes.
+    pub async fn hold_as(
+        &self,
+        host: &str,
+        target: Option<&HoldTarget>,
+        kind: HoldKind,
+    ) -> Outcome {
+        let started = Instant::now();
         let mut log = ReleaseLog {
             project_id: target.map(|target| target.project_id),
             host,
-            started: Instant::now(),
+            kind,
+            verification: None,
+            started,
             outcome: None,
         };
         let outcome = match target {
             None => Outcome::UnknownHost,
-            Some(target) => match self.admit(host, target) {
-                Admission::Released(outcome) => outcome,
-                Admission::Held(guard, phase) => self.wait(guard, phase).await,
-            },
+            Some(target) => {
+                let verified = match kind {
+                    HoldKind::Navigation => true,
+                    HoldKind::Crawler { crawler, peer } => {
+                        let verification = self.verify(crawler, peer).await;
+                        log.verification = Some(verification);
+                        verification.is_verified()
+                    }
+                };
+                if verified {
+                    let crawler = matches!(kind, HoldKind::Crawler { .. });
+                    match self.admit(host, target, crawler) {
+                        Admission::Released(outcome) => outcome,
+                        Admission::Held(guard, phase) => {
+                            self.wait(guard, phase, started + self.inner.limits.timeout)
+                                .await
+                        }
+                    }
+                } else {
+                    Outcome::CrawlerUnverified
+                }
+            }
         };
         log.outcome = Some(outcome);
         outcome
     }
 
-    fn admit(&self, host: &str, target: &HoldTarget) -> Admission<B> {
+    async fn verify(&self, crawler: Option<Crawler>, peer: Option<IpAddr>) -> Verification {
+        match (crawler, peer) {
+            (None, _) => Verification::NoCrawler,
+            (_, None) => Verification::NoPeer,
+            (Some(crawler), Some(peer)) => self.inner.backend.verify_crawler(crawler, peer).await,
+        }
+    }
+
+    fn admit(&self, host: &str, target: &HoldTarget, crawler: bool) -> Admission<B> {
         let inner = &self.inner;
         let project_id = target.project_id;
         let label = match (inner.backend.wakes(), &target.label) {
@@ -316,19 +435,31 @@ impl<B: HoldBackend> Registry<B> {
         if project.holds >= inner.limits.max_per_project {
             return Admission::Released(Outcome::OverProjectCap);
         }
+        if crawler && project.crawler_holds >= MAX_CRAWLER_HOLDS_PER_PROJECT {
+            return Admission::Released(Outcome::OverCrawlerCap);
+        }
         project.holds += 1;
+        if crawler {
+            project.crawler_holds += 1;
+        }
         let phase = project.phase.subscribe();
         state.total += 1;
         Admission::Held(
             HoldGuard {
                 inner: inner.clone(),
                 project_id,
+                crawler,
             },
             phase,
         )
     }
 
-    async fn wait(&self, guard: HoldGuard<B>, mut phase: watch::Receiver<Phase>) -> Outcome {
+    async fn wait(
+        &self,
+        guard: HoldGuard<B>,
+        mut phase: watch::Receiver<Phase>,
+        deadline: Instant,
+    ) -> Outcome {
         let project_id = guard.project_id;
         let outcome = tokio::select! {
             biased;
@@ -341,7 +472,7 @@ impl<B: HoldBackend> Registry<B> {
                     Ok(Phase::Waiting) | Err(_) => Outcome::Shutdown,
                 }
             }
-            () = tokio::time::sleep(self.inner.limits.timeout) => {
+            () = tokio::time::sleep_until(deadline) => {
                 self.inner.cool_down(project_id);
                 Outcome::Timeout
             }
@@ -379,6 +510,7 @@ impl<B: HoldBackend> Registry<B> {
         ));
         Project {
             holds: 0,
+            crawler_holds: 0,
             phase,
             stop,
         }
@@ -465,13 +597,17 @@ mod tests {
     const HOST: &str = "blog.sakala.app";
 
     /// Answers wakes from a queue, then `Accepted`; the nodes answer with the
-    /// waking page while `waking` is set.
+    /// waking page while `waking` is set. Verifies the crawler peers in
+    /// `crawlers`, taking `verify_delay` for each.
     #[derive(Default)]
     struct FakeBackend {
         no_wake_url: bool,
         answers: Mutex<VecDeque<WakeAnswer>>,
         wake_calls: AtomicUsize,
         waking: AtomicBool,
+        crawlers: Vec<IpAddr>,
+        verify_delay: Duration,
+        verify_calls: AtomicUsize,
     }
 
     impl FakeBackend {
@@ -515,6 +651,181 @@ mod tests {
         async fn any_waking(&self, _host: &str, _upstreams: &[SocketAddr]) -> bool {
             self.waking.load(Ordering::SeqCst)
         }
+
+        fn holds_crawlers(&self) -> bool {
+            true
+        }
+
+        async fn verify_crawler(&self, _crawler: Crawler, peer: IpAddr) -> Verification {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.verify_delay).await;
+            if self.crawlers.contains(&peer) {
+                Verification::Verified
+            } else {
+                Verification::NotCrawlerName
+            }
+        }
+    }
+
+    const CRAWLER_PEER: &str = "66.249.66.1";
+
+    fn crawler_backend() -> FakeBackend {
+        FakeBackend {
+            crawlers: vec![CRAWLER_PEER.parse().expect("ip")],
+            ..FakeBackend::sleeping()
+        }
+    }
+
+    fn crawler(peer: &str) -> HoldKind {
+        HoldKind::Crawler {
+            crawler: Some(Crawler::Googlebot),
+            peer: Some(peer.parse().expect("ip")),
+        }
+    }
+
+    fn spawn_crawler(
+        registry: &Registry<FakeBackend>,
+        project: u128,
+        peer: &'static str,
+    ) -> JoinHandle<Outcome> {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .hold_as(HOST, Some(&target(project)), crawler(peer))
+                .await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unverified_crawler_is_released_at_once_without_a_wake() {
+        let registry = registry(crawler_backend(), HoldLimits::default());
+        let started = Instant::now();
+
+        for kind in [
+            crawler("203.0.113.7"),
+            HoldKind::Crawler {
+                crawler: None,
+                peer: Some(CRAWLER_PEER.parse().expect("ip")),
+            },
+            HoldKind::Crawler {
+                crawler: Some(Crawler::Bingbot),
+                peer: None,
+            },
+        ] {
+            assert_eq!(
+                registry.hold_as(HOST, Some(&target(1)), kind).await,
+                Outcome::CrawlerUnverified,
+                "{kind:?}"
+            );
+        }
+        settle().await;
+        assert_eq!(started.elapsed(), Duration::from_millis(1));
+        assert_eq!(registry.backend().wakes(), 0);
+        assert_eq!(registry.held(), 0);
+        assert!(registry.inner.state().projects.is_empty());
+        // Only the request with both a crawler and a peer was looked up.
+        assert_eq!(registry.backend().verify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_host_is_not_verified() {
+        let registry = registry(crawler_backend(), HoldLimits::default());
+        assert_eq!(
+            registry.hold_as(HOST, None, crawler(CRAWLER_PEER)).await,
+            Outcome::UnknownHost
+        );
+        assert_eq!(registry.backend().verify_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verified_crawler_is_held_and_wakes_the_project_like_a_navigation() {
+        let registry = registry(crawler_backend(), HoldLimits::default());
+        let held = spawn_crawler(&registry, 1, CRAWLER_PEER);
+        let navigation = spawn_hold(&registry, 1);
+        settle().await;
+        assert_eq!(registry.held(), 2);
+        assert_eq!(registry.backend().wakes(), 1, "one wake loop for both");
+
+        registry.backend().wake_up();
+        assert_eq!(outcome(held).await, Outcome::Ready);
+        assert_eq!(outcome(navigation).await, Outcome::Ready);
+        assert_eq!(registry.held(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crawler_holds_have_their_own_cap_inside_the_project_cap() {
+        let registry = registry(
+            crawler_backend(),
+            HoldLimits {
+                max_per_project: MAX_CRAWLER_HOLDS_PER_PROJECT + 2,
+                ..HoldLimits::default()
+            },
+        );
+        let crawlers = (0..MAX_CRAWLER_HOLDS_PER_PROJECT)
+            .map(|_| spawn_crawler(&registry, 1, CRAWLER_PEER))
+            .collect::<Vec<_>>();
+        settle().await;
+        assert_eq!(
+            registry
+                .hold_as(HOST, Some(&target(1)), crawler(CRAWLER_PEER))
+                .await,
+            Outcome::OverCrawlerCap
+        );
+        // Another project has its own crawler slots.
+        let other = spawn_crawler(&registry, 2, CRAWLER_PEER);
+        // Navigations take the project slots that are left.
+        let navigations = [spawn_hold(&registry, 1), spawn_hold(&registry, 1)];
+        settle().await;
+        assert_eq!(registry.held(), MAX_CRAWLER_HOLDS_PER_PROJECT + 3);
+        assert_eq!(
+            registry.hold(HOST, Some(&target(1))).await,
+            Outcome::OverProjectCap
+        );
+
+        // A crawler slot is free again once a crawler hold ends.
+        crawlers[0].abort();
+        settle().await;
+        let again = spawn_crawler(&registry, 1, CRAWLER_PEER);
+        settle().await;
+        assert_eq!(registry.held(), MAX_CRAWLER_HOLDS_PER_PROJECT + 3);
+
+        registry.backend().wake_up();
+        for handle in crawlers
+            .into_iter()
+            .skip(1)
+            .chain([other, again])
+            .chain(navigations)
+        {
+            assert_eq!(outcome(handle).await, Outcome::Ready);
+        }
+        assert_eq!(registry.held(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crawler_hold_ends_at_the_timeout_counted_from_the_request() {
+        let registry = registry(
+            FakeBackend {
+                verify_delay: Duration::from_secs(2),
+                ..crawler_backend()
+            },
+            HoldLimits::default(),
+        );
+        let started = Instant::now();
+
+        assert_eq!(
+            registry
+                .hold_as(HOST, Some(&target(1)), crawler(CRAWLER_PEER))
+                .await,
+            Outcome::Timeout
+        );
+        assert_eq!(started.elapsed(), HoldLimits::default().timeout);
+        // The cooldown holds for crawlers too.
+        assert_eq!(
+            registry
+                .hold_as(HOST, Some(&target(1)), crawler(CRAWLER_PEER))
+                .await,
+            Outcome::Cooldown
+        );
     }
 
     fn target(project: u128) -> HoldTarget {

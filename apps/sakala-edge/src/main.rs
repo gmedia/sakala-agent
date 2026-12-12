@@ -8,6 +8,10 @@ use sakala_edge::{
     files::EdgeFiles,
     hold::{
         HoldIndex,
+        crawler::{
+            CrawlerVerifier, HickoryResolver, MAX_CACHE_ENTRIES, MAX_LOOKUPS_IN_FLIGHT,
+            NEGATIVE_TTL, POSITIVE_TTL,
+        },
         registry::{HttpBackend, Registry},
         server::HoldListener,
     },
@@ -61,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
             timeout_seconds = hold.limits.timeout.as_secs(),
             max_per_project = hold.limits.max_per_project,
             max_total = hold.limits.max_total,
+            crawlers = hold.crawlers,
             "holding navigations to waking projects"
         );
         if hold.wake_url.is_none() {
@@ -78,11 +83,21 @@ async fn main() -> anyhow::Result<()> {
         })?;
         let (index, served) = watch::channel(HoldIndex::default());
         sync = sync.with_hold(hold.render(), index);
-        let registry = Registry::new(
-            HttpBackend::new(hold.wake_url).context("failed to build the hold HTTP client")?,
-            hold.limits,
-            shutdown.clone(),
-        );
+        let mut backend =
+            HttpBackend::new(hold.wake_url).context("failed to build the hold HTTP client")?;
+        if hold.crawlers {
+            let resolver = HickoryResolver::from_system_conf()
+                .context("failed to read the host's DNS configuration for crawler checks")?;
+            info!(
+                positive_cache_seconds = POSITIVE_TTL.as_secs(),
+                negative_cache_seconds = NEGATIVE_TTL.as_secs(),
+                max_cache_entries = MAX_CACHE_ENTRIES,
+                max_lookups_in_flight = MAX_LOOKUPS_IN_FLIGHT,
+                "holding Googlebot and bingbot requests that pass reverse and forward DNS"
+            );
+            backend = backend.with_crawlers(CrawlerVerifier::new(resolver));
+        }
+        let registry = Registry::new(backend, hold.limits, shutdown.clone());
         hold_worker = Some(tokio::spawn(listener.serve(
             registry,
             served,

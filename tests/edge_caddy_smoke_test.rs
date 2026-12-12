@@ -995,6 +995,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
         HoldRender {
             socket: format!("{HOLD_SOCKET_DIR}/hold.sock").into(),
             timeout: HOLD_TIMEOUT,
+            crawlers: false,
         },
         index,
     );
@@ -1323,4 +1324,390 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
     let page = visit(&client, &base, Some(BLOG), Method::GET, true).await;
     assert!(page.is_waking_page(), "{} {}", page.status, page.body);
     assert!(page.took < NOT_HELD, "{:?}", page.took);
+}
+
+/// The address the crawler smoke test forges in `Sakala-Edge-Peer`, which
+/// [`SmokeDns`] verifies as Googlebot.
+const FORGED_PEER: &str = "66.249.66.1";
+const FORGED_PEER_NAME: &str = "crawl-66-249-66-1.googlebot.com";
+/// The name [`SmokeDns`] gives the real peer once it is told to.
+const BING_NAME: &str = "msnbot-smoke.search.msn.com";
+const GOOGLEBOT_UA: &str =
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+const BINGBOT_UA: &str = "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)";
+
+/// DNS for the crawler smoke test: [`FORGED_PEER`] is Googlebot, and the
+/// peer in `bing` is bingbot. Records every address it was asked about.
+#[derive(Clone, Default)]
+struct SmokeDns {
+    asked: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+    bing: Arc<std::sync::Mutex<Option<std::net::IpAddr>>>,
+}
+
+impl sakala_edge::hold::crawler::Resolver for SmokeDns {
+    async fn reverse(
+        &self,
+        address: std::net::IpAddr,
+    ) -> Result<Vec<String>, sakala_edge::hold::crawler::LookupError> {
+        self.asked.lock().expect("asked").push(address);
+        Ok(
+            if address == FORGED_PEER.parse::<std::net::IpAddr>().expect("ip") {
+                vec![format!("{FORGED_PEER_NAME}.")]
+            } else if Some(address) == *self.bing.lock().expect("bing") {
+                vec![format!("{BING_NAME}.")]
+            } else {
+                Vec::new()
+            },
+        )
+    }
+
+    async fn forward(
+        &self,
+        name: &str,
+        family: sakala_edge::hold::crawler::Family,
+    ) -> Result<Vec<std::net::IpAddr>, sakala_edge::hold::crawler::LookupError> {
+        let address = match name {
+            FORGED_PEER_NAME => FORGED_PEER.parse().ok(),
+            BING_NAME => *self.bing.lock().expect("bing"),
+            _ => None,
+        };
+        Ok(address
+            .filter(|address| sakala_edge::hold::crawler::Family::of(*address) == family)
+            .into_iter()
+            .collect())
+    }
+}
+
+/// A plain `GET` with `user_agent` and the headers a client forges.
+async fn crawl_visit(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    user_agent: &str,
+    forged: &[(&str, &str)],
+) -> Visit {
+    let started = Instant::now();
+    let mut request = client
+        .get(url)
+        .header(HOST, host)
+        .header(reqwest::header::USER_AGENT, user_agent);
+    for (name, value) in forged {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.expect("request through Edge");
+    let status = response.status();
+    let marker = response
+        .headers()
+        .get(sakala_edge::hold::SLEEPING_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = response.text().await.unwrap_or_default();
+    Visit {
+        status,
+        marker,
+        body,
+        took: started.elapsed(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Docker daemon and caddy:2.11.3-alpine"]
+async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
+    use sakala_agent_runtime::routing::{
+        CaddyFileRouteManager, DockerExecCaddyReloader, RouteManager as _, RouteSpec,
+        SleepingRoutePage, SleepingRouteSpec, wake_url,
+    };
+    use sakala_edge::hold::{
+        CRAWLER_KIND, HOLD_KIND_HEADER, HoldIndex, HoldLimits, HoldRender, PEER_HEADER,
+        WakeUrlTemplate,
+        crawler::CrawlerVerifier,
+        registry::{HttpBackend, Registry},
+        server::HoldListener,
+    };
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    let mut containers = Docker::new();
+    let app = containers.run(
+        "crawl-app",
+        &[
+            CADDY_IMAGE,
+            "caddy",
+            "respond",
+            "--listen",
+            ":3000",
+            "--body",
+            APP_BODY,
+        ],
+    );
+    let node_dir = tempfile::tempdir().expect("tempdir");
+    let sites = node_dir.path().join("sites");
+    std::fs::create_dir_all(&sites).expect("sites");
+    write(&node_dir.path().join("Caddyfile"), NODE_CADDYFILE);
+    let node = containers.run(
+        "crawl-node",
+        &[
+            "-v",
+            &format!(
+                "{}:/etc/caddy/Caddyfile:ro",
+                node_dir.path().join("Caddyfile").display()
+            ),
+            "-v",
+            &format!("{}:/etc/caddy/sites:ro", sites.display()),
+            CADDY_IMAGE,
+        ],
+    );
+    let node_address = format!("{}:80", Docker::address(&node));
+    let runner = Arc::new(TokioProcessRunner::new(COMMAND_TIMEOUT));
+    let routes = Arc::new(CaddyFileRouteManager::new(
+        sites.clone(),
+        Arc::new(DockerExecCaddyReloader::new(runner.clone(), node.clone())),
+    ));
+    let started = Instant::now();
+    while !docker(&["exec", &node, "caddy", "version"]).starts_with('v') {
+        assert!(
+            started.elapsed() < READY_TIMEOUT,
+            "node Caddy never started"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let deployment_id = Uuid::new_v4();
+    let sleeping = |project: &str, domain: &str, label: &str| SleepingRouteSpec {
+        project_id: project.parse().expect("uuid"),
+        deployment_id,
+        domain: domain.to_owned(),
+        custom_domains: Vec::new(),
+        page: SleepingRoutePage::Waking {
+            wake_url: wake_url("https://api.staging.sakala.dev", label).expect("wake URL"),
+        },
+        console_url: None,
+    };
+    let blog_serving = RouteSpec {
+        project_id: BLOG_PROJECT.parse().expect("uuid"),
+        deployment_id,
+        domain: BLOG.to_owned(),
+        custom_domains: Vec::new(),
+        upstreams: vec![app.clone()],
+        port: 3000,
+    };
+    routes
+        .activate_sleeping(&sleeping(BLOG_PROJECT, BLOG, "blog"), &NoopReporter)
+        .await
+        .expect("blog sleeps");
+    routes
+        .activate_sleeping(&sleeping(LATE_PROJECT, LATE, "late"), &NoopReporter)
+        .await
+        .expect("late sleeps");
+
+    let api = Arc::new(MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&api)
+        .await;
+
+    let etc = tempfile::tempdir().expect("tempdir");
+    let state = tempfile::tempdir().expect("tempdir");
+    let run = tempfile::tempdir().expect("tempdir");
+    write(&etc.path().join("Caddyfile"), HOLD_CADDYFILE);
+    write(&state.path().join("routes.caddy"), "");
+    write(&state.path().join("custom-domains.caddy"), "");
+    let edge = containers.run(
+        "crawl-edge",
+        &[
+            "-p",
+            "127.0.0.1::80",
+            "-v",
+            &format!("{}:/etc/caddy:ro", etc.path().display()),
+            "-v",
+            &format!("{}:/var/lib/sakala-edge:ro", state.path().display()),
+            "-v",
+            &format!("{}:{HOLD_SOCKET_DIR}", run.path().display()),
+            CADDY_IMAGE,
+        ],
+    );
+    let base = format!(
+        "http://{}/robots.txt",
+        docker(&["port", &edge, "80/tcp"])
+            .lines()
+            .next()
+            .expect("published port")
+    );
+    let started = Instant::now();
+    while !docker(&["exec", &edge, "caddy", "version"]).starts_with('v') {
+        assert!(
+            started.elapsed() < READY_TIMEOUT,
+            "Edge Caddy never started"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let table = json!({
+        "generated_at": "2026-12-12T03:00:00Z",
+        "revision": "crawl-smoke-1",
+        "expected_minimum_routes": 2,
+        "routes": [
+            { "host": BLOG, "project_id": BLOG_PROJECT, "upstreams": [node_address] },
+            { "host": LATE, "project_id": LATE_PROJECT, "upstreams": [node_address] },
+        ],
+        "expected_minimum_custom_routes": 1,
+        "custom_routes": [
+            { "host": CUSTOM, "project_id": BLOG_PROJECT, "upstreams": [node_address] },
+        ],
+    });
+    let routes_api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(ROUTES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&table))
+        .mount(&routes_api)
+        .await;
+    let socket = run.path().join("hold.sock");
+    let listener = HoldListener::bind(&socket).expect("hold socket");
+    let (index, served) = tokio::sync::watch::channel(HoldIndex::default());
+    let mut sync = EdgeSync::new(
+        RouteSource::new(
+            &Url::parse(&routes_api.uri()).expect("url"),
+            SecretString::new("smoke"),
+        )
+        .expect("client"),
+        RoutePolicy {
+            domain_suffixes: ProjectDomainSuffixes::default(),
+            upstreams: UpstreamAllowlist::default(),
+            forbidden_zones: ForbiddenZones::default(),
+        },
+        CaddyControl::new(
+            Arc::new(TokioProcessRunner::new(COMMAND_TIMEOUT)),
+            format!("docker exec {edge} caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile")
+                .parse()
+                .expect("command"),
+            format!("docker exec {edge} caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile")
+                .parse()
+                .expect("command"),
+        ),
+        EdgeFiles::new(state.path().to_path_buf()),
+        SyncTiming {
+            poll_interval: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(60),
+        },
+    )
+    .with_hold(
+        HoldRender {
+            socket: format!("{HOLD_SOCKET_DIR}/hold.sock").into(),
+            timeout: HOLD_TIMEOUT,
+            crawlers: true,
+        },
+        index,
+    );
+    let dns = SmokeDns::default();
+    let shutdown = CancellationToken::new();
+    let handler = tokio::spawn(
+        listener.serve(
+            Registry::new(
+                HttpBackend::new(Some(
+                    WakeUrlTemplate::parse(&format!(
+                        "{}/api/v1/public/projects/{{label}}/wake",
+                        api.uri()
+                    ))
+                    .expect("template"),
+                ))
+                .expect("client")
+                .with_crawlers(CrawlerVerifier::new(dns.clone())),
+                HoldLimits {
+                    timeout: HOLD_TIMEOUT,
+                    ..HoldLimits::default()
+                },
+                shutdown.clone(),
+            ),
+            served,
+            shutdown.clone(),
+        ),
+    );
+    assert_eq!(
+        sync.sync_once()
+            .await
+            .expect("real Caddy accepts the crawler blocks of both files"),
+        SyncOutcome::Applied
+    );
+    assert_eq!(sync.status().custom_routes_error, None);
+    let generated = std::fs::read_to_string(state.path().join("routes.caddy")).expect("routes");
+    println!("--- routes.caddy with crawlers\n{generated}");
+    assert!(generated.contains("header_up Sakala-Edge-Peer {http.request.remote.host}"));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    let started = Instant::now();
+    while crawl_visit(&client, &base, "unknown.sakala.app", "smoke", &[])
+        .await
+        .status
+        != StatusCode::NOT_FOUND
+    {
+        assert!(
+            started.elapsed() < READY_TIMEOUT,
+            "Edge never served the routes"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // 1. A Googlebot User-Agent from a peer that is not Googlebot, with a
+    // forged peer that is. Caddy overwrites the peer, so the handler checks
+    // the real one, fails it, and the request gets the waking page at once
+    // without a wake.
+    let page = crawl_visit(
+        &client,
+        &base,
+        BLOG,
+        GOOGLEBOT_UA,
+        &[(PEER_HEADER, FORGED_PEER), (HOLD_KIND_HEADER, CRAWLER_KIND)],
+    )
+    .await;
+    println!(
+        "unverified Googlebot: {} after {:?}",
+        page.status, page.took
+    );
+    assert!(page.is_waking_page(), "{} {}", page.status, page.body);
+    assert!(page.took < NOT_HELD, "held for {:?}", page.took);
+    assert_eq!(wakes_of(&api, "blog").await, 0);
+    let asked = dns.asked.lock().expect("asked").clone();
+    println!("peers looked up: {asked:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let peer = asked[0];
+    assert_ne!(
+        peer,
+        FORGED_PEER.parse::<std::net::IpAddr>().expect("ip"),
+        "the forged peer reached the handler"
+    );
+
+    // 2. The same peer as bingbot, now verified: robots.txt is held, the
+    // project woken, and the crawler gets the app.
+    *dns.bing.lock().expect("bing") = Some(peer);
+    let waker = wake_when_asked(api.clone(), routes.clone(), blog_serving, "blog", 0);
+    let held = crawl_visit(
+        &client,
+        &base,
+        BLOG,
+        BINGBOT_UA,
+        &[(PEER_HEADER, FORGED_PEER)],
+    )
+    .await;
+    waker.await.expect("fake agent");
+    println!("verified bingbot: {} after {:?}", held.status, held.took);
+    assert!(held.is_app(), "{} {}", held.status, held.body);
+    assert!(held.took >= NODE_START, "{:?}", held.took);
+    assert_eq!(wakes_of(&api, "blog").await, 1);
+
+    // 3. A verified crawler whose project does not come back in time gets
+    // the 503 waking page, never a 200.
+    let page = crawl_visit(&client, &base, LATE, BINGBOT_UA, &[]).await;
+    println!(
+        "verified bingbot, timed out: {} after {:?}",
+        page.status, page.took
+    );
+    assert!(page.is_waking_page(), "{} {}", page.status, page.body);
+    assert!(page.took >= HOLD_TIMEOUT, "{:?}", page.took);
+    assert!(wakes_of(&api, "late").await >= 1);
+
+    shutdown.cancel();
+    handler.await.expect("handler stopped");
 }

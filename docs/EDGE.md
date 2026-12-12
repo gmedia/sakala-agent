@@ -207,6 +207,7 @@ Semua variabel juga bisa diberikan sebagai flag CLI (`--api-url`, `--edge-token`
 | `SAKALA_EDGE_HOLD_MAX_PER_PROJECT` | `50` | Tahanan bersamaan per project, 1 sampai 2000. |
 | `SAKALA_EDGE_HOLD_MAX_TOTAL` | `500` | Tahanan bersamaan untuk semua project, minimal sebesar nilai per project dan paling banyak 2000. Batas atas itu, ditambah 64 koneksi cadangan dan socket lain milik Edge, tetap jauh di bawah `LimitNOFILE=4096` di unit. |
 | `SAKALA_EDGE_HOLD_SOCKET` | `/run/sakala-edge/hold.sock` | Unix socket handler tahan. Path absolut, hanya `[A-Za-z0-9/._-]`, karena ditulis ke `routes.caddy`. |
+| `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED` | `false` | `true` juga menahan request Googlebot dan bingbot yang lolos verifikasi DNS (lihat [Crawler mesin pencari](#crawler-mesin-pencari)). Hanya dibaca kalau `SAKALA_EDGE_HOLD_ENABLED=true`. Selain `true` dan `false` ditolak. Selama `false`, kedua file sama byte per byte dengan fitur tahan sebelum crawler bisa ditahan. Saat `true`, Edge membaca `/etc/resolv.conf` ketika start dan berhenti kalau gagal. |
 
 Edge tidak membaca file `.env` sendiri; systemd memberikannya lewat `EnvironmentFile`. Contoh ada di [`examples/edge/sakala-edge.env.example`](../examples/edge/sakala-edge.env.example).
 
@@ -411,7 +412,7 @@ GET + Sec-Fetch-Mode: navigate
       -> belum: pengunjung mendapat halaman tunggu seperti tanpa fitur ini
 ```
 
-Yang ditahan hanya `GET` dengan `Sec-Fetch-Mode: navigate`, yaitu browser yang membuka halaman. `fetch` dari SPA, `HEAD`, metode lain, upgrade WebSocket, dan bot yang tidak mengirim header itu langsung mendapat halaman tunggu.
+Yang ditahan hanya `GET` dengan `Sec-Fetch-Mode: navigate`, yaitu browser yang membuka halaman. `fetch` dari SPA, `HEAD`, metode lain, upgrade WebSocket, dan bot yang tidak mengirim header itu langsung mendapat halaman tunggu. Googlebot dan bingbot yang terverifikasi bisa ikut ditahan dengan flag tersendiri; lihat [Crawler mesin pencari](#crawler-mesin-pencari).
 
 ### Handler tahan
 
@@ -420,7 +421,7 @@ Yang ditahan hanya `GET` dengan `Sec-Fetch-Mode: navigate`, yaitu browser yang m
 - **Cek node.** Setiap 500 ms, Edge mengirim `HEAD /` dengan `Host` host yang ditahan ke setiap upstream route itu (timeout 2 detik, tanpa redirect). Project dianggap siap kalau tidak ada upstream yang menjawab dengan `Sakala-Sleeping: waking`. Error transport dihitung sebagai "tanpa penanda": tahanan dilepas dan proxy Caddy yang memutuskan jawabannya.
 - **Selesai.** Setiap tahanan menunggu sampai project siap, waktunya habis (`SAKALA_EDGE_HOLD_TIMEOUT_SECONDS`), wake ditolak, atau Edge berhenti, lalu mendapat 204. Handler tidak pernah menjawab selain 204. Tahanan yang waktunya habis membuat project masuk cooldown 120 detik, supaya reload halaman tunggu tidak ditahan berulang-ulang.
 
-Setiap tahanan yang dilepas menulis satu baris log `hold released` dengan `project_id`, `host`, `outcome`, dan `waited_ms`. Nilai `outcome`: `ready`, `timeout`, `over_project_cap`, `over_total_cap`, `cooldown`, `cannot_wake`, `no_wake_target`, `unknown_host`, `shutdown`, dan `cancelled` saat Caddy menutup koneksi sebelum tahanan selesai, misalnya karena pengunjung pergi. Setiap wake menulis `hold wake requested` dengan status dan `latency_ms`, atau `hold wake request failed`.
+Setiap tahanan yang dilepas menulis satu baris log `hold released` dengan `project_id`, `host`, `kind` (`navigation` atau `crawler`), `outcome`, dan `waited_ms`. Nilai `outcome`: `ready`, `timeout`, `over_project_cap`, `over_total_cap`, `cooldown`, `cannot_wake`, `no_wake_target`, `unknown_host`, `shutdown`, dan `cancelled` saat Caddy menutup koneksi sebelum tahanan selesai, misalnya karena pengunjung pergi. Request crawler menambah `over_crawler_cap` dan `crawler_unverified`, serta field `crawler`, `verified`, `verification`, dan `peer` (lihat [Crawler mesin pencari](#crawler-mesin-pencari)). Setiap wake menulis `hold wake requested` dengan status dan `latency_ms`, atau `hold wake request failed`.
 
 Handler membaca daftar host dari tabel yang terakhir diterima Caddy, bukan dari respons API yang belum diterapkan. Saat start, socket lama (hanya kalau memang socket) dihapus, socket baru di-bind sebelum sync pertama, lalu diberi mode `0666` supaya Caddy yang berjalan sebagai user lain bisa terhubung. Direktorinya (`RuntimeDirectory=sakala-edge`, `0755`) yang menjaga file itu tidak bisa diganti orang lain. Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket, lalu semua tahanan dilepas dengan 204 dan koneksi yang menganggur ditutup.
 
@@ -478,6 +479,68 @@ Setelah socket gagal sekali, Caddy tidak memakainya selama 5 detik (`fail_durati
 
 Handler menerima paling banyak `SAKALA_EDGE_HOLD_MAX_TOTAL` ditambah 64 koneksi sekaligus; koneksi di atas itu langsung ditutup dan Caddy mengirim request-nya ke node. Handler menutup koneksi yang 30 detik tidak mengirim kepala request. Di hyper 1.9 batas ini juga berlaku untuk koneksi keep-alive yang menganggur menunggu request berikutnya, jadi blok tahan memberi transport Caddy `keepalive 10s`: Caddy selalu menutup koneksi yang menganggur lebih dulu, dan tidak pernah mengirim request ke koneksi yang sedang ditutup handler (Caddy akan menghitungnya sebagai handler gagal dan menghindari socket selama `fail_duration`). Saat SIGTERM, handler berhenti mendengarkan dan menghapus socket sebelum menunggu tahanan selesai, jadi navigasi baru langsung jatuh ke node, tidak menunggu di antrean koneksi.
 
+### Crawler mesin pencari
+
+Dengan `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED=true` (hanya bersama `SAKALA_EDGE_HOLD_ENABLED=true`), Edge juga menahan dan membangunkan project untuk Googlebot dan bingbot, tetapi hanya setelah alamat pengirimnya terbukti milik crawler itu. Alasannya dari dokumentasi Google Search Central: 503 yang berulang membuat crawl melambat dan lama-lama URL dibuang dari index, dan 503 pada `robots.txt` membuat Google berhenti meng-crawl situs itu selama 12 jam. Karena itu yang ditahan adalah setiap `GET` dengan `User-Agent` yang menyebut crawler, untuk path apa pun, termasuk `robots.txt`, bukan hanya navigasi. Desainnya ada di `audit/DESIGN_SEO_SLEEP_2026-12-11.md` bagian c.
+
+**Blok di file route.** Setiap route, dan setiap site custom domain yang punya node, mendapat blok kedua setelah blok navigasi:
+
+```caddyfile
+@sakala_crawler_blog_sakala_app {
+	host blog.sakala.app
+	method GET
+	header_regexp User-Agent (?i)\b(googlebot|bingbot)\b
+}
+handle @sakala_crawler_blog_sakala_app {
+	# sama dengan blok navigasi, kecuali di proxy ke handler:
+	reverse_proxy unix//run/sakala-edge/hold.sock 10.0.47.201:8180 {
+		lb_policy first
+		lb_try_duration 35s
+		lb_try_interval 100ms
+		fail_duration 5s
+		header_up Sakala-Edge-Hold crawler
+		header_up Sakala-Edge-Peer {http.request.remote.host}
+		transport http {
+		...
+```
+
+`{http.request.remote.host}` adalah peer TCP koneksi yang dilihat Caddy, bukan `X-Forwarded-For` atau `client_ip`, dan `header_up` menimpa nilai apa pun yang dikirim klien, jadi klien tidak bisa menyebut alamat crawler sungguhan sebagai peer-nya. Proxy ke handler di blok navigasi mendapat `header_up Sakala-Edge-Hold navigation`, jadi navigasi juga tidak bisa mengaku crawler. Blok navigasi ada di depan, sehingga browser yang `User-Agent`-nya menyebut crawler tetap ditahan sebagai navigasi seperti sebelumnya. Matcher-nya memakai awalan `@sakala_crawler_` (dan `@sakala_crawler` di site custom domain), yang berbeda dari awalan matcher lain sebelum nama host dimulai.
+
+**Verifikasi**, mengikuti cara yang didokumentasikan Google dan Bing:
+
+1. Keluarga crawler diambil dari `User-Agent`: kata `googlebot` atau `bingbot` utuh, huruf besar dan kecil sama saja, seperti regex di blok. Kalau tidak ada atau keduanya ada, request tidak diverifikasi.
+2. Reverse lookup (PTR) alamat peer. Paling banyak 3 nama pertama yang dilihat. Sebuah nama hanya dihitung kalau berada di bawah domain crawler itu, dicocokkan di batas label: `googlebot.com` untuk Googlebot dan `search.msn.com` untuk bingbot. `evilgooglebot.com`, `googlebot.com.contoh.id`, dan domain itu sendiri tidak dihitung. `google.com` dan `googleusercontent.com` sengaja tidak diterima, karena keduanya juga memuat host yang bukan Googlebot. Alamat Bing tidak lolos sebagai Googlebot, dan sebaliknya.
+3. Forward lookup nama itu, dalam huruf kecil dan sebagai FQDN sehingga search domain host tidak pernah ditambahkan: A untuk peer IPv4 dan AAAA untuk IPv6. Hasilnya harus memuat alamat peer. Pemilik reverse zone sebuah alamat bisa menulis nama apa pun di PTR-nya, tetapi tidak bisa menulis forward zone `googlebot.com`.
+4. Peer IPv4 yang datang sebagai `::ffff:a.b.c.d` diperlakukan sebagai alamat IPv4-nya.
+
+Lookup memakai resolver host dari `/etc/resolv.conf` lewat `hickory-resolver`, tanpa file hosts, dan setiap lookup dibatasi 2 detik. Lookup yang gagal atau habis waktu dihitung tidak lolos. Request yang tidak lolos langsung dilepas dengan outcome `crawler_unverified`, tidak membangunkan apa pun, tidak memakai slot, dan mendapat halaman tunggu dari node seperti tanpa fitur ini. Request yang lolos masuk admission yang sama dengan navigasi dan memakai loop wake project yang sama, termasuk cooldown.
+
+**Batas.**
+
+| Batas | Nilai | Keterangan |
+| --- | --- | --- |
+| Tahanan crawler per project | 5 | Juga dihitung di `SAKALA_EDGE_HOLD_MAX_PER_PROJECT` dan `SAKALA_EDGE_HOLD_MAX_TOTAL`, jadi crawler tidak pernah mengambil lebih dari yang bisa diambil navigasi. Request ke-6 dilepas dengan `over_crawler_cap`. |
+| Cache hasil positif | 6 jam | Per keluarga crawler dan alamat. |
+| Cache hasil negatif | 1 jam | Termasuk lookup yang gagal, jadi satu alamat palsu paling banyak memicu satu putaran lookup per jam. |
+| Isi cache | 10.000 entri | Cache `moka`; saat penuh, entri yang jarang dipakai dibuang lebih dulu, sehingga crawler yang sering datang tetap tersimpan. |
+| Verifikasi bersamaan | 16 | Satu verifikasi adalah satu reverse lookup beserta forward lookup-nya. Request dari alamat yang sedang diverifikasi menunggu verifikasi itu, bukan memulai yang baru. Kalau 16 sudah berjalan, request dilepas tanpa wake (`verification` `lookups_busy`), dan hasil itu tidak di-cache. |
+| Lama tahanan | `SAKALA_EDGE_HOLD_TIMEOUT_SECONDS` | Dihitung sejak handler menerima request, waktu verifikasi termasuk. |
+
+Saat waktu habis, Caddy mem-proxy request ke node sekali lagi seperti navigasi, jadi crawler mendapat halaman tunggu 503 dengan `Retry-After` dan `X-Robots-Tag: noindex`, tidak pernah 200. Halaman 200 yang isinya "sedang dinyalakan" akan dianggap soft 404.
+
+**Log.** Baris `hold released` untuk request crawler memuat `kind=crawler`, `crawler` (`googlebot` atau `bingbot`, kosong kalau `User-Agent` tidak menyebut tepat satu), `verified`, `verification`, dan `peer`. `verification` bernilai `verified`, `not_crawler_name` (tidak ada PTR di bawah domain crawler), `forward_mismatch` (ada, tetapi forward lookup-nya tidak kembali ke peer), `lookup_failed`, `lookups_busy`, `no_crawler`, atau `no_peer`. `peer` berisi alamat lengkap hanya kalau terverifikasi, karena alamat crawler bersifat publik; untuk yang lain hanya jaringannya, `/24` untuk IPv4 dan `/48` untuk IPv6.
+
+**Di belakang proxy lain.** Request yang sampai ke Edge lewat proxy lain, misalnya custom domain yang ditaruh penyewanya di belakang Cloudflare, punya proxy itu sebagai peer, bukan crawler-nya. Verifikasinya selalu gagal, jadi crawler di domain seperti itu mendapat halaman tunggu seperti tanpa fitur ini. Ini aman karena tidak ada yang dibangunkan tanpa bukti, dan memang disengaja: Edge tidak mempercayai header forwarded dari siapa pun. Hal yang sama berlaku kalau `*.sakala.app` sendiri suatu saat di-proxy CDN di depan Edge.
+
+**Penyalahgunaan.**
+
+| Kasus | Hasil |
+| --- | --- |
+| `User-Agent` Googlebot dari alamat sembarang | Verifikasi gagal, satu putaran lookup lalu cache negatif 1 jam. Banjir alamat baru mentok di 16 verifikasi bersamaan dan dilepas tanpa wake. |
+| Klien menulis `Sakala-Edge-Peer` atau `Sakala-Edge-Hold` sendiri | Ditimpa Caddy di kedua blok. |
+| PTR milik penyerang menunjuk ke nama `…googlebot.com` | Forward lookup tidak kembali ke alamat penyerang. |
+| Googlebot asli membangunkan banyak project | Dibatasi kuota container di API (409 melepas tahanan dan memulai cooldown) dan cooldown 120 detik. |
+
 ### Kompatibilitas dan rollback
 
 | Kombinasi | Hasil |
@@ -486,9 +549,11 @@ Handler menerima paling banyak `SAKALA_EDGE_HOLD_MAX_TOTAL` ditambah 64 koneksi 
 | Project yang sudah tidur sebelum Agent di-upgrade | File route lamanya tidak berpenanda; baru ditahan setelah tidur berikutnya. |
 | Agent baru dengan Edge lama atau tanpa Edge | Header tambahan tidak berpengaruh. |
 | `SAKALA_EDGE_HOLD_ENABLED=false` | Render identik byte per byte dengan versi tanpa fitur ini, jadi tidak ada reload Caddy. |
+| `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED=false` | Render identik byte per byte dengan fitur tahan v0.21.0 dan v0.22.0, dan handler mengabaikan header `Sakala-Edge-Hold`. |
+| Rollback Edge ke versi tanpa crawler | Blok crawler hilang pada render pertama; crawler kembali langsung mendapat halaman tunggu. |
 | Rollback Edge ke versi sebelumnya | Render biasa. Tahanan yang sedang berjalan jatuh ke node dan mendapat halaman tunggu. |
 
-Untuk mematikan fitur, set `SAKALA_EDGE_HOLD_ENABLED=false` lalu restart `sakala-edge`. Sync pertamanya menulis ulang kedua file tanpa blok tahan dan me-reload Caddy.
+Untuk mematikan fitur, set `SAKALA_EDGE_HOLD_ENABLED=false` lalu restart `sakala-edge`. Sync pertamanya menulis ulang kedua file tanpa blok tahan dan me-reload Caddy. Untuk mematikan hanya penahanan crawler, set `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED=false` lalu restart; navigasi tetap ditahan.
 
 ## Instalasi dengan systemd
 
@@ -508,6 +573,6 @@ cargo test -p sakala-edge
 cargo test -p sakala-edge --test edge_caddy_smoke_test -- --ignored --nocapture
 ```
 
-`cargo test -p sakala-edge` juga menjalankan `edge_hold_test`, yang mengirim request HTTP/1.1 mentah ke socket handler tahan dengan wiremock sebagai endpoint wake dan node: tahanan dilepas setelah node berhenti menjawab waking, wake dikirim tanpa kredensial dan body dengan `User-Agent` Edge, cek node memakai `Host` apa adanya, 409 melepas tahanan dan memulai cooldown, 403 melepas tahanan seketika, host yang tidak dikenal langsung dilepas, shutdown menjawab semua tahanan dan menghapus socket, serta bind hanya mengganti socket lama, bukan file lain. Unit test registry berjalan dengan jam yang dijeda (cap per project dan total, timeout lalu cooldown, 409, 404, wake yang diulang dan dibagi bersama, lepas saat cek pertama tanpa penanda, shutdown).
+`cargo test -p sakala-edge` juga menjalankan `edge_hold_test`, yang mengirim request HTTP/1.1 mentah ke socket handler tahan dengan wiremock sebagai endpoint wake dan node: tahanan dilepas setelah node berhenti menjawab waking, wake dikirim tanpa kredensial dan body dengan `User-Agent` Edge, cek node memakai `Host` apa adanya, 409 melepas tahanan dan memulai cooldown, 403 melepas tahanan seketika, host yang tidak dikenal langsung dilepas, shutdown menjawab semua tahanan dan menghapus socket, serta bind hanya mengganti socket lama, bukan file lain. Unit test registry berjalan dengan jam yang dijeda (cap per project dan total, timeout lalu cooldown, 409, 404, wake yang diulang dan dibagi bersama, lepas saat cek pertama tanpa penanda, shutdown, cap crawler di dalam cap project, crawler yang tidak lolos tidak memakai slot dan tidak membangunkan, timeout crawler dihitung sejak request diterima). Untuk crawler, `edge_hold_test` memakai resolver palsu lewat trait `Resolver`: crawler terverifikasi ditahan dan membangunkan project; yang tidak terverifikasi langsung dilepas tanpa wake dan dilihat dari cache negatif pada request berikutnya; navigasi yang `User-Agent`-nya menyebut crawler ditahan sebagai navigasi tanpa lookup; tanpa flag crawler, header `Sakala-Edge-Hold` diabaikan; dan crawler ke-6 dilepas seketika sementara navigasi tetap mendapat slot. Unit test verifier memakai resolver palsu yang sama untuk pencocokan di batas label, PTR milik penyerang, batas 3 nama PTR, lookup gagal dan lambat, TTL cache positif dan negatif, kapasitas cache, batas 16 verifikasi yang tidak di-cache, dan satu lookup untuk banyak request dari alamat yang sama. Test unit render membuktikan blok crawler dan `header_up`-nya, dan bahwa dengan flag mati kedua file identik dengan render sebelumnya. `real_dns_verifies_googlebot_and_nothing_else` (opt-in, `--ignored`, butuh DNS internet) memverifikasi `66.249.66.1` sebagai Googlebot lewat resolver host sungguhan dan menolak `8.8.8.8`.
 
-Test kedua opt-in karena butuh Docker dan `caddy:2.11.3-alpine`. Test pertamanya menjalankan Caddy sungguhan dengan Caddyfile statis yang mengimport file hasil Edge (satu site HTTP dan satu site `tls internal`), memvalidasi dan me-reload lewat `docker exec`, lalu memastikan request terbagi ke dua upstream, host tanpa route mendapat 404, dan mematikan satu upstream tidak menggagalkan request berikutnya. Test keduanya mendefinisikan snippet `sakala_custom_domain_tls` dengan `tls internal`, menerapkan tabel dengan dua custom domain, lalu memastikan lewat HTTPS dengan SNI masing-masing bahwa domain dengan upstream sampai ke aplikasi dengan `Host` asli, `X-Forwarded-Proto: https`, dan `X-Forwarded-For` buatan pengunjung ditimpa, domain tanpa upstream menjawab 404 dari snippet `sakala_not_found` beserta header-nya, HTTP diarahkan ke HTTPS, dan route project tetap jalan. Test ketiganya, `real_caddy_holds_a_navigation_until_the_node_wakes`, menjalankan router node sungguhan yang melayani halaman tidur asli dari runtime, handler tahan di proses test, dan Caddy Edge dengan blok tahan, lalu membuktikan: navigasi mendapat 200 setelah node bangun; GET tanpa `Sec-Fetch-Mode`, POST, dan HEAD langsung mendapat 503; halaman unavailable tidak ditahan; reload Caddy saat tahanan berjalan tidak menunggu tahanan itu dan tahanannya tetap mendapat aplikasi; custom domain ditahan lewat HTTPS dan membangunkan project lewat label route project-nya; timeout menghasilkan halaman tunggu dan navigasi berikutnya tidak ditahan; socket yang tidak ada, socket basi, dan handler yang mati di tengah tahanan menghasilkan halaman tunggu, bukan 502; serta dengan fitur mati kedua file sama persis dengan render tanpa fitur ini dan tidak ada yang ditahan.
+Test kedua opt-in karena butuh Docker dan `caddy:2.11.3-alpine`. Test pertamanya menjalankan Caddy sungguhan dengan Caddyfile statis yang mengimport file hasil Edge (satu site HTTP dan satu site `tls internal`), memvalidasi dan me-reload lewat `docker exec`, lalu memastikan request terbagi ke dua upstream, host tanpa route mendapat 404, dan mematikan satu upstream tidak menggagalkan request berikutnya. Test keduanya mendefinisikan snippet `sakala_custom_domain_tls` dengan `tls internal`, menerapkan tabel dengan dua custom domain, lalu memastikan lewat HTTPS dengan SNI masing-masing bahwa domain dengan upstream sampai ke aplikasi dengan `Host` asli, `X-Forwarded-Proto: https`, dan `X-Forwarded-For` buatan pengunjung ditimpa, domain tanpa upstream menjawab 404 dari snippet `sakala_not_found` beserta header-nya, HTTP diarahkan ke HTTPS, dan route project tetap jalan. Test ketiganya, `real_caddy_holds_a_navigation_until_the_node_wakes`, menjalankan router node sungguhan yang melayani halaman tidur asli dari runtime, handler tahan di proses test, dan Caddy Edge dengan blok tahan, lalu membuktikan: navigasi mendapat 200 setelah node bangun; GET tanpa `Sec-Fetch-Mode`, POST, dan HEAD langsung mendapat 503; halaman unavailable tidak ditahan; reload Caddy saat tahanan berjalan tidak menunggu tahanan itu dan tahanannya tetap mendapat aplikasi; custom domain ditahan lewat HTTPS dan membangunkan project lewat label route project-nya; timeout menghasilkan halaman tunggu dan navigasi berikutnya tidak ditahan; socket yang tidak ada, socket basi, dan handler yang mati di tengah tahanan menghasilkan halaman tunggu, bukan 502; serta dengan fitur mati kedua file sama persis dengan render tanpa fitur ini dan tidak ada yang ditahan. Test keempatnya, `real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself`, menyalakan blok crawler dengan resolver palsu yang menganggap `66.249.66.1` Googlebot, lalu membuktikan: Caddy menerima blok crawler di kedua file; `GET /robots.txt` dengan `User-Agent` Googlebot dan `Sakala-Edge-Peer: 66.249.66.1` palsu dari klien langsung mendapat 503 tanpa wake, dan handler hanya pernah menanyakan peer TCP sungguhan; peer yang sama sebagai bingbot terverifikasi ditahan, membangunkan project, dan mendapat aplikasinya; dan crawler terverifikasi yang project-nya tidak bangun tepat waktu mendapat halaman tunggu 503 setelah timeout.
