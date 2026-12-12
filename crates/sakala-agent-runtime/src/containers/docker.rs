@@ -28,16 +28,17 @@ use crate::{
     atomic_file::{self, FileMode},
     containers::limits::docker_cpu_value,
     containers::{
-        ClaimProject, ContainerEngine, FailureOutput, ImageCleanup, ImageRetention, IsActiveOneOff,
-        ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit, OneOffRole,
-        ProbeTarget, ResourceSafetyConfig, RoutedWorkload, RunContainerRequest, UnfollowedWorkload,
+        ClaimProject, ContainerEngine, FailureOutput, FilesImages, ImageCleanup, ImageRetention,
+        IsActiveOneOff, ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit,
+        OneOffRole, ProbeTarget, ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
+        ServedImages, UnfollowedWorkload,
         images::{
             ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
             InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
             adopt_unlabelled_images, owned_references, parse_container_usage, parse_image_inspect,
             parse_image_labels, parse_image_list, parse_project_containers,
-            previous_image_reference, replaced_image, select_project_images, select_stale_images,
-            with_named_images,
+            previous_image_reference, replaced_image_with_files, select_project_images,
+            select_stale_images, with_named_images,
         },
         log_followers::{FollowFrom, LogFollowers, TimestampedLines, docker_since},
         metrics::{
@@ -56,7 +57,7 @@ use crate::{
 use serde::Deserialize;
 
 const MANAGED_LABEL: &str = "dev.sakala.managed=true";
-const AGENT_ID_LABEL: &str = "dev.sakala.agent-id";
+pub(crate) const AGENT_ID_LABEL: &str = "dev.sakala.agent-id";
 const DOMAIN_LABEL: &str = "dev.sakala.domain";
 const PORT_LABEL: &str = "dev.sakala.port";
 const COMMAND_ID_LABEL: &str = "dev.sakala.command-id";
@@ -255,6 +256,9 @@ pub struct DockerContainerEngine {
     /// Restarts already written to the operator log, by container.
     logged_restarts: Mutex<HashMap<String, u32>>,
     log_followers: LogFollowers,
+    /// The images routes serve files from, which image GC keeps like images
+    /// containers use. `None` leaves GC to containers alone.
+    served_images: Option<Arc<dyn ServedImages>>,
 }
 
 impl DockerContainerEngine {
@@ -370,6 +374,12 @@ impl DockerContainerEngine {
                     .await?,
             );
         }
+        // After the containers, so a deployment that just moved from a
+        // container to files is seen one way or the other. A failure stops
+        // the run: without it, a site's live image would look unused.
+        if let Some(served) = &self.served_images {
+            usage.add_served(served.served_images().await?);
+        }
         Ok(Some((listed, inspected, usage)))
     }
 
@@ -441,7 +451,16 @@ impl DockerContainerEngine {
             stop_grace: StopGrace::default(),
             logged_restarts: Mutex::new(HashMap::new()),
             log_followers: LogFollowers::new(OffsetDateTime::now_utc()),
+            served_images: None,
         }
+    }
+
+    /// Makes image GC keep the images `served` names, and their projects'
+    /// previous images, as it keeps the images containers use.
+    #[must_use]
+    pub fn with_served_images(mut self, served: Arc<dyn ServedImages>) -> Self {
+        self.served_images = Some(served);
+        self
     }
 
     /// Replaces the default [`StopGrace`].
@@ -1846,6 +1865,7 @@ impl ContainerEngine for DockerContainerEngine {
         &self,
         project_id: Uuid,
         current: &[String],
+        files: FilesImages<'_>,
     ) -> Result<Option<String>, RuntimeError> {
         let list = CommandSpec::new("docker")
             .arg("ps")
@@ -1857,28 +1877,31 @@ impl ContainerEngine for DockerContainerEngine {
             .arg("--filter")
             .arg(format!("label={PROJECT_ID_LABEL}={project_id}"));
         let ids = self.read_docker(&list, "project container listing").await?;
-        if ids.trim().is_empty() {
+        if ids.trim().is_empty() && files.replaced.is_none() {
             return Ok(None);
         }
-        let mut inspect = CommandSpec::new("docker")
-            .arg("container")
-            .arg("inspect")
-            .arg("--format")
-            .arg(ProjectContainerRow::template());
-        for id in ids.split_whitespace() {
-            inspect = inspect.arg(id);
+        let mut containers = Vec::new();
+        if !ids.trim().is_empty() {
+            let mut inspect = CommandSpec::new("docker")
+                .arg("container")
+                .arg("inspect")
+                .arg("--format")
+                .arg(ProjectContainerRow::template());
+            for id in ids.split_whitespace() {
+                inspect = inspect.arg(id);
+            }
+            // A one-off container runs the image it was given, which says
+            // nothing about which image the deployment replaced.
+            containers = parse_project_containers(
+                &self
+                    .read_docker(&inspect, "project container inspection")
+                    .await?,
+            )?
+            .into_iter()
+            .filter(|container| !container.one_off)
+            .collect::<Vec<_>>();
         }
-        // A one-off container runs the image it was given, which says
-        // nothing about which image the deployment replaced.
-        let containers = parse_project_containers(
-            &self
-                .read_docker(&inspect, "project container inspection")
-                .await?,
-        )?
-        .into_iter()
-        .filter(|container| !container.one_off)
-        .collect::<Vec<_>>();
-        let Some(image) = replaced_image(&containers, current) else {
+        let Some(image) = replaced_image_with_files(&containers, current, files) else {
             return Ok(None);
         };
         let listed = self.image_listing(Some(project_id)).await?;

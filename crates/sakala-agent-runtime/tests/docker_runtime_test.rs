@@ -13297,3 +13297,197 @@ async fn a_custom_domain_another_project_serves_fails_the_deployment_before_the_
     assert!(runner.commands.lock().expect("command lock").is_empty());
     assert!(!route_path(&config, PROJECT).exists());
 }
+
+/// What a deployment did, with the temporary directory written as `<temp>`
+/// so two runs in different directories compare.
+struct DeploymentTrace {
+    commands: Vec<String>,
+    route: String,
+    result: serde_json::Value,
+    events: Vec<String>,
+}
+
+async fn trace_deployment(
+    static_files_configured: bool,
+    payload_static_files: Option<serde_json::Value>,
+) -> DeploymentTrace {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let mut config = runtime_config(&temp);
+    if static_files_configured {
+        config.static_files = Some(sakala_agent_runtime::static_files::StaticFilesConfig {
+            host_dir: temp.path().join("static"),
+            router_dir: "/srv/sakala-static".into(),
+            limits: sakala_agent_runtime::static_files::ExtractLimits {
+                max_bytes: 1_024,
+                max_entries: 16,
+            },
+        });
+    }
+    let runner = Arc::new(FakeRunner::new(true));
+    let reporter = Arc::new(RecordingReporter::default());
+    let executor = DockerRuntimeExecutor::with_runner(config.clone(), runner.clone());
+    let mut command = deploy_command("auto");
+    if let Some(value) = payload_static_files {
+        command.payload["static_files"] = value;
+    }
+    let output = dispatch(executor, &command, Arc::clone(&reporter))
+        .await
+        .expect("deployment should complete");
+    let temp_path = temp.path().display().to_string();
+    // A log follower is spawned, so it may or may not have run yet.
+    let commands = runner
+        .commands
+        .lock()
+        .expect("command lock")
+        .iter()
+        .filter(|command| !is_log_follower(command))
+        .map(|command| {
+            format!(
+                "{} {}",
+                command.program,
+                command
+                    .args
+                    .iter()
+                    .map(|argument| {
+                        without_build_directory_id(
+                            &argument.to_string_lossy().replace(&temp_path, "<temp>"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+        .collect();
+    let route = fs::read_to_string(route_path(&config, PROJECT)).expect("route");
+    let events = reporter
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .map(|event| event.event_type.clone())
+        .collect();
+    DeploymentTrace {
+        commands,
+        route,
+        result: output.result,
+        events,
+    }
+}
+
+/// The Dockerfile build directory is named after a fresh UUID per build.
+fn without_build_directory_id(argument: &str) -> String {
+    const PREFIX: &str = "/dockerfile-";
+    const UUID_LENGTH: usize = 36;
+    match argument.find(PREFIX) {
+        Some(start) if argument.len() >= start + PREFIX.len() + UUID_LENGTH => format!(
+            "{}{PREFIX}<id>{}",
+            &argument[..start],
+            &argument[start + PREFIX.len() + UUID_LENGTH..]
+        ),
+        _ => argument.to_owned(),
+    }
+}
+
+/// With static files off on the node, or not asked for, a deployment runs
+/// exactly the commands, writes exactly the route, and reports exactly the
+/// result it did before static files existed. Only a payload that asks for
+/// them gets `serving` back, and it says `container`.
+#[tokio::test]
+async fn static_files_off_or_not_asked_for_deploy_exactly_as_before() {
+    let before = trace_deployment(false, None).await;
+    assert!(before.result.get("serving").is_none());
+    for (configured, asked) in [
+        (true, None),
+        (true, Some(json!(false))),
+        (false, Some(json!(false))),
+        (false, Some(json!("yes"))),
+        (false, Some(serde_json::Value::Null)),
+    ] {
+        let trace = trace_deployment(configured, asked.clone()).await;
+        assert_eq!(trace.commands, before.commands, "{configured} {asked:?}");
+        assert_eq!(trace.route, before.route, "{configured} {asked:?}");
+        assert_eq!(trace.result, before.result, "{configured} {asked:?}");
+        assert_eq!(trace.events, before.events, "{configured} {asked:?}");
+    }
+    // Asked for on a node that serves no static files, or whose preflight has
+    // not passed yet: the same deployment, and the result says so.
+    for configured in [false, true] {
+        let trace = trace_deployment(configured, Some(json!(true))).await;
+        assert_eq!(trace.commands, before.commands, "{configured}");
+        assert_eq!(trace.route, before.route, "{configured}");
+        assert_eq!(trace.events, before.events, "{configured}");
+        let mut expected = before.result.clone();
+        expected["serving"] = json!("container");
+        assert_eq!(trace.result, expected, "{configured}");
+    }
+}
+
+fn files_route_content() -> String {
+    format!(
+        "# Managed by sakala-agent for project {PROJECT} deployment {DEPLOYMENT} (files).\n\
+         portfolio.run.sakala.localhost:80 {{\n\
+         \t# Image sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+         \troot * /srv/sakala-static/{PROJECT}/{DEPLOYMENT}\n\
+         \trespond /health 200\n\
+         }}\n"
+    )
+}
+
+#[tokio::test]
+async fn a_project_served_as_files_refuses_to_sleep_and_keeps_its_route() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let config = runtime_config(&temp);
+    let route = write_route(&config, PROJECT, &files_route_content());
+    let runner = Arc::new(FakeRunner::new(true));
+    let executor = DockerRuntimeExecutor::with_runner(config, runner.clone());
+
+    let error = RuntimeExecutor::sleep_project(
+        &executor,
+        sleep_request(SleepingPage::Waking),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect_err("a site served as files never sleeps");
+
+    assert_eq!(error.code(), "static_files_never_sleep");
+    assert_eq!(
+        fs::read_to_string(route).expect("route"),
+        files_route_content()
+    );
+    assert!(
+        runner.commands.lock().expect("command lock").is_empty(),
+        "nothing is stopped or reloaded"
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_project_served_as_files_removes_its_route_and_folders() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let mut config = runtime_config(&temp);
+    let static_dir = temp.path().join("static");
+    config.static_files = Some(sakala_agent_runtime::static_files::StaticFilesConfig {
+        host_dir: static_dir.clone(),
+        router_dir: "/srv/sakala-static".into(),
+        limits: sakala_agent_runtime::static_files::ExtractLimits {
+            max_bytes: 1_024,
+            max_entries: 16,
+        },
+    });
+    let route = write_route(&config, PROJECT, &files_route_content());
+    let site = static_dir.join(PROJECT).join(DEPLOYMENT);
+    fs::create_dir_all(&site).expect("site");
+    fs::write(site.join("index.html"), "home").expect("index");
+    let executor = DockerRuntimeExecutor::with_runner(config, Arc::new(FakeRunner::new(true)));
+
+    let output = RuntimeExecutor::stop_project(
+        &executor,
+        lifecycle_request(),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("stop should succeed");
+
+    assert_eq!(output.result["status"], "already_stopped");
+    assert!(!route.exists());
+    assert!(!static_dir.join(PROJECT).exists());
+}

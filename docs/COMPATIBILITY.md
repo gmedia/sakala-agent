@@ -582,6 +582,35 @@ Rolling the Agent back: an older Agent sends no probes, and the API moves its pr
 to `not_monitored` once their last check is older than its stale threshold. Nothing on
 the node needs cleaning up.
 
+## Revision 4 additions for static sites without a container
+
+Still revision 4. Everything is off unless the operator sets `SAKALA_STATIC_FILES_DIR`
+and the API sends `static_files: true`; with either missing, every command, route file,
+and result is byte for byte what it was before.
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `static-files` | Advertised by the `docker` runtime when `SAKALA_STATIC_FILES_DIR` is set and the `static-files` preflight check passes (the router reads back a file the Agent wrote). | Not advertised by `noop`, nor when the check fails; the Agent then still starts. |
+| Payload field `static_files` on `DeployProject` | Honoured only as JSON `true`. | Anything else, `null` and missing included, runs a container and never fails the payload. The API must only send it to a node with the capability. |
+| Result field `serving` on `DeployProject` | `files` or `container`. | Present only when the payload carried `static_files: true`. |
+| Events `deployment.static_files.served`, `deployment.static_files.skipped` | Sent on a files deployment, and on one that falls back to a container. | `skipped` carries `metadata.reason`, one of `builder_not_railpack`, `custom_commands`, `image_command`, `caddyfile_changed`, `root_outside_app`, `unsupported_entry`, `too_large`, `too_many_entries`, `copy_failed`. |
+| `error_code` value `static_files_never_sleep` | Sent on `fail` of `SleepProject` for a project whose route serves files. | Nothing changed. The API should never send that command for such a project. |
+| Route marker `(files)` | Written for a deployment served as files. | The route records the image ID on its third line; image GC keeps that image and the project's previous one. Never reported as a stale route. |
+
+New configuration: `SAKALA_STATIC_FILES_DIR`, `SAKALA_STATIC_FILES_ROUTER_DIR`,
+`SAKALA_STATIC_FILES_MAX_MB`, `SAKALA_STATIC_FILES_MAX_ENTRIES`, see
+[Configuration](CONFIGURATION.md#situs-statis-tanpa-container). The router needs the
+folder mounted read-only at `SAKALA_STATIC_FILES_ROUTER_DIR`.
+
+Rolling the Agent back: an older Agent does not recognise the `(files)` marker, so it
+neither removes such a route nor protects its image from image GC, and its stop leaves
+the route serving. Before downgrading, turn the API flag off and redeploy every project
+served as files, so each runs as a container again, then check that no file in
+`SAKALA_CADDY_SITES_DIR` has `(files).` on its first line. Turning
+`SAKALA_STATIC_FILES_DIR` off without a downgrade is safe for routes and images: the
+Agent still reads `(files)` routes, refuses to sleep them, and keeps their images, but
+it no longer removes their folders when the project moves back to a container or stops.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.

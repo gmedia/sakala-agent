@@ -15,14 +15,37 @@ use crate::{
     RuntimeError, RuntimeReporter,
     atomic_file::{self, FileMode},
     routing::{
-        CaddyReloader, KnownRoutes, ROUTER_PORT, RouteIdentity, RouteManager, RouteSpec,
-        SLEEPING_HEADER, SleepingRouteSpec, site_addresses, sleeping_page,
+        CaddyReloader, FilesRoute, FilesRouteSpec, KnownRoutes, ROUTER_PORT, RouteIdentity,
+        RouteManager, RouteSpec, SLEEPING_HEADER, SleepingRouteSpec, site_addresses, sleeping_page,
     },
+    static_files::is_image_id,
 };
 use sakala_agent_core::ports::RuntimeStaleRoute;
 
+use crate::containers::{ServedImage, ServedImages};
+
 const MANAGED_ROUTE_PREFIX: &str = "# Managed by sakala-agent for project ";
 const SLEEPING_MARKER: &str = " (sleeping)";
+/// Marks a route that serves a deployment's files instead of a container.
+const FILES_MARKER: &str = " (files)";
+/// The comment line, right after the address line, of a route that serves
+/// files: the ID of the image its files came from, for image GC.
+const FILES_IMAGE_COMMENT: &str = "\t# Image ";
+/// What every route that serves files writes after its root, as Railpack's
+/// static-site templates do (see `static_files::classify`): `/health` answered
+/// by the router, the template's headers without `Server`, `.git` and `.env*`
+/// hidden, and gzip and zstd.
+const FILES_HEALTH: &str = "\trespond /health 200\n";
+const FILES_SERVER_HEADER_REMOVAL: &str = "-Server";
+const FILES_HIDDEN: [&str; 2] = [".git", ".env*"];
+const FILES_ENCODINGS: [&str; 2] = ["gzip", "zstd"];
+/// `try_files` of both templates, then the `/index.html` fallback when the
+/// site has one.
+const FILES_TRY: &str = "\ttry_files {path} {path}.html {path}/index.html";
+const FILES_INDEX_FALLBACK: &str = " /index.html";
+/// The folder-of-files template's error pages.
+const FILES_ERROR_PAGES: &str =
+    "\thandle_errors {\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n";
 
 /// How the router picks a replica: the one with the fewest requests in flight,
 /// so a replica stuck on slow requests gets fewer new ones.
@@ -83,13 +106,17 @@ enum RouteOwner {
     Serving(Uuid),
     /// Answers with the sleeping page while the deployment's container is stopped.
     Sleeping(Uuid),
+    /// Serves the deployment's files; no container of it runs.
+    Files(Uuid),
 }
 
 impl RouteOwner {
     fn deployment_id(self) -> Option<Uuid> {
         match self {
             Self::Legacy => None,
-            Self::Serving(deployment_id) | Self::Sleeping(deployment_id) => Some(deployment_id),
+            Self::Serving(deployment_id)
+            | Self::Sleeping(deployment_id)
+            | Self::Files(deployment_id) => Some(deployment_id),
         }
     }
 }
@@ -106,15 +133,48 @@ fn route_owner(content: &[u8], project_id: Uuid) -> Option<RouteOwner> {
         return Some(RouteOwner::Legacy);
     }
     let deployment = rest.strip_prefix(" deployment ")?.strip_suffix('.')?;
-    match deployment.strip_suffix(SLEEPING_MARKER) {
-        Some(deployment) => Uuid::parse_str(deployment).ok().map(RouteOwner::Sleeping),
-        None => Uuid::parse_str(deployment).ok().map(RouteOwner::Serving),
+    if let Some(deployment) = deployment.strip_suffix(SLEEPING_MARKER) {
+        return Uuid::parse_str(deployment).ok().map(RouteOwner::Sleeping);
+    }
+    if let Some(deployment) = deployment.strip_suffix(FILES_MARKER) {
+        return Uuid::parse_str(deployment).ok().map(RouteOwner::Files);
+    }
+    Uuid::parse_str(deployment).ok().map(RouteOwner::Serving)
+}
+
+/// The kind of route an owner line marks, after the deployment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteKind {
+    Serving,
+    Sleeping,
+    Files,
+}
+
+impl RouteKind {
+    const fn marker(self) -> &'static str {
+        match self {
+            Self::Serving => "",
+            Self::Sleeping => SLEEPING_MARKER,
+            Self::Files => FILES_MARKER,
+        }
     }
 }
 
-fn owner_line(project_id: Uuid, deployment_id: Uuid, sleeping: bool) -> String {
-    let marker = if sleeping { SLEEPING_MARKER } else { "" };
-    format!("{MANAGED_ROUTE_PREFIX}{project_id} deployment {deployment_id}{marker}.\n")
+fn owner_line(project_id: Uuid, deployment_id: Uuid, kind: RouteKind) -> String {
+    format!(
+        "{MANAGED_ROUTE_PREFIX}{project_id} deployment {deployment_id}{}.\n",
+        kind.marker()
+    )
+}
+
+/// The image a route that serves files records, when it is an image ID.
+fn files_route_image(content: &str) -> Option<String> {
+    content
+        .lines()
+        .nth(2)?
+        .strip_prefix(FILES_IMAGE_COMMENT)
+        .filter(|id| is_image_id(id))
+        .map(str::to_owned)
 }
 
 /// What opens the site block after the address line of every route this
@@ -302,7 +362,7 @@ struct RouteSnapshot {
 fn serving_route(route: &RouteSpec) -> String {
     let mut content = format!(
         "{}{}{SITE_BLOCK_OPENING}\n\treverse_proxy",
-        owner_line(route.project_id, route.deployment_id, false),
+        owner_line(route.project_id, route.deployment_id, RouteKind::Serving),
         site_addresses(&route.domain, &route.custom_domains),
     );
     for upstream in &route.upstreams {
@@ -338,6 +398,42 @@ fn serving_route(route: &RouteSpec) -> String {
     content
 }
 
+/// A route that serves a deployment's files from its folder, with what
+/// Railpack's template of the site adds. Every value is a constant, a checked
+/// domain, a UUID, a checked image ID, or the operator's checked folder.
+fn files_route(route: &FilesRouteSpec) -> String {
+    let mut content = format!(
+        "{}{}{SITE_BLOCK_OPENING}\n{FILES_IMAGE_COMMENT}{}\n\troot * {}\n{FILES_HEALTH}\theader {{\n",
+        owner_line(route.project_id, route.deployment_id, RouteKind::Files),
+        site_addresses(&route.domain, &route.custom_domains),
+        route.image_id,
+        route.root,
+    );
+    for (name, value) in route.site.headers() {
+        let _ = writeln!(content, "\t\t{name} {value}");
+    }
+    let _ = writeln!(content, "\t\t{FILES_SERVER_HEADER_REMOVAL}\n\t}}");
+    content.push_str("\tfile_server {\n");
+    for hidden in FILES_HIDDEN {
+        let _ = writeln!(content, "\t\thide {hidden}");
+    }
+    content.push_str("\t}\n\tencode {\n");
+    for encoding in FILES_ENCODINGS {
+        let _ = writeln!(content, "\t\t{encoding}");
+    }
+    content.push_str("\t}\n");
+    content.push_str(FILES_TRY);
+    if route.site.index_fallback() {
+        content.push_str(FILES_INDEX_FALLBACK);
+    }
+    content.push('\n');
+    if route.site.error_pages() {
+        content.push_str(FILES_ERROR_PAGES);
+    }
+    content.push_str("}\n");
+    content
+}
+
 /// A duration as a Caddyfile value: whole seconds as `3s`, anything else in
 /// milliseconds.
 fn caddy_duration(duration: Duration) -> String {
@@ -351,7 +447,7 @@ fn caddy_duration(duration: Duration) -> String {
 fn sleeping_route(route: &SleepingRouteSpec) -> Result<String, RuntimeError> {
     Ok(format!(
         "{}{}",
-        owner_line(route.project_id, route.deployment_id, true),
+        owner_line(route.project_id, route.deployment_id, RouteKind::Sleeping),
         sleeping_page::site_block(route)?
     ))
 }
@@ -446,6 +542,8 @@ struct ManagedRoute {
     project_id: Uuid,
     owner: RouteOwner,
     hosts: Vec<String>,
+    /// The image a route that serves files records; `None` for other routes.
+    image_id: Option<String>,
 }
 
 impl ManagedRoute {
@@ -483,15 +581,18 @@ async fn managed_routes(sites_dir: &Path) -> Result<Vec<ManagedRoute>, RuntimeEr
         let Some(owner) = route_owner(&content, project_id) else {
             continue;
         };
-        let hosts = std::str::from_utf8(&content)
-            .ok()
-            .and_then(route_hosts)
-            .unwrap_or_default();
+        let text = std::str::from_utf8(&content).ok();
+        let hosts = text.and_then(route_hosts).unwrap_or_default();
+        let image_id = match owner {
+            RouteOwner::Files(_) => text.and_then(files_route_image),
+            RouteOwner::Legacy | RouteOwner::Serving(_) | RouteOwner::Sleeping(_) => None,
+        };
         routes.push(ManagedRoute {
             path,
             project_id,
             owner,
             hosts,
+            image_id,
         });
     }
     Ok(routes)
@@ -517,6 +618,9 @@ impl RouteManager for CaddyFileRouteManager {
                     .any(|identity| identity.project_id == project_id),
                 RouteOwner::Serving(_) => known_routes.serving.contains(&identity),
                 RouteOwner::Sleeping(_) => known_routes.sleeping.contains(&identity),
+                // No container ever backs it. It goes only with its project,
+                // or when another deployment replaces it.
+                RouteOwner::Files(_) => true,
             };
             if known {
                 continue;
@@ -539,7 +643,41 @@ impl RouteManager for CaddyFileRouteManager {
                     project_id: route.project_id,
                     deployment_id: Some(deployment_id),
                 }),
-                RouteOwner::Legacy | RouteOwner::Serving(_) => None,
+                RouteOwner::Legacy | RouteOwner::Serving(_) | RouteOwner::Files(_) => None,
+            })
+            .collect())
+    }
+
+    async fn files_route(&self, project_id: Uuid) -> Result<Option<FilesRoute>, RuntimeError> {
+        let path = route_path(&self.sites_dir, project_id);
+        let content = match fs::read(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(RouteOwner::Files(deployment_id)) = route_owner(&content, project_id) else {
+            return Ok(None);
+        };
+        Ok(Some(FilesRoute {
+            project_id,
+            deployment_id,
+            image_id: std::str::from_utf8(&content)
+                .ok()
+                .and_then(files_route_image),
+        }))
+    }
+
+    async fn files_routes(&self) -> Result<Vec<FilesRoute>, RuntimeError> {
+        Ok(managed_routes(&self.sites_dir)
+            .await?
+            .into_iter()
+            .filter_map(|route| match route.owner {
+                RouteOwner::Files(deployment_id) => Some(FilesRoute {
+                    project_id: route.project_id,
+                    deployment_id,
+                    image_id: route.image_id,
+                }),
+                RouteOwner::Legacy | RouteOwner::Serving(_) | RouteOwner::Sleeping(_) => None,
             })
             .collect())
     }
@@ -620,6 +758,35 @@ impl RouteManager for CaddyFileRouteManager {
         .await
     }
 
+    async fn activate_files(
+        &self,
+        route: &FilesRouteSpec,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        if !is_image_id(&route.image_id) {
+            return Err(RuntimeError::Routing(
+                "a route that serves files needs the ID of its image".to_owned(),
+            ));
+        }
+        let _mutation_guard = self.mutation_lock.lock().await;
+        ensure_unclaimed(&self.sites_dir, route.project_id, &route.custom_domains).await?;
+        let snapshot = write_route(&self.sites_dir, route.project_id, files_route(route)).await?;
+        let applied = match self.reloader.validate_and_reload(reporter).await {
+            Ok(()) => {
+                self.reloader
+                    .verify_files_route(&route.domain, &route.root)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = applied {
+            snapshot.restore().await?;
+            self.reloader.reload_after_rollback().await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn activate_after_wake(
         &self,
         route: &RouteSpec,
@@ -689,6 +856,25 @@ impl RouteManager for CaddyFileRouteManager {
             }
         }
         Ok(cleaned)
+    }
+}
+
+/// Image GC reads the routes that serve files under its claim on a project,
+/// so a site's image and its previous image stay while the route serves.
+#[async_trait]
+impl ServedImages for CaddyFileRouteManager {
+    async fn served_images(&self) -> Result<Vec<ServedImage>, RuntimeError> {
+        Ok(self
+            .files_routes()
+            .await?
+            .into_iter()
+            .filter_map(|route| {
+                Some(ServedImage {
+                    project_id: route.project_id,
+                    image_id: route.image_id?,
+                })
+            })
+            .collect())
     }
 }
 
@@ -817,6 +1003,262 @@ mod tests {
         ] {
             assert_eq!(route_hosts(content), None, "{content:?}");
         }
+    }
+
+    const IMAGE_ID: &str =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn files(site: crate::static_files::SiteKind) -> FilesRouteSpec {
+        let serving = route(&["app"]);
+        FilesRouteSpec {
+            project_id: serving.project_id,
+            deployment_id: serving.deployment_id,
+            domain: serving.domain,
+            custom_domains: Vec::new(),
+            root: "/srv/sakala-static/ff66ed4a-6303-4be6-8ef4-63c28b112680/4f1f21ef-730d-42d5-a46d-d965353cb993".to_owned(),
+            image_id: IMAGE_ID.to_owned(),
+            site,
+        }
+    }
+
+    #[test]
+    fn a_single_page_app_route_serves_its_folder_as_railpacks_template_does() {
+        assert_eq!(
+            files_route(&files(crate::static_files::SiteKind::SinglePageApp)),
+            "# Managed by sakala-agent for project ff66ed4a-6303-4be6-8ef4-63c28b112680 deployment 4f1f21ef-730d-42d5-a46d-d965353cb993 (files).\n\
+             portfolio.sakala.app:80 {\n\
+             \t# Image sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+             \troot * /srv/sakala-static/ff66ed4a-6303-4be6-8ef4-63c28b112680/4f1f21ef-730d-42d5-a46d-d965353cb993\n\
+             \trespond /health 200\n\
+             \theader {\n\
+             \t\tX-Content-Type-Options \"nosniff\"\n\
+             \t\t-Server\n\
+             \t}\n\
+             \tfile_server {\n\
+             \t\thide .git\n\
+             \t\thide .env*\n\
+             \t}\n\
+             \tencode {\n\
+             \t\tgzip\n\
+             \t\tzstd\n\
+             \t}\n\
+             \ttry_files {path} {path}.html {path}/index.html /index.html\n\
+             }\n"
+        );
+    }
+
+    #[test]
+    fn a_folder_of_files_route_adds_the_headers_and_error_pages_of_its_template() {
+        let content = files_route(&files(crate::static_files::SiteKind::StaticFiles {
+            index_fallback: false,
+        }));
+        assert!(content.contains("\t\tX-XSS-Protection \"1; mode=block\"\n"));
+        assert!(content.contains("\t\tReferrer-Policy \"strict-origin-when-cross-origin\"\n"));
+        assert!(content.contains("\t\tContent-Security-Policy \"default-src 'self';"));
+        assert!(content.contains("\ttry_files {path} {path}.html {path}/index.html\n"));
+        assert!(content.ends_with(
+            "\thandle_errors {\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n}\n"
+        ));
+        let with_fallback = files_route(&files(crate::static_files::SiteKind::StaticFiles {
+            index_fallback: true,
+        }));
+        assert!(
+            with_fallback
+                .contains("\ttry_files {path} {path}.html {path}/index.html /index.html\n")
+        );
+    }
+
+    #[test]
+    fn a_files_route_reads_back_as_files_with_its_image_and_hosts() {
+        let spec = FilesRouteSpec {
+            custom_domains: vec!["contoh.com".to_owned()],
+            ..files(crate::static_files::SiteKind::SinglePageApp)
+        };
+        let content = files_route(&spec);
+        assert_eq!(
+            route_owner(content.as_bytes(), spec.project_id),
+            Some(RouteOwner::Files(spec.deployment_id))
+        );
+        assert_eq!(files_route_image(&content).as_deref(), Some(IMAGE_ID));
+        assert_eq!(
+            route_hosts(&content),
+            Some(vec![
+                "portfolio.sakala.app".to_owned(),
+                "contoh.com".to_owned()
+            ])
+        );
+        // A custom domain change keeps the image line where it is read.
+        let updated = with_custom_domains(&content, &[]).expect("our shape");
+        assert_eq!(files_route_image(&updated).as_deref(), Some(IMAGE_ID));
+        assert_eq!(
+            updated,
+            files_route(&files(crate::static_files::SiteKind::SinglePageApp))
+        );
+        // Serving and sleeping routes read back as before, never as files.
+        let serving = serving_route(&route(&["app"]));
+        assert_eq!(
+            route_owner(serving.as_bytes(), spec.project_id),
+            Some(RouteOwner::Serving(spec.deployment_id))
+        );
+        assert_eq!(files_route_image(&serving), None);
+        let tampered = content.replace(IMAGE_ID, "sha256:not-an-image");
+        assert_eq!(files_route_image(&tampered), None);
+    }
+
+    #[derive(Default)]
+    struct RecordingReloader {
+        refuse_check: bool,
+        checks: std::sync::Mutex<Vec<(String, String)>>,
+        reloads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CaddyReloader for RecordingReloader {
+        async fn validate_and_reload(
+            &self,
+            _reporter: &dyn RuntimeReporter,
+        ) -> Result<(), RuntimeError> {
+            self.reloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn reload_after_rollback(&self) {
+            self.reloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn verify_files_route(&self, host: &str, root: &str) -> Result<(), RuntimeError> {
+            self.checks
+                .lock()
+                .expect("checks")
+                .push((host.to_owned(), root.to_owned()));
+            if self.refuse_check {
+                Err(RuntimeError::Routing("not served".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct NoReporter;
+
+    #[async_trait]
+    impl RuntimeReporter for NoReporter {
+        async fn event(
+            &self,
+            _event: sakala_agent_protocol::DeploymentEvent,
+        ) -> Result<(), sakala_agent_core::ports::RuntimeExecutionError> {
+            Ok(())
+        }
+
+        async fn log(
+            &self,
+            _log: sakala_agent_protocol::DeploymentLog,
+        ) -> Result<(), sakala_agent_core::ports::RuntimeExecutionError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn activating_files_checks_the_router_and_restores_the_old_route_when_it_fails() {
+        let sites = tempfile::TempDir::new().expect("sites");
+        let reloader = Arc::new(RecordingReloader {
+            refuse_check: true,
+            ..RecordingReloader::default()
+        });
+        let manager = CaddyFileRouteManager::new(sites.path().to_owned(), reloader.clone());
+        let spec = files(crate::static_files::SiteKind::SinglePageApp);
+        let serving = serving_route(&route(&["app"]));
+        let path = route_path(sites.path(), spec.project_id);
+        std::fs::write(&path, &serving).expect("old route");
+
+        let refused = manager.activate_files(&spec, &NoReporter).await;
+
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("route"), serving);
+        assert_eq!(
+            reloader.checks.lock().expect("checks").as_slice(),
+            [(spec.domain.clone(), spec.root.clone())]
+        );
+        assert_eq!(
+            manager.files_route(spec.project_id).await.expect("read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_files_route_is_never_stale_never_sleeping_and_keeps_its_image_for_gc() {
+        let sites = tempfile::TempDir::new().expect("sites");
+        let manager = CaddyFileRouteManager::new(
+            sites.path().to_owned(),
+            Arc::new(RecordingReloader::default()),
+        );
+        let spec = files(crate::static_files::SiteKind::SinglePageApp);
+        manager
+            .activate_files(&spec, &NoReporter)
+            .await
+            .expect("activated");
+
+        assert_eq!(
+            manager.files_route(spec.project_id).await.expect("read"),
+            Some(FilesRoute {
+                project_id: spec.project_id,
+                deployment_id: spec.deployment_id,
+                image_id: Some(IMAGE_ID.to_owned()),
+            })
+        );
+        assert!(
+            manager
+                .discover_stale_routes(&KnownRoutes::default())
+                .await
+                .expect("discover")
+                .is_empty()
+        );
+        assert!(
+            manager
+                .sleeping_routes()
+                .await
+                .expect("sleeping")
+                .is_empty()
+        );
+        assert_eq!(
+            manager.served_images().await.expect("served"),
+            [ServedImage {
+                project_id: spec.project_id,
+                image_id: IMAGE_ID.to_owned(),
+            }]
+        );
+        // The deployment's own stop removes it; another deployment's does not.
+        let other = RouteIdentity {
+            project_id: spec.project_id,
+            deployment_id: Some(Uuid::new_v4()),
+        };
+        assert!(!manager.deactivate(other, &NoReporter).await.expect("kept"));
+        let own = RouteIdentity {
+            project_id: spec.project_id,
+            deployment_id: Some(spec.deployment_id),
+        };
+        assert!(manager.deactivate(own, &NoReporter).await.expect("removed"));
+        assert_eq!(
+            manager.files_route(spec.project_id).await.expect("read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_that_is_not_an_id_is_never_written() {
+        let sites = tempfile::TempDir::new().expect("sites");
+        let manager = CaddyFileRouteManager::new(
+            sites.path().to_owned(),
+            Arc::new(RecordingReloader::default()),
+        );
+        let spec = FilesRouteSpec {
+            image_id: "sakala/project-x:tag\n\troot * /".to_owned(),
+            ..files(crate::static_files::SiteKind::SinglePageApp)
+        };
+        assert!(manager.activate_files(&spec, &NoReporter).await.is_err());
+        assert!(!route_path(sites.path(), spec.project_id).exists());
     }
 
     #[test]

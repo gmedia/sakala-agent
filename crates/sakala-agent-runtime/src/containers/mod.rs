@@ -27,12 +27,13 @@ pub(crate) mod network;
 pub(crate) mod replicas;
 pub(crate) mod workers;
 
-pub(crate) use docker::ONE_OFF_INSPECT_TIMEOUT;
+pub(crate) use docker::{AGENT_ID_LABEL, ONE_OFF_INSPECT_TIMEOUT, ROLE_LABEL_KEY};
 pub use docker::{
     ContainerDns, DEFAULT_WEB_STOP_GRACE, DEFAULT_WORKER_STOP_GRACE, DockerContainerEngine,
     StopGrace, WorkloadIsolation,
 };
 pub use images::{PREVIOUS_IMAGE_TAG, previous_image_reference, project_repository};
+
 pub use limits::ResourceSafetyConfig;
 pub use log_followers::FollowFrom;
 pub use network::project_network_name;
@@ -490,10 +491,17 @@ pub trait ContainerEngine: Send + Sync {
     /// image stays as it was. Called with the project held, after the route
     /// moved and before the replaced containers are removed, so a crash in
     /// between leaves the tag right and the containers to orphan cleanup.
+    ///
+    /// `files` names the images of routes that serve files, which no container
+    /// shows: the one the new deployment serves that way, kept from becoming
+    /// the previous image, and the one the replaced route served, which is the
+    /// replaced image when no container of the project was replaced. Both are
+    /// `None` when static files are not in play.
     async fn mark_previous_image(
         &self,
         _project_id: Uuid,
         _current: &[String],
+        _files: FilesImages<'_>,
     ) -> Result<Option<String>, RuntimeError> {
         Ok(None)
     }
@@ -510,6 +518,32 @@ pub trait ContainerEngine: Send + Sync {
     }
 
     async fn shutdown(&self);
+}
+
+/// The images of the routes that serve files around one deployment, which
+/// no container shows. See [`ContainerEngine::mark_previous_image`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FilesImages<'a> {
+    /// The image the new deployment's files came from.
+    pub live: Option<&'a str>,
+    /// The image the route it replaced served files from.
+    pub replaced: Option<&'a str>,
+}
+
+/// An image a project is served from without any container: the image of a
+/// route that serves files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServedImage {
+    pub project_id: Uuid,
+    pub image_id: String,
+}
+
+/// Tells image GC which images serve a project without a container, so a
+/// project served as files counts as live: its image and its previous image
+/// stay. Read under the same claim as the rest of the inventory.
+#[async_trait]
+pub trait ServedImages: Send + Sync {
+    async fn served_images(&self) -> Result<Vec<ServedImage>, RuntimeError>;
 }
 
 /// How long image GC keeps the images of a project without containers. A

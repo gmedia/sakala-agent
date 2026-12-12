@@ -258,6 +258,49 @@ untuk route satu replika dan route dua replika:
 cargo test -p sakala-agent-runtime --test cookie_domain_smoke_test -- --ignored --nocapture
 ```
 
+## Salinan situs statis
+
+Situs statis yang disajikan router tanpa container (lihat
+[Agent API](AGENT_API.md#situs-statis-tanpa-container)) berasal dari image yang dibangun
+project, jadi setiap nama, tipe, mode, dan pemilik di dalamnya tidak dipercaya. Agent
+tidak pernah menjalankan image itu dan tidak pernah memakai `docker cp` ke host atau
+`unpack` milik crate `tar`:
+
+- Image dibaca lewat container yang dibuat dengan `--network none`, tidak pernah
+  dijalankan, berlabel `dev.sakala.role`, dan dihapus setelah salinan.
+- Arsip dari `docker cp <container>:<root>/. -` dibaca entri per entri dengan crate
+  `tar` (tanpa fitur `xattr`). Hanya file biasa dan direktori yang ditulis. Symlink,
+  hard link, device, FIFO, sparse, header global PAX, dan tipe lain membuat seluruh situs
+  kembali menjadi container (`unsupported_entry`), begitu juga path absolut, `..`, nama
+  non-UTF-8, dan nama yang muncul dua kali.
+- Path hanya boleh berisi komponen biasa, ditulis di bawah folder `.partial-<uuid>` baru
+  yang dibuat Agent sendiri. Karena Agent tidak pernah membuat symlink, tidak ada jalan
+  keluar dari folder itu. File dibuka dengan `create_new`.
+- Mode file selalu `0644` dan direktori `0755`, diset ulang setelah dibuat supaya umask
+  tidak mempersempitnya; pemilik adalah user Agent, dan atribut tambahan dari arsip
+  diabaikan. Waktu modifikasi diambil dari arsip, supaya `Last-Modified` dan `ETag` sama
+  dengan di container.
+- Isi `.git` dan `.env*` di kedalaman mana pun tidak pernah ditulis: setiap file seperti
+  itu menjadi file kosong bernama sama, yang disembunyikan route (`hide .git .env*`).
+  Namanya harus tetap ada karena `try_files` melihatnya sebelum `hide`; tanpa nama itu
+  SPA menjawab `/.env` dengan halaman index (200), sedangkan di container jawabannya
+  404. Beda ini ditemukan smoke test.
+- Ukuran file dijumlahkan dari header sebelum ditulis dan setiap file dibaca paling
+  banyak sebesar header-nya; batasnya `SAKALA_STATIC_FILES_MAX_MB` dan
+  `SAKALA_STATIC_FILES_MAX_ENTRIES`. Arsip yang terpotong gagal, bukan menjadi situs
+  pendek, dan `docker cp` yang gagal setelah arsip habis juga menggagalkan salinan.
+- Seluruh salinan dibatasi 180 detik. Folder parsial dihapus bila salinan gagal atau
+  dibatalkan.
+- Root yang disalin harus ada di `/app` image dan diambil dari Caddyfile yang identik
+  dengan template Railpack, tidak pernah dari payload.
+
+Router me-mount folder itu read-only dan tidak memegang secret. Setiap situs tetap
+dilayani di host-nya sendiri, jadi aturan cookie host-only di bawah tidak berubah:
+situs statis tidak mengirim `Set-Cookie` dari server, dan risiko cookie dari JavaScript
+di `.sakala.app` sama seperti sebelumnya sampai domain itu masuk PSL. Risiko baru: CPU
+router kini dipakai bersama semua situs statis node; batas ukuran dan penghitung request
+per host adalah mitigasinya.
+
 ## Egress workload
 
 Agent tidak memfilter lalu lintas keluar workload. Filternya dipasang di host oleh

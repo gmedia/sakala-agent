@@ -14,6 +14,18 @@ const OPERATOR_OUTPUT_LINES: usize = 20;
 /// The `caddy` subcommands the reloader runs.
 const VALIDATE: &str = "validate";
 const RELOAD: &str = "reload";
+/// Checks a route that serves files from inside the router: the folder is
+/// there, and `/health` of the route answers on the router's own port. `$1`
+/// is the folder, `$2` the host, `$3` the URL, `$4` the seconds `wget` may
+/// take; values never become part of the script.
+const FILES_ROUTE_CHECK_SCRIPT: &str =
+    "test -d \"$1\" || exit 3; wget -q -O /dev/null -T \"$4\" --header \"Host: $2\" \"$3\"";
+/// What the check asks for: the `/health` every route that serves files
+/// answers itself, on the router's port, from the router.
+const FILES_ROUTE_HEALTH_PATH: &str = "/health";
+const FILES_ROUTE_CHECK_SECONDS: u64 = 5;
+/// The check's exit code when the router does not see the folder.
+const FILES_ROUTE_FOLDER_MISSING: i32 = 3;
 
 pub struct DockerExecCaddyReloader {
     runner: Arc<dyn ProcessRunner>,
@@ -92,6 +104,40 @@ impl CaddyReloader for DockerExecCaddyReloader {
             .run(&self.command(RELOAD), &NullOutputSink)
             .await;
     }
+
+    async fn verify_files_route(&self, host: &str, root: &str) -> Result<(), RuntimeError> {
+        let command = CommandSpec::new("docker")
+            .arg("exec")
+            .arg(&self.container)
+            .arg("sh")
+            .arg("-c")
+            .arg(FILES_ROUTE_CHECK_SCRIPT)
+            .arg("sh")
+            .arg(root)
+            .arg(host)
+            .arg(format!(
+                "http://127.0.0.1:{}{FILES_ROUTE_HEALTH_PATH}",
+                crate::routing::ROUTER_PORT
+            ))
+            .arg(FILES_ROUTE_CHECK_SECONDS.to_string());
+        let output = self.runner.run(&command, &NullOutputSink).await?;
+        if output.success {
+            return Ok(());
+        }
+        let reason = if output.code == Some(FILES_ROUTE_FOLDER_MISSING) {
+            "the router does not see the site's folder; check that SAKALA_STATIC_FILES_DIR is mounted at SAKALA_STATIC_FILES_ROUTER_DIR"
+        } else {
+            "the route that serves the site's files did not answer"
+        };
+        warn!(
+            container = %self.container,
+            host,
+            status = %crate::error::describe_exit(output.code),
+            reason,
+            "the router did not serve a static site"
+        );
+        Err(RuntimeError::Routing(reason.to_owned()))
+    }
 }
 
 /// Reads Caddy's request counters from its admin endpoint inside the router
@@ -133,5 +179,20 @@ impl DockerExecCaddyMetrics {
             )));
         }
         Ok(output.stdout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exit code the reloader reads as a missing folder is the one the
+    /// script exits with, and every value reaches the script as a parameter.
+    #[test]
+    fn the_files_route_check_names_its_folder_exit_code_and_takes_values_as_parameters() {
+        assert!(FILES_ROUTE_CHECK_SCRIPT.contains(&format!("exit {FILES_ROUTE_FOLDER_MISSING}")));
+        for parameter in ["\"$1\"", "\"$3\"", "\"$4\"", "Host: $2"] {
+            assert!(FILES_ROUTE_CHECK_SCRIPT.contains(parameter), "{parameter}");
+        }
     }
 }

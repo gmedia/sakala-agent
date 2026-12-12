@@ -406,7 +406,7 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
 /// new setting cannot leak by matching a prefix below. Anything a command needs
 /// beyond this is passed explicitly through `CommandSpec`. The tool prefixes pass
 /// only when `tools` is set.
-fn inherited_by_children(name: &str, tools: bool) -> bool {
+pub(crate) fn inherited_by_children(name: &str, tools: bool) -> bool {
     const NAMES: [&str; 18] = [
         "PATH",
         "HOME",

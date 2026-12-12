@@ -18,6 +18,7 @@ pub mod process;
 pub mod railpack;
 mod repository_file;
 pub mod routing;
+pub mod static_files;
 mod telemetry;
 pub mod valkey;
 pub mod workspace;

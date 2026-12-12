@@ -24,7 +24,8 @@ use sakala_agent_protocol::{
     InspectProjectPayload, JOB_FINISHED_EVENT, JOB_STARTED_EVENT, LogBounds, LogStream,
     MAX_CUSTOM_DOMAINS_PER_PROJECT, MAX_JOB_TIMEOUT_SECONDS, PROCESSES_IGNORED_EVENT,
     ProjectDomainsUpdate, ReconcileWorkloadAction, RequestedCustomDomains, RequestedImageReuse,
-    RequestedProcesses, RunJobPayload, RunJobResult, RuntimeCleanupTarget, SleepingPage,
+    RequestedProcesses, RunJobPayload, RunJobResult, RuntimeCleanupTarget,
+    STATIC_FILES_SERVED_EVENT, STATIC_FILES_SKIPPED_EVENT, ServingMode, SleepingPage,
     UpdateProjectDomainsResult, ValkeyAttachment, WorkloadMetrics, WorkloadProbe, WorkloadTraffic,
 };
 use serde_json::json;
@@ -53,11 +54,11 @@ use crate::{
     CommandSpec, DockerRuntimeConfig, ProcessRunner, RuntimeError, TokioProcessRunner,
     builders::{BuildOutput, BuildRequest, ImageBuildService, ImageBuilder, reusable_build},
     containers::{
-        ContainerEngine, DEFAULT_WEB_STOP_GRACE, DockerContainerEngine, FailureOutput, FollowFrom,
-        ImageCleanup, ImageRetention, ManagedWorkload, ONE_OFF_INSPECT_TIMEOUT,
+        ContainerEngine, DEFAULT_WEB_STOP_GRACE, DockerContainerEngine, FailureOutput, FilesImages,
+        FollowFrom, ImageCleanup, ImageRetention, ManagedWorkload, ONE_OFF_INSPECT_TIMEOUT,
         OneOffContainerRequest, OneOffExit, OneOffRole, ReplicaSlot, RunContainerRequest,
-        StopGrace, UnfollowedWorkload, image_name, job_container_name, release_container_name,
-        replicas::resolve_replicas,
+        ServedImages, StopGrace, UnfollowedWorkload, image_name, job_container_name,
+        release_container_name, replicas::resolve_replicas,
     },
     health::{
         DockerHealthChecker, EarlyPolling, HealthChecker, ReadinessRequest, StabilityRequest,
@@ -67,10 +68,11 @@ use crate::{
     logs::{emit_event, emit_event_at},
     railpack::{RailpackSandbox, is_pinned_image},
     routing::{
-        CaddyFileRouteManager, DockerExecCaddyMetrics, DockerExecCaddyReloader, KnownRoutes,
-        RouteIdentity, RouteManager, RouteSpec, SleepingRoutePage, SleepingRouteSpec,
-        check_public_console_url, traffic::TrafficTracker, wake_url,
+        CaddyFileRouteManager, DockerExecCaddyMetrics, DockerExecCaddyReloader, FilesRoute,
+        FilesRouteSpec, KnownRoutes, RouteIdentity, RouteManager, RouteSpec, SleepingRoutePage,
+        SleepingRouteSpec, check_public_console_url, traffic::TrafficTracker, wake_url,
     },
+    static_files::{PreparedSite, SiteRequest, StaticFiles},
     telemetry::NodeTelemetryCollector,
     workspace::{
         DeploymentWorkspace, GitWorkspaceManager, RepositorySource, WorkspaceManager,
@@ -149,6 +151,9 @@ pub struct DockerRuntimeExecutor {
     /// deployed its container. `None` without a control plane: a deployment's
     /// followers then share its reporter, and none is attached later.
     reporter_factory: Option<Arc<dyn RuntimeReporterFactory>>,
+    /// Serves static sites from the router instead of a container. `None`
+    /// unless the operator set `SAKALA_STATIC_FILES_DIR`.
+    static_files: Option<Arc<StaticFiles>>,
 }
 
 pub(crate) struct DockerPreflight {
@@ -214,6 +219,14 @@ impl DockerRuntimeExecutor {
         };
         let restore_policy = RestorePolicy::new(config.crash_stable_window);
         let router_container = config.caddy_container.clone();
+        let static_files = config.static_files.clone().map(|static_files| {
+            Arc::new(StaticFiles::new(
+                static_files,
+                Arc::clone(&runner),
+                config.caddy_container.clone(),
+                agent_id.clone(),
+            ))
+        });
         let public_api_url = config.public_api_url.clone();
         let public_console_url = config.public_console_url.clone();
         let custom_domains = crate::CustomDomainPolicy {
@@ -224,7 +237,8 @@ impl DockerRuntimeExecutor {
             Arc::clone(&runner),
             config.caddy_container,
         ));
-        Self::with_services(
+        let routes = Arc::new(CaddyFileRouteManager::new(config.caddy_sites_dir, reloader));
+        let mut executor = Self::with_services(
             Arc::new(GitWorkspaceManager::new(
                 config.workspace_root,
                 Arc::clone(&runner),
@@ -259,14 +273,17 @@ impl DockerRuntimeExecutor {
                         container_dns,
                     },
                 )
-                .with_stop_grace(stop_grace),
+                .with_stop_grace(stop_grace)
+                // Always: a route that serves files keeps its images even on
+                // a node whose operator turned static files off since.
+                .with_served_images(Arc::clone(&routes) as Arc<dyn ServedImages>),
             ),
             Arc::new(DockerHealthChecker::new(
                 Arc::clone(&runner),
                 router_container,
                 config.health_interval,
             )),
-            Arc::new(CaddyFileRouteManager::new(config.caddy_sites_dir, reloader)),
+            routes,
             config.timeout_safety,
             health_check_window,
             release_command_timeout,
@@ -281,7 +298,9 @@ impl DockerRuntimeExecutor {
             public_console_url,
             restore_policy,
             custom_domains,
-        )
+        );
+        executor.static_files = static_files;
+        executor
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -367,6 +386,7 @@ impl DockerRuntimeExecutor {
             one_offs: Arc::default(),
             uptime,
             reporter_factory: None,
+            static_files: None,
         }
     }
 
@@ -670,12 +690,13 @@ impl DockerRuntimeExecutor {
                 .await;
         }
 
-        result?;
+        let serving = result?;
         let completion = serde_json::to_value(DeployProjectResult {
             requested_resources: payload.resources,
             applied_resources,
             finalization_deferred: false,
             finalization_deferred_reason: None,
+            serving: reported_serving(&payload, serving),
         })
         .map_err(|error| {
             RuntimeError::Execution(format!("failed to serialize deployment result: {error}"))
@@ -759,7 +780,7 @@ impl DockerRuntimeExecutor {
         applied_timeouts: crate::config::AppliedRuntimeTimeouts,
         progress: DeploymentProgress<'_>,
         reporter: Arc<dyn RuntimeReporter>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<ServingMode, RuntimeError> {
         let reporter_ref = reporter.as_ref();
         let containers = candidates
             .iter()
@@ -789,6 +810,33 @@ impl DockerRuntimeExecutor {
                 .await?
             }
         };
+
+        if let Some(site) = self
+            .static_site(
+                project_id,
+                deployment_id,
+                payload,
+                image,
+                &build,
+                workers,
+                reporter_ref,
+            )
+            .await?
+        {
+            self.serve_files(
+                project_id,
+                deployment_id,
+                payload,
+                image,
+                &build,
+                site,
+                applied_resources,
+                &progress,
+                reporter_ref,
+            )
+            .await?;
+            return Ok(ServingMode::Files);
+        }
 
         // Once per deployment, before anything of the new version starts: until
         // the route moves, the previous deployment keeps serving.
@@ -955,6 +1003,9 @@ impl DockerRuntimeExecutor {
         let custom_domains = self
             .custom_domains_for(project_id, &payload.custom_domains)
             .await?;
+        // Read before the route is replaced: a site served as files has no
+        // container that would name its image.
+        let replaced_files = self.routes.files_route(project_id).await?;
         self.routes
             .activate(
                 &RouteSpec {
@@ -969,10 +1020,11 @@ impl DockerRuntimeExecutor {
             )
             .await?;
         progress.route_activated.store(true, Ordering::Release);
-        reporter_ref.mark_deployment_committed(CommandOutput::with_result(json!({
-            "requested_resources": payload.resources,
-            "applied_resources": applied_resources,
-        })));
+        reporter_ref.mark_deployment_committed(CommandOutput::with_result(committed_result(
+            payload,
+            applied_resources,
+            ServingMode::Container,
+        )));
 
         for (replica, name) in candidates {
             if containers.len() > 1 {
@@ -1015,7 +1067,21 @@ impl DockerRuntimeExecutor {
             }
         }
         // Before the replaced containers go, so their image is still known.
-        let previous_marked = self.mark_previous_image(project_id, &all_containers).await;
+        let previous_marked = self
+            .mark_previous_image(
+                project_id,
+                &all_containers,
+                FilesImages {
+                    live: None,
+                    replaced: replaced_files
+                        .as_ref()
+                        .and_then(|route| route.image_id.as_deref()),
+                },
+            )
+            .await;
+        if replaced_files.is_some() {
+            self.remove_static_sites(project_id, None).await;
+        }
         let finalization_error = match self
             .containers
             .cleanup_previous(project_id, &all_containers, reporter_ref)
@@ -1083,7 +1149,202 @@ impl DockerRuntimeExecutor {
         } else {
             report_images_retained(project_id, reporter_ref).await;
         }
+        Ok(ServingMode::Container)
+    }
+
+    /// The site the router can serve for this deployment, with its files
+    /// written, or `None` when it runs as a container: static files are off,
+    /// not asked for, or the image is not one of Railpack's static sites. The
+    /// last case is one deployment event with its reason.
+    #[allow(clippy::too_many_arguments)]
+    async fn static_site(
+        &self,
+        project_id: Uuid,
+        deployment_id: Uuid,
+        payload: &DeployProjectPayload,
+        image: &str,
+        build: &BuildOutput,
+        workers: &[WorkerCandidate],
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<Option<PreparedSite>, RuntimeError> {
+        if !payload.static_files {
+            return Ok(None);
+        }
+        let Some(static_files) = self.static_files.as_ref().filter(|files| files.is_ready()) else {
+            tracing::debug!(%project_id, "static files were asked for, but this node serves none");
+            return Ok(None);
+        };
+        let request = SiteRequest {
+            builder: build.builder,
+            has_commands: command_field(payload.start_command.as_deref()).is_some()
+                || command_field(payload.release_command.as_deref()).is_some()
+                || !workers.is_empty(),
+        };
+        match static_files
+            .prepare(project_id, deployment_id, image, request)
+            .await
+        {
+            Ok(site) => Ok(Some(site)),
+            Err(fallback) => {
+                tracing::info!(
+                    %project_id,
+                    %deployment_id,
+                    reason = fallback.reason.as_str(),
+                    detail = fallback.detail.as_deref().unwrap_or_default(),
+                    "deployment runs as a container instead of static files"
+                );
+                emit_event(
+                    reporter,
+                    STATIC_FILES_SKIPPED_EVENT,
+                    &format!(
+                        "This deployment runs as a container, not as static files ({}).",
+                        fallback.reason.as_str()
+                    ),
+                    json!({ "reason": fallback.reason }),
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The cutover of a deployment served as files: its route replaces the
+    /// project's route, then every container of the project goes, and the
+    /// folders of earlier deployments with them. A route the router refuses
+    /// leaves the previous route serving and fails the deployment.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_files(
+        &self,
+        project_id: Uuid,
+        deployment_id: Uuid,
+        payload: &DeployProjectPayload,
+        image: &str,
+        build: &BuildOutput,
+        site: PreparedSite,
+        applied_resources: AppliedRuntimeResources,
+        progress: &DeploymentProgress<'_>,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        emit_event(
+            reporter,
+            "deployment.route.started",
+            "Static files are ready; activating their route.",
+            json!({ "domain": payload.domain, "serving": ServingMode::Files }),
+        )
+        .await?;
+        progress.cutover_started.store(true, Ordering::Release);
+        let replaced = self.routes.files_route(project_id).await?;
+        let route = match self
+            .custom_domains_for(project_id, &payload.custom_domains)
+            .await
+        {
+            Ok(custom_domains) => Ok(FilesRouteSpec {
+                project_id,
+                deployment_id,
+                domain: payload.domain.clone(),
+                custom_domains,
+                root: site.router_root.clone(),
+                image_id: site.image_id.clone(),
+                site: site.kind,
+            }),
+            Err(error) => Err(error),
+        };
+        let activated = match route {
+            Ok(route) => self.routes.activate_files(&route, reporter).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = activated {
+            // The previous route serves again; only its folder stays.
+            self.remove_static_sites(
+                project_id,
+                replaced.as_ref().map(|route| route.deployment_id),
+            )
+            .await;
+            return Err(error);
+        }
+        progress.route_activated.store(true, Ordering::Release);
+        reporter.mark_deployment_committed(CommandOutput::with_result(committed_result(
+            payload,
+            applied_resources,
+            ServingMode::Files,
+        )));
+
+        let previous_marked = self
+            .mark_previous_image(
+                project_id,
+                &[],
+                FilesImages {
+                    live: Some(&site.image_id),
+                    replaced: replaced
+                        .as_ref()
+                        .and_then(|route: &FilesRoute| route.image_id.as_deref()),
+                },
+            )
+            .await;
+        let finalization_error = match self
+            .containers
+            .cleanup_previous(project_id, &[], reporter)
+            .await
+        {
+            Ok(()) => None,
+            Err(error) => {
+                let _ = reporter
+                    .log(system_log(format!(
+                        "previous container cleanup warning for project {project_id}: {error}"
+                    )))
+                    .await;
+                Some(error)
+            }
+        };
+        if finalization_error.is_none() {
+            // Nothing of the project runs on its network any more.
+            self.release_network(project_id).await;
+        }
+        self.remove_static_sites(project_id, Some(deployment_id))
+            .await;
+        for (event, message, details) in [
+            (
+                STATIC_FILES_SERVED_EVENT,
+                "The router serves this deployment's files; no container runs.",
+                json!({ "image": image, "files": site.files, "bytes": site.bytes }),
+            ),
+            (
+                "deployment.runtime.ready",
+                "Static files and route are ready.",
+                json!({
+                    "builder": build.builder,
+                    "domain": payload.domain,
+                    "image": image,
+                    "serving": ServingMode::Files,
+                }),
+            ),
+        ] {
+            if let Err(error) = emit_event(reporter, event, message, details).await {
+                tracing::warn!(
+                    %error,
+                    %project_id,
+                    %deployment_id,
+                    "deployment committed but ready event reporting failed"
+                );
+            }
+        }
+        if let Some(error) = finalization_error {
+            return Err(error);
+        }
+        if previous_marked {
+            self.prune_project_images(project_id, reporter).await;
+        } else {
+            report_images_retained(project_id, reporter).await;
+        }
         Ok(())
+    }
+
+    /// Removes the static site folders of the project but `keep`'s. Nothing
+    /// on a node without static files.
+    async fn remove_static_sites(&self, project_id: Uuid, keep: Option<Uuid>) {
+        if let Some(static_files) = &self.static_files {
+            static_files.remove_sites(project_id, keep).await;
+        }
     }
 
     /// Tags the image the deployment replaced as the project's previous one.
@@ -1091,10 +1352,15 @@ impl DockerRuntimeExecutor {
     /// tag could not be written, because the replaced image would then be
     /// removed instead of kept for a rollback. Periodic image GC applies the
     /// same rule later, without that image if the tag is still missing.
-    async fn mark_previous_image(&self, project_id: Uuid, current: &[String]) -> bool {
+    async fn mark_previous_image(
+        &self,
+        project_id: Uuid,
+        current: &[String],
+        files: FilesImages<'_>,
+    ) -> bool {
         match self
             .containers
-            .mark_previous_image(project_id, current)
+            .mark_previous_image(project_id, current, files)
             .await
         {
             Ok(image) => {
@@ -1989,6 +2255,11 @@ impl DockerRuntimeExecutor {
         reporter: Arc<dyn RuntimeReporter>,
         remove: bool,
     ) -> Result<CommandOutput, RuntimeError> {
+        // A site served as files runs nothing, so it never sleeps, and its
+        // route must not become a sleeping page.
+        if !remove && self.routes.files_route(request.project_id).await?.is_some() {
+            return Err(RuntimeError::StaticFilesNeverSleep);
+        }
         if remove {
             // A stopped or deleted project runs nothing, jobs included. A
             // sleeping one keeps running its jobs: they need only the image.
@@ -2030,6 +2301,8 @@ impl DockerRuntimeExecutor {
                         reporter.as_ref(),
                     )
                     .await?;
+                self.remove_unrouted_static_sites(request.project_id)
+                    .await?;
                 self.release_network(request.project_id).await;
                 let mut result = json!({ "status": "already_stopped" });
                 if request.remove_images {
@@ -2056,6 +2329,8 @@ impl DockerRuntimeExecutor {
         self.containers.stop(&workloads).await?;
         if remove {
             self.deactivate_route(workload, reporter.as_ref()).await?;
+            self.remove_unrouted_static_sites(workload.project_id)
+                .await?;
             for replica in &workloads {
                 self.containers.remove(replica).await?;
             }
@@ -2094,6 +2369,15 @@ impl DockerRuntimeExecutor {
                 .await?;
         }
         Ok(CommandOutput::with_result(result))
+    }
+
+    /// Removes the project's static site folders once no route serves them,
+    /// which is how a stopped or deleted project loses its files.
+    async fn remove_unrouted_static_sites(&self, project_id: Uuid) -> Result<(), RuntimeError> {
+        if self.static_files.is_some() && self.routes.files_route(project_id).await?.is_none() {
+            self.remove_static_sites(project_id, None).await;
+        }
+        Ok(())
     }
 
     /// Removes the images of a deleted project once its container is gone, and
@@ -2717,7 +3001,11 @@ fn known_routes(report: &RuntimeReconciliationReport) -> KnownRoutes {
 #[async_trait]
 impl RuntimeExecutor for DockerRuntimeExecutor {
     async fn preflight(&self) -> Result<RuntimePreflightReport, RuntimeExecutionError> {
-        self.preflight.run().await.map_err(Into::into)
+        let mut report = self.preflight.run().await?;
+        if let Some(static_files) = &self.static_files {
+            report.checks.push(static_files.preflight().await);
+        }
+        Ok(report)
     }
 
     async fn reconcile(&self) -> Result<RuntimeReconciliationReport, RuntimeExecutionError> {
@@ -2744,6 +3032,10 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
         // A release or job container belongs to a command, and none of those
         // survived the restart. Removed first, so its network can go too.
         self.sweep_one_offs().await;
+        // So is a container a static site was being copied through.
+        if let Some(static_files) = &self.static_files {
+            static_files.sweep_copy_containers().await;
+        }
         // Unlike containers, a network holds no state, so one without containers
         // is removed here instead of only reported.
         if let Err(error) = self.containers.reconcile_networks(true).await {
@@ -3342,6 +3634,28 @@ struct DeploymentProgress<'a> {
 
 /// Best effort: the deployment already succeeded, and the operator log has
 /// the reason.
+/// How the deployment serves, for its result: only when the payload asked
+/// for static files, so every other result stays as it was.
+fn reported_serving(payload: &DeployProjectPayload, serving: ServingMode) -> Option<ServingMode> {
+    payload.static_files.then_some(serving)
+}
+
+/// The result a committed deployment reports if its finalization is deferred.
+fn committed_result(
+    payload: &DeployProjectPayload,
+    applied_resources: AppliedRuntimeResources,
+    serving: ServingMode,
+) -> serde_json::Value {
+    let mut result = json!({
+        "requested_resources": payload.resources,
+        "applied_resources": applied_resources,
+    });
+    if let Some(serving) = reported_serving(payload, serving) {
+        result["serving"] = json!(serving);
+    }
+    result
+}
+
 async fn report_images_retained(project_id: Uuid, reporter: &dyn RuntimeReporter) {
     let _ = emit_event_at(
         reporter,

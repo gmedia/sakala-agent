@@ -2326,6 +2326,109 @@ Contoh body `fail` untuk setiap kode ada di
 | `invalid_runtime_command` | `custom_domains` bertipe salah, atau `UpdateProjectDomains` tanpa `project_id` atau tanpa `custom_domains`. | Bug di API. |
 | `unsupported_runtime_command` | Node tidak mendukung custom domain (driver `noop`). | Bug penempatan di API. |
 
+## Situs statis tanpa container
+
+Node yang operatornya mengisi `SAKALA_STATIC_FILES_DIR`, dan yang preflight-nya
+membuktikan router membaca folder itu, mengiklankan capability `static-files`. Node itu
+bisa menyajikan situs statis langsung dari router node, tanpa container. API hanya boleh
+mengirim field di bagian ini ke node dengan capability itu. Revisi protokol tetap 4.
+
+### Field `static_files` dan hasil `serving`
+
+`DeployProject` boleh membawa `static_files: true`. Hanya JSON `true` yang menyalakannya;
+field yang tidak ada, `null`, atau nilai lain berarti container seperti sebelumnya, dan
+tidak pernah menggagalkan payload.
+
+```json
+{
+  "repository_url": "https://github.com/gmedia/portfolio.git",
+  "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+  "domain": "portfolio.sakala.app",
+  "builder": "railpack",
+  "static_files": true
+}
+```
+
+Hasil deployment yang payload-nya membawa `static_files: true` selalu memuat `serving`:
+
+| Nilai | Arti |
+|---|---|
+| `files` | Router menyajikan file deployment ini. Tidak ada container deployment ini yang berjalan, dan project ini tidak pernah tidur. |
+| `container` | Deployment berjalan sebagai container seperti biasa. Alasannya ada di event `deployment.static_files.skipped`, kecuali node memang tidak menyajikan situs statis. |
+
+Tanpa `static_files: true`, hasilnya tidak memuat `serving` dan sama byte per byte seperti
+sebelumnya. Hasil yang disimpan saat cutover untuk finalisasi tertunda juga membawa
+`serving`.
+
+### Kapan image dianggap situs statis
+
+Keputusannya diambil dari image hasil build (atau image yang dipakai ulang), bukan dari
+rencana build. Semua syarat ini harus terpenuhi:
+
+1. Builder-nya Railpack. Build Dockerfile selalu menjadi container.
+2. Tidak ada `start_command`, `release_command`, atau proses worker.
+3. Image berjalan dari `/app` dengan entrypoint `["/bin/bash", "-c"]` dan command persis
+   salah satu command Caddy bawaan Railpack v0.23.0:
+   `caddy run --config /Caddyfile --adapter caddyfile 2>&1` (SPA JavaScript) atau
+   `caddy run --config Caddyfile --adapter caddyfile 2>&1` (folder file).
+4. Caddyfile di image sama dengan template Railpack v0.23.0 jenis itu setelah root dan
+   fallback diisi, dibandingkan baris per baris dengan whitespace diringkas. Repository
+   yang membawa `Caddyfile` atau `Caddyfile.template` sendiri tetap menjadi container.
+5. Root yang disajikan ada di `/app` atau di bawahnya.
+6. Isi root hanya file dan direktori biasa, paling besar `SAKALA_STATIC_FILES_MAX_MB`
+   (default 200 MB) dan paling banyak `SAKALA_STATIC_FILES_MAX_ENTRIES` (default 20.000)
+   file dan direktori.
+
+Bila satu syarat gagal, deployment berjalan sebagai container dan Agent mengirim event
+`deployment.static_files.skipped` (level `info`) dengan `metadata.reason`:
+
+| `reason` | Arti |
+|---|---|
+| `builder_not_railpack` | Image tidak dibangun Railpack. |
+| `custom_commands` | Ada start command, release command, atau proses worker. |
+| `image_command` | Command, entrypoint, atau working directory image bukan milik Railpack. |
+| `caddyfile_changed` | Caddyfile di image bukan template Railpack, misalnya repository membawa sendiri. |
+| `root_outside_app` | Folder yang disajikan Caddyfile ada di luar `/app`. |
+| `unsupported_entry` | Ada symlink, hard link, device, nama non-UTF-8, nama ganda, atau entri lain selain file dan direktori biasa. |
+| `too_large` | Total ukuran file melewati batas node. |
+| `too_many_entries` | Jumlah file dan direktori melewati batas node. |
+| `copy_failed` | Image tidak bisa dibaca atau file tidak bisa disalin. Detailnya hanya di log operator. |
+
+Deployment yang disajikan sebagai file mengirim `deployment.static_files.served` dengan
+`image`, `files`, dan `bytes`, lalu `deployment.runtime.ready` dengan `serving: "files"`.
+
+### Siklus hidup
+
+- **Deploy, rollback, dan pakai ulang image.** Agent membuat container dari image
+  dengan `--network none` yang tidak pernah dijalankan, menyalin root lewat
+  `docker cp` ke `<SAKALA_STATIC_FILES_DIR>/<project>/.partial-<uuid>`, menghapus
+  container itu, lalu mengganti nama folder menjadi
+  `<project>/<deployment>`. Setelah itu route `(files)` ditulis, divalidasi, di-reload,
+  dan dicek dari dalam router (`docker exec <router> wget` ke `/health` dengan `Host`
+  project, dan folder harus terlihat). Bila salah satu gagal, route lama dipulihkan,
+  folder baru dihapus, dan deployment gagal. Setelah cutover, semua container project
+  dihentikan dan dihapus, network project dilepas, folder deployment lain dihapus, dan
+  image yang digantikan ditandai sebagai *previous*.
+- **Kembali ke container.** Deployment container berikutnya menandai image route
+  `(files)` sebagai *previous* dan menghapus folder project.
+- **Sleep.** `SleepProject` untuk project yang route-nya `(files)` gagal dengan
+  `static_files_never_sleep`. Route tidak berubah dan tidak ada yang dihentikan.
+- **Stop dan hapus project.** `StopProject` menghapus route `(files)` milik deployment
+  itu, lalu folder project bila tidak ada route `(files)` lain. Hasilnya
+  `already_stopped`, karena tidak ada container.
+- **Custom domain.** Sama seperti route lain: alamat site tambahan di baris kedua, dan
+  `UpdateProjectDomains` berlaku tanpa redeploy.
+- **Yang tidak ada di v1.** Replika diabaikan, tidak ada log runtime, probe uptime, atau
+  metrik container. `WakeProject`, `RestartProject`, `HealthCheck`, dan `RefreshRoute`
+  untuk project ini gagal dengan `runtime_workload_not_found`, karena tidak ada container.
+  Admission tetap konservatif: deployment masih memesan slot container sebelum build.
+
+### Kode kegagalan situs statis
+
+| Kode | Arti |
+|---|---|
+| `static_files_never_sleep` | `SleepProject` untuk project yang disajikan sebagai file. Tidak ada yang berubah. |
+
 ## Event and Log Payloads
 
 Command identifier berada di URL endpoint dan tidak diulang pada body.

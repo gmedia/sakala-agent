@@ -55,6 +55,35 @@ pub struct RouteSpec {
     pub port: u16,
 }
 
+/// A route that serves a deployment's files from the router's static folder
+/// instead of proxying to a container.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilesRouteSpec {
+    pub project_id: Uuid,
+    pub deployment_id: Uuid,
+    pub domain: String,
+    /// As in [`RouteSpec::custom_domains`].
+    pub custom_domains: Vec<String>,
+    /// The deployment's folder as the router sees it, built from the
+    /// operator's router folder and the two IDs only.
+    pub root: String,
+    /// The image the files came from, recorded so image GC keeps it, and the
+    /// image it replaces as the previous one, while the route serves.
+    pub image_id: String,
+    /// What Railpack's template of the site serves besides the files.
+    pub site: crate::static_files::SiteKind,
+}
+
+/// What a route that serves files says about itself when read back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilesRoute {
+    pub project_id: Uuid,
+    pub deployment_id: Uuid,
+    /// `None` when the recorded image ID is missing or not one, so nothing is
+    /// ever kept or tagged on a guess.
+    pub image_id: Option<String>,
+}
+
 /// The workloads a route may still belong to, by the kind of route.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KnownRoutes {
@@ -114,6 +143,31 @@ pub trait RouteManager: Send + Sync {
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError>;
 
+    /// The project's route when it serves files, whichever deployment it
+    /// names. Read-only.
+    async fn files_route(&self, _project_id: Uuid) -> Result<Option<FilesRoute>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Every route that serves files. Read-only.
+    async fn files_routes(&self) -> Result<Vec<FilesRoute>, RuntimeError> {
+        Ok(Vec::new())
+    }
+
+    /// Replaces the project's route with one that serves the deployment's
+    /// files. Validated and reloaded like [`RouteManager::activate`], then
+    /// checked through the router; the previous route is restored when any
+    /// of that fails.
+    async fn activate_files(
+        &self,
+        _route: &FilesRouteSpec,
+        _reporter: &dyn RuntimeReporter,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Routing(
+            "this route manager cannot serve files".to_owned(),
+        ))
+    }
+
     /// [`RouteManager::activate`] for a wake, which puts the serving route
     /// back over the project's sleeping page while a visitor waits. A router
     /// whose reload already refuses an invalid route, keeping the old one, may
@@ -170,4 +224,10 @@ pub trait CaddyReloader: Send + Sync {
     }
 
     async fn reload_after_rollback(&self);
+
+    /// Checks, through the router, that a route serving files answers for
+    /// `host` and that the router sees its folder `root`.
+    async fn verify_files_route(&self, _host: &str, _root: &str) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 }

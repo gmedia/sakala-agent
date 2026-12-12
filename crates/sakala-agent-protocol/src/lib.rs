@@ -20,6 +20,7 @@ pub mod node;
 pub mod placement;
 pub mod processes;
 pub mod repositories;
+pub mod static_files;
 pub mod status;
 pub mod valkey;
 
@@ -79,6 +80,10 @@ pub use processes::{
     WORKER_PROCESSES_CAPABILITY, WorkerProcess, is_valid_process_name,
 };
 pub use repositories::RepositoryAccess;
+pub use static_files::{
+    STATIC_FILES_CAPABILITY, STATIC_FILES_SERVED_EVENT, STATIC_FILES_SKIPPED_EVENT, ServingMode,
+    StaticFilesFallbackReason,
+};
 pub use status::{CommandStatus, NodeStatus};
 pub use valkey::{
     CreateValkeyPayload, MANAGED_VALKEY_CAPABILITY, ManagedValkeyUsage, ResizeValkeyPayload,

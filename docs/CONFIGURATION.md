@@ -69,6 +69,10 @@ Agent memuat konfigurasi dari environment variable atau CLI flag yang sepadan. C
 | `SAKALA_VALKEY_NETWORK_POOL` | tidak ada | Wajib dengan `docker`. Rentang IPv4 CIDR (prefix /27 atau lebih pendek, ditulis di alamat network-nya), misalnya `10.213.0.0/16`, tempat setiap network store mengambil satu /27. Pilih rentang di luar LAN, rute host, dan `default-address-pools` Docker. |
 | `SAKALA_VALKEY_TOTAL_MEMORY_MB` | tidak ada | Wajib dengan `docker`, bilangan bulat di atas 0. Σ(`maxmemory_mb` + 64) semua store node tidak boleh melewatinya. Dikirim sebagai `valkey.capacity_mb`. |
 | `SAKALA_VALKEY_DATA_DIR` | `/var/lib/sakala/valkey` | Path absolut catatan, password admin, dan konfigurasi setiap store. Tanpa koma, tanda sama dengan, tanda kutip, atau baris baru. Data store sendiri ada di volume Docker `sakala-valkey-<id>`. |
+| `SAKALA_STATIC_FILES_DIR` | tidak ada | Path absolut di node tempat Agent menulis file situs statis yang disajikan router tanpa container. Kosong berarti fitur mati: setiap deployment menjadi container dan capability `static-files` tidak diiklankan. Hanya untuk `SAKALA_RUNTIME_DRIVER=docker`. Lihat [Situs statis tanpa container](#situs-statis-tanpa-container). |
+| `SAKALA_STATIC_FILES_ROUTER_DIR` | `/srv/sakala-static` | Folder yang sama di dalam container router, di-mount read-only. Ditulis ke file route, jadi hanya boleh path absolut berisi huruf, angka, `.`, `_`, `-`, dan `/`, tanpa komponen `.` atau `..`. Dibaca hanya bila `SAKALA_STATIC_FILES_DIR` diisi. |
+| `SAKALA_STATIC_FILES_MAX_MB` | `200` | Total ukuran file satu situs, bilangan bulat di atas 0. Situs yang lebih besar menjadi container. |
+| `SAKALA_STATIC_FILES_MAX_ENTRIES` | `20000` | Jumlah file dan direktori satu situs, bilangan bulat di atas 0. Situs yang lebih banyak menjadi container. |
 | `SAKALA_LOG_LEVEL` | `info` | Filter `tracing-subscriber`, misalnya `debug` atau `sakala_agent=debug`. |
 
 `SAKALA_AGENT_MODE` dan `SAKALA_RUNTIME_DRIVER` tidak mewakili hal yang sama. Mode menentukan koneksi control plane, sedangkan driver menentukan efek command pada runtime node. Lihat [Operating Modes](OPERATING_MODES.md) untuk matriks lengkap.
@@ -128,6 +132,19 @@ SAKALA_CUSTOM_DOMAIN_FORBIDDEN_ZONES=example.ac.id,localhost
 ```
 
 TLS custom domain diterbitkan di Edge, bukan di router node, yang tetap HTTP di port 80. Aturan lengkap dan kode kegagalan ada di [Agent API](AGENT_API.md#custom-domain).
+
+## Situs statis tanpa container
+
+Dengan `SAKALA_STATIC_FILES_DIR`, situs statis yang dibangun Railpack bisa disajikan router node langsung dari folder, tanpa container (desain di `audit/DESIGN_SEO_SLEEP_2026-12-11.md`, bagian a). Router harus me-mount folder itu read-only di `SAKALA_STATIC_FILES_ROUTER_DIR`, misalnya di compose router:
+
+```yaml
+volumes:
+  - ${SAKALA_STATIC_FILES_DIR}:/srv/sakala-static:ro
+```
+
+Saat Agent mulai, preflight `static-files` (tidak fatal) membuat folder dengan mode `0755`, menulis file berisi nilai acak, lalu membacanya kembali lewat `docker exec <router> cat <SAKALA_STATIC_FILES_ROUTER_DIR>/<file>`. Bila router tidak melihat file yang sama, Agent tetap berjalan, setiap situs menjadi container, dan capability `static-files` tidak diiklankan. Fitur ini baru dipakai bila API juga mengirim `static_files: true`; aturan lengkapnya ada di [Agent API](AGENT_API.md#situs-statis-tanpa-container).
+
+Folder ini tidak perlu di-backup karena bisa dibangun ulang dari image, tetapi ikut memakai disk node: kira-kira satu salinan output build per project yang disajikan sebagai file.
 
 ## Resource Policy Boundary
 
