@@ -141,6 +141,10 @@ pub enum RuntimeError {
     ReplicasExceeded { requested: u32, maximum: u32 },
     #[error("runtime disk pressure: {0}")]
     DiskPressure(String),
+    /// `SleepProject` for a project whose route serves files: nothing of it
+    /// runs, so nothing stops, and the route stays.
+    #[error("the project is served as static files without a container, so it never sleeps")]
+    StaticFilesNeverSleep,
     #[error("managed workload was not found")]
     WorkloadNotFound,
     #[error("managed workload is not running")]
@@ -201,6 +205,9 @@ impl RuntimeError {
             Self::Capacity(_) => "runtime_capacity_exceeded",
             Self::ReplicasExceeded { .. } => "runtime_replicas_exceeded",
             Self::DiskPressure(_) => "runtime_disk_pressure",
+            Self::StaticFilesNeverSleep => {
+                sakala_agent_protocol::static_files::error_codes::STATIC_FILES_NEVER_SLEEP
+            }
             Self::WorkloadNotFound => "runtime_workload_not_found",
             Self::WorkloadNotRunning => "runtime_workload_not_running",
             Self::Cancelled => "runtime_cancelled",

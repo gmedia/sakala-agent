@@ -20,8 +20,8 @@ use sakala_agent_core::{
 use sakala_agent_protocol::{
     CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, IMAGE_REUSE_CAPABILITY, IMAGE_ROLLBACK_CAPABILITY,
     MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
-    RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
-    WORKLOAD_PROBES_CAPABILITY,
+    RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY, STATIC_FILES_CAPABILITY,
+    WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     DEFAULT_MAX_REPLICAS_PER_PROJECT, DEFAULT_RELEASE_COMMAND_TIMEOUT,
@@ -35,6 +35,12 @@ use sakala_agent_runtime::{
         check_container_name, check_public_endpoint,
     },
     routing::{check_public_api_url, check_public_console_url},
+    static_files::{
+        BYTES_PER_MB, DEFAULT_MAX_ENTRIES as DEFAULT_STATIC_FILES_MAX_ENTRIES,
+        DEFAULT_MAX_MB as DEFAULT_STATIC_FILES_MAX_MB,
+        DEFAULT_ROUTER_DIR as DEFAULT_STATIC_FILES_ROUTER_DIR, ExtractLimits, StaticFilesConfig,
+        check_host_dir, check_router_dir,
+    },
     valkey::{
         DEFAULT_VALKEY_DATA_DIR, DEFAULT_VALKEY_IMAGE, ValkeyAdminConfig, ValkeyNetworkPool,
         check_data_dir, check_image_reference,
@@ -165,6 +171,15 @@ const VALKEY_NETWORK_POOL_ENV: &str = "SAKALA_VALKEY_NETWORK_POOL";
 const VALKEY_TOTAL_MEMORY_MB_ENV: &str = "SAKALA_VALKEY_TOTAL_MEMORY_MB";
 /// The stores' records and configuration.
 const VALKEY_DATA_DIR_ENV: &str = "SAKALA_VALKEY_DATA_DIR";
+/// Where the Agent writes the files of static sites the router serves.
+/// Unset, the default, serves every site from a container.
+const STATIC_FILES_DIR_ENV: &str = "SAKALA_STATIC_FILES_DIR";
+/// The same folder inside the router container, where it is mounted read-only.
+const STATIC_FILES_ROUTER_DIR_ENV: &str = "SAKALA_STATIC_FILES_ROUTER_DIR";
+/// The most one static site may hold, in MB.
+const STATIC_FILES_MAX_MB_ENV: &str = "SAKALA_STATIC_FILES_MAX_MB";
+/// The most files and directories one static site may hold.
+const STATIC_FILES_MAX_ENTRIES_ENV: &str = "SAKALA_STATIC_FILES_MAX_ENTRIES";
 
 /// Whether the agent runs managed Valkey stores (ADR-023). Stores share bridge
 /// networks with workloads, so the role needs the Docker runtime driver.
@@ -447,6 +462,18 @@ struct Cli {
     #[arg(long, env = VALKEY_DATA_DIR_ENV)]
     valkey_data_dir: Option<String>,
 
+    #[arg(long, env = STATIC_FILES_DIR_ENV)]
+    static_files_dir: Option<String>,
+
+    #[arg(long, env = STATIC_FILES_ROUTER_DIR_ENV)]
+    static_files_router_dir: Option<String>,
+
+    #[arg(long, env = STATIC_FILES_MAX_MB_ENV)]
+    static_files_max_mb: Option<String>,
+
+    #[arg(long, env = STATIC_FILES_MAX_ENTRIES_ENV)]
+    static_files_max_entries: Option<String>,
+
     #[arg(long, env = "SAKALA_LOG_LEVEL")]
     log_level: Option<String>,
 }
@@ -669,6 +696,10 @@ pub fn load() -> Result<AppConfig, CoreError> {
         (VALKEY_NETWORK_POOL_ENV, cli.valkey_network_pool),
         (VALKEY_TOTAL_MEMORY_MB_ENV, cli.valkey_total_memory_mb),
         (VALKEY_DATA_DIR_ENV, cli.valkey_data_dir),
+        (STATIC_FILES_DIR_ENV, cli.static_files_dir),
+        (STATIC_FILES_ROUTER_DIR_ENV, cli.static_files_router_dir),
+        (STATIC_FILES_MAX_MB_ENV, cli.static_files_max_mb),
+        (STATIC_FILES_MAX_ENTRIES_ENV, cli.static_files_max_entries),
     ] {
         insert(&mut values, key, value);
     }
@@ -697,6 +728,12 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         agent
             .capabilities
             .push(MANAGED_VALKEY_CAPABILITY.to_owned());
+    }
+    let static_files = static_files(values, runtime_driver)?;
+    if static_files.is_some() {
+        // Dropped again at start when the preflight finds that the router
+        // cannot read the folder.
+        agent.capabilities.push(STATIC_FILES_CAPABILITY.to_owned());
     }
     let workload_probe_interval =
         workload_probe_interval(values)?.filter(|_| runtime_driver == RuntimeDriver::Docker);
@@ -803,6 +840,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
             worker_stop_grace,
             public_api_url: public_api_url(values, &agent.api_url)?,
             public_console_url: public_console_url(values)?,
+            static_files,
             ..DockerRuntimeConfig::default()
         },
         runtime_health_interval: Duration::from_secs(positive_u64(
@@ -861,6 +899,50 @@ fn resource_safety(values: &HashMap<String, String>) -> Result<ResourceSafetyCon
     }
 
     Ok(config)
+}
+
+/// Static sites served by the router, when `SAKALA_STATIC_FILES_DIR` is set
+/// and the Docker runtime runs. The other settings are read only then.
+fn static_files(
+    values: &HashMap<String, String>,
+    runtime_driver: RuntimeDriver,
+) -> Result<Option<StaticFilesConfig>, CoreError> {
+    let value = |key: &str| {
+        values
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let Some(host_dir) = value(STATIC_FILES_DIR_ENV) else {
+        return Ok(None);
+    };
+    if runtime_driver != RuntimeDriver::Docker {
+        return Ok(None);
+    }
+    let invalid =
+        |key: &str, reason: &str| CoreError::InvalidConfiguration(format!("{key} {reason}"));
+    let host_dir = PathBuf::from(host_dir);
+    check_host_dir(&host_dir).map_err(|reason| invalid(STATIC_FILES_DIR_ENV, reason))?;
+    let router_dir = PathBuf::from(
+        value(STATIC_FILES_ROUTER_DIR_ENV).unwrap_or(DEFAULT_STATIC_FILES_ROUTER_DIR),
+    );
+    check_router_dir(&router_dir).map_err(|reason| invalid(STATIC_FILES_ROUTER_DIR_ENV, reason))?;
+    let max_bytes = positive_u64(values, STATIC_FILES_MAX_MB_ENV, DEFAULT_STATIC_FILES_MAX_MB)?
+        .checked_mul(BYTES_PER_MB)
+        .ok_or_else(|| invalid(STATIC_FILES_MAX_MB_ENV, "is too large to represent"))?;
+    let max_entries = positive_u64(
+        values,
+        STATIC_FILES_MAX_ENTRIES_ENV,
+        DEFAULT_STATIC_FILES_MAX_ENTRIES,
+    )?;
+    Ok(Some(StaticFilesConfig {
+        host_dir,
+        router_dir,
+        limits: ExtractLimits {
+            max_bytes,
+            max_entries,
+        },
+    }))
 }
 
 /// A release command runs inside the deployment command, so it must end
@@ -1720,6 +1802,111 @@ mod tests {
         ] {
             let error =
                 from_values(&HashMap::from([(key.to_owned(), value.to_owned())])).expect_err(key);
+            assert!(
+                error.to_string().contains(expected),
+                "{key}={value}: {error}"
+            );
+        }
+    }
+
+    fn docker_with(settings: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut values = HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), "docker".to_owned())]);
+        for (key, value) in settings {
+            values.insert((*key).to_owned(), (*value).to_owned());
+        }
+        values
+    }
+
+    #[test]
+    fn static_files_stay_off_and_unadvertised_until_their_folder_is_set() {
+        for values in [
+            docker_with(&[]),
+            docker_with(&[(STATIC_FILES_DIR_ENV, "  ")]),
+            // Read only with a folder, so nothing else turns them on.
+            docker_with(&[(STATIC_FILES_MAX_MB_ENV, "10")]),
+            // The noop runtime serves nothing.
+            HashMap::from([(
+                STATIC_FILES_DIR_ENV.to_owned(),
+                "/var/lib/sakala/static".to_owned(),
+            )]),
+        ] {
+            let config = from_values(&values).expect("config");
+            assert_eq!(config.docker_runtime.static_files, None, "{values:?}");
+            assert!(
+                !config
+                    .agent
+                    .capabilities
+                    .contains(&STATIC_FILES_CAPABILITY.to_owned()),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_static_files_folder_turns_them_on_with_the_defaults() {
+        let config = from_values(&docker_with(&[(
+            STATIC_FILES_DIR_ENV,
+            "/var/lib/sakala/static",
+        )]))
+        .expect("config");
+        assert_eq!(
+            config.docker_runtime.static_files,
+            Some(StaticFilesConfig {
+                host_dir: PathBuf::from("/var/lib/sakala/static"),
+                router_dir: PathBuf::from("/srv/sakala-static"),
+                limits: ExtractLimits {
+                    max_bytes: 200 * 1_024 * 1_024,
+                    max_entries: 20_000,
+                },
+            })
+        );
+        assert!(
+            config
+                .agent
+                .capabilities
+                .contains(&STATIC_FILES_CAPABILITY.to_owned())
+        );
+        assert_eq!(STATIC_FILES_CAPABILITY, "static-files");
+
+        let tuned = from_values(&docker_with(&[
+            (STATIC_FILES_DIR_ENV, "/srv/static"),
+            (STATIC_FILES_ROUTER_DIR_ENV, "/srv/router-static"),
+            (STATIC_FILES_MAX_MB_ENV, "5"),
+            (STATIC_FILES_MAX_ENTRIES_ENV, "100"),
+        ]))
+        .expect("config")
+        .docker_runtime
+        .static_files
+        .expect("static files");
+        assert_eq!(tuned.router_dir, PathBuf::from("/srv/router-static"));
+        assert_eq!(
+            tuned.limits,
+            ExtractLimits {
+                max_bytes: 5 * 1_024 * 1_024,
+                max_entries: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_static_files_settings_stop_the_agent() {
+        for (key, value, expected) in [
+            (STATIC_FILES_DIR_ENV, "static", "absolute path"),
+            (STATIC_FILES_ROUTER_DIR_ENV, "srv/static", "absolute path"),
+            (
+                STATIC_FILES_ROUTER_DIR_ENV,
+                "/srv/my static",
+                "absolute path",
+            ),
+            (STATIC_FILES_ROUTER_DIR_ENV, "/srv/../etc", "absolute path"),
+            (STATIC_FILES_MAX_MB_ENV, "0", "greater than zero"),
+            (STATIC_FILES_MAX_MB_ENV, "lots", "must be a number"),
+            (STATIC_FILES_MAX_MB_ENV, "18446744073709551615", "too large"),
+            (STATIC_FILES_MAX_ENTRIES_ENV, "0", "greater than zero"),
+        ] {
+            let mut values = docker_with(&[(STATIC_FILES_DIR_ENV, "/var/lib/sakala/static")]);
+            values.insert(key.to_owned(), value.to_owned());
+            let error = from_values(&values).expect_err(key);
             assert!(
                 error.to_string().contains(expected),
                 "{key}={value}: {error}"

@@ -231,6 +231,52 @@ Untuk mengukur kapan project terakhir dikunjungi, Caddyfile runtime perlu counte
 
 Setiap heartbeat, Agent menjalankan `docker exec <SAKALA_CADDY_CONTAINER> sh -c 'wget -qO- http://127.0.0.1:2019/metrics | grep ^caddy_http_requests_total'` (bentuk persisnya ada di `routing/docker_exec.rs`). Alamatnya `127.0.0.1`, bukan `localhost`, karena BusyBox `wget` mencoba `::1` lebih dulu, sedangkan admin Caddy hanya listen di IPv4 loopback. Hanya host yang punya blok sendiri yang mendapat label `host`; host lain masuk `_other`, termasuk header `Host` yang membawa port. Agent tidak pernah membuka atau meneruskan metrics ini. Detail pembacaannya ada di [Sakala Agent API](AGENT_API.md#traffic-workload).
 
+## Route situs statis `(files)`
+
+Node dengan `SAKALA_STATIC_FILES_DIR` bisa menyajikan situs statis Railpack langsung dari router, tanpa container (lihat [Agent API](AGENT_API.md#situs-statis-tanpa-container)). Router harus me-mount folder itu read-only di `SAKALA_STATIC_FILES_ROUTER_DIR` (default `/srv/sakala-static`). Route-nya memakai penanda `(files)`:
+
+```caddyfile
+# Managed by sakala-agent for project <project-id> deployment <deployment-id> (files).
+portfolio.sakala.app:80, www.contoh.com:80 {
+	# Image sha256:<64 hex>
+	root * /srv/sakala-static/<project-id>/<deployment-id>
+	respond /health 200
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	file_server {
+		hide .git
+		hide .env*
+	}
+	encode {
+		gzip
+		zstd
+	}
+	try_files {path} {path}.html {path}/index.html /index.html
+}
+```
+
+Isinya disalin dari template Caddy Railpack v0.23.0 jenis situs itu. SPA JavaScript selalu punya fallback `/index.html` dan hanya menambah `nosniff`. Folder file menambah header `X-XSS-Protection`, `Referrer-Policy`, dan `Content-Security-Policy` template itu, fallback `/index.html` hanya bila `Staticfile` memintanya, dan halaman error:
+
+```caddyfile
+	handle_errors {
+		rewrite * /{err.status_code}.html
+		file_server
+	}
+```
+
+`log` dan opsi global template tidak disalin, karena router dipakai bersama. Semua nilai di route adalah konstanta, domain yang sudah diperiksa, UUID, ID image yang sudah diperiksa (`sha256:` dan 64 hex huruf kecil), atau folder router yang diperiksa saat Agent mulai.
+
+Baris ketiga, `# Image <id>`, adalah satu-satunya catatan image yang disajikan: tidak ada container yang menyebutnya. Image GC membacanya dari route (`files_routes`) di bawah klaim project yang sama dengan command, sehingga image live dan image previous project itu tidak dihapus walaupun project tidak punya container. Route yang baris ketiganya bukan ID image tidak melindungi image apa pun.
+
+Route `(files)` mengikuti aturan kepemilikan yang sama:
+
+- Setelah ditulis, route divalidasi dan di-reload, lalu dicek lewat `docker exec <router> sh -c 'test -d <folder> && wget ... http://127.0.0.1:80/health'` dengan `Host` domain project. Bila router menolaknya atau cek itu gagal, route lama dipulihkan.
+- Discovery route basi tidak pernah menganggap route `(files)` basi, karena memang tidak ada container di belakangnya. Route itu hilang bersama project (`StopProject` untuk deployment-nya) atau saat deployment lain menggantinya.
+- `SleepProject` menolak project yang route-nya `(files)` dengan `static_files_never_sleep`, dan route tidak diganti halaman tidur.
+- `UpdateProjectDomains` mengganti baris alamat seperti pada route lain; baris image tetap di tempatnya.
+
 ## Arah Host Caddy
 
 Host Caddy dapat ditambahkan sebagai adapter berbeda tanpa mengubah `RuntimeExecutor`, tetapi membutuhkan lebih dari transport reload. Container perlu mem-publish port unik ke loopback host, route harus mengarah ke loopback tersebut, dan agent perlu mengelola alokasi serta cleanup port secara persisten.

@@ -160,6 +160,9 @@ pub struct DockerRuntimeConfig {
     /// reach it. A sleeping project's page links its owner there; without it
     /// the page names the Console without a link. Used for nothing else.
     pub public_console_url: Option<String>,
+    /// `SAKALA_STATIC_FILES_DIR` and the settings that go with it. `None`, the
+    /// default, serves every deployment from a container.
+    pub static_files: Option<crate::static_files::StaticFilesConfig>,
 }
 
 impl Default for DockerRuntimeConfig {
@@ -193,6 +196,7 @@ impl Default for DockerRuntimeConfig {
             worker_stop_grace: DEFAULT_WORKER_STOP_GRACE,
             public_api_url: "http://localhost:8000".to_owned(),
             public_console_url: None,
+            static_files: None,
         }
     }
 }

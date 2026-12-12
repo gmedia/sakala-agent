@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::{
     RuntimeError,
     builders::image_labels::{DEPLOYMENT_ID_LABEL, PROJECT_ID_LABEL},
-    containers::{OneOffRole, docker::ROLE_LABEL_KEY},
+    containers::{FilesImages, OneOffRole, ServedImage, docker::ROLE_LABEL_KEY},
     docker_json::{self, DockerRow, Go},
 };
 
@@ -152,6 +152,18 @@ pub(crate) struct ContainerUsage {
     pub images: HashSet<String>,
     /// Projects that still have at least one container.
     pub projects: HashSet<Uuid>,
+}
+
+impl ContainerUsage {
+    /// Counts each image a route serves files from as used, and its project
+    /// as one with a container: a project served as files keeps its live and
+    /// previous images like one served by containers.
+    pub(crate) fn add_served(&mut self, served: impl IntoIterator<Item = ServedImage>) {
+        for image in served {
+            self.images.insert(image.image_id);
+            self.projects.insert(image.project_id);
+        }
+    }
 }
 
 /// Reads the [`ContainerImageRow`] lines. A line that is not such a row
@@ -484,29 +496,49 @@ pub(crate) fn parse_project_containers(
 /// is one the new deployment runs, the deployment reused the live image (a
 /// configuration redeploy), and the previous image does not move. A first
 /// deployment replaces nothing.
+#[cfg(test)]
 pub(crate) fn replaced_image(
     containers: &[ProjectContainer],
     current: &[String],
+) -> Option<String> {
+    replaced_image_with_files(containers, current, FilesImages::default())
+}
+
+/// [`replaced_image`] when routes that serve files are in play. The image the
+/// new deployment serves files from counts as live, like an image `current`
+/// runs. When the replaced route served files, its image is the replaced one,
+/// whatever containers a failed cleanup left behind: the route is what served
+/// last.
+pub(crate) fn replaced_image_with_files(
+    containers: &[ProjectContainer],
+    current: &[String],
+    files: FilesImages<'_>,
 ) -> Option<String> {
     let live = containers
         .iter()
         .filter(|container| current.contains(&container.name))
         .map(|container| container.image.as_str())
+        .chain(files.live)
         .collect::<HashSet<_>>();
     let replaced = containers
         .iter()
         .filter(|container| !current.contains(&container.name))
         .collect::<Vec<_>>();
     let any_running = replaced.iter().any(|container| container.running);
-    replaced
-        .into_iter()
-        .filter(|container| container.running || !any_running)
-        .max_by(|left, right| {
-            left.created
-                .cmp(&right.created)
-                .then_with(|| left.name.cmp(&right.name))
+    files
+        .replaced
+        .map(str::to_owned)
+        .or_else(|| {
+            replaced
+                .into_iter()
+                .filter(|container| container.running || !any_running)
+                .max_by(|left, right| {
+                    left.created
+                        .cmp(&right.created)
+                        .then_with(|| left.name.cmp(&right.name))
+                })
+                .map(|container| container.image.clone())
         })
-        .map(|container| container.image.clone())
         .filter(|image| !live.contains(image.as_str()))
 }
 
@@ -1243,6 +1275,100 @@ mod tests {
         assert_eq!(
             replaced_image(&containers, &current(&["rollback"])),
             Some("i5".to_owned())
+        );
+    }
+
+    fn files<'a>(live: Option<&'a str>, replaced: Option<&'a str>) -> FilesImages<'a> {
+        FilesImages { live, replaced }
+    }
+
+    #[test]
+    fn moving_from_a_container_to_files_marks_the_containers_image() {
+        let containers = [container("old", "i4", true, "2026-01-04T00:00:00Z")];
+        assert_eq!(
+            replaced_image_with_files(&containers, &[], files(Some("i5"), None)),
+            Some("i4".to_owned())
+        );
+        // Files from the very image the container ran: previous stays.
+        assert_eq!(
+            replaced_image_with_files(&containers, &[], files(Some("i4"), None)),
+            None
+        );
+    }
+
+    #[test]
+    fn files_replacing_files_marks_the_replaced_routes_image() {
+        assert_eq!(
+            replaced_image_with_files(&[], &[], files(Some("i5"), Some("i4"))),
+            Some("i4".to_owned())
+        );
+        assert_eq!(
+            replaced_image_with_files(&[], &[], files(Some("i4"), Some("i4"))),
+            None
+        );
+        assert_eq!(
+            replaced_image_with_files(&[], &[], files(Some("i1"), None)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_replaced_routes_image_wins_over_a_container_a_failed_cleanup_left() {
+        let containers = [container("stale", "i3", true, "2026-01-03T00:00:00Z")];
+        assert_eq!(
+            replaced_image_with_files(&containers, &[], files(Some("i5"), Some("i4"))),
+            Some("i4".to_owned())
+        );
+    }
+
+    #[test]
+    fn moving_from_files_to_a_container_marks_the_routes_image() {
+        let containers = [container("new", "i5", true, "2026-01-05T00:00:00Z")];
+        assert_eq!(
+            replaced_image_with_files(&containers, &current(&["new"]), files(None, Some("i4"))),
+            Some("i4".to_owned())
+        );
+        // A container of the same image the files came from: previous stays.
+        let containers = [container("new", "i4", true, "2026-01-05T00:00:00Z")];
+        assert_eq!(
+            replaced_image_with_files(&containers, &current(&["new"]), files(None, Some("i4"))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_project_served_as_files_keeps_its_live_and_previous_images() {
+        let inspected = four_deployments();
+        let mut listed = listed(&inspected);
+        tag_previous(&mut listed, "i3", PROJECT);
+        // No container at all, long past the grace for a project without one.
+        let mut held = usage(&[], &[]);
+        let later = at("2026-06-01T00:00:00Z");
+        assert_eq!(
+            chosen(&select_stale_images(
+                &listed, &inspected, &held, later, RETENTION
+            )),
+            ["i4", "i3", "i2", "i1"]
+        );
+        held.add_served([ServedImage {
+            project_id: project(PROJECT),
+            image_id: "i4".to_owned(),
+        }]);
+        assert_eq!(
+            chosen(&select_stale_images(
+                &listed, &inspected, &held, later, RETENTION
+            )),
+            ["i2", "i1"]
+        );
+        // Removing a project's images never takes what a route still serves.
+        assert_eq!(
+            chosen(&select_project_images(
+                &listed,
+                &inspected,
+                &held,
+                project(PROJECT)
+            )),
+            ["i1", "i2", "i3"]
         );
     }
 

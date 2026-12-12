@@ -204,6 +204,33 @@ sedang di-deploy dilewati sampai putaran berikutnya, dan image project yang lock
 didapat dipilih ulang dulu. Deployment yang baru selesai build tetapi belum menyalakan
 container-nya karena itu tidak pernah kehilangan image-nya.
 
+Project yang disajikan sebagai situs statis tanpa container (route `(files)`, lihat
+[Caddy Integration](CADDY_INTEGRATION.md#route-situs-statis-files)) dihitung seperti
+project yang punya container: image yang dicatat route-nya dianggap dipakai, dan image
+previous-nya tetap. Daftar itu dibaca dari file route di bawah klaim project yang sama,
+setelah daftar container, jadi deployment yang baru pindah dari container ke file selalu
+terlihat di salah satunya. Bila file route tidak bisa dibaca, putaran GC berhenti dengan
+error, karena tanpa daftar itu image live situs terlihat tidak terpakai. Deployment
+`(files)` menandai image yang digantikannya sebagai previous: image container yang
+berjalan sebelumnya, atau image route `(files)` sebelumnya; image yang sama dengan image
+live tidak menggeser previous. Deployment container sesudah route `(files)` menandai image
+route itu sebagai previous.
+
+### Situs statis tanpa container
+
+File situs dibaca dari image lewat container yang dibuat dengan
+`docker container create --pull never --network none --label dev.sakala.role=static-files-copy`
+dan tidak pernah dijalankan. Label `dev.sakala.role` membuatnya tidak pernah terlihat
+sebagai workload, dan sweep release/job tidak menyentuhnya; Agent menghapusnya sendiri
+setelah salinan selesai, saat future-nya di-drop (pembatalan), dan saat Agent mulai
+(container yang tertinggal karena crash). Caddyfile dibaca dengan `docker cp
+<container>:<path> -`, lalu isi root di-stream dengan `docker cp <container>:<root>/. -`
+ke pembaca tar di thread blocking. Aturan pembacaannya ada di
+[Runtime Hardening](RUNTIME_HARDENING.md#salinan-situs-statis). Folder ditulis ke
+`<SAKALA_STATIC_FILES_DIR>/<project>/.partial-<uuid>` lalu diganti namanya menjadi
+`<project>/<deployment>`, jadi router tidak pernah melihat situs setengah jadi di bawah
+nama deployment.
+
 `StopProject` dengan `remove_images: true`, yang dikirim API saat project dihapus,
 langsung menghapus semua image project itu setelah container-nya hilang. Aturan
 lengkapnya ada di [Sakala Agent API](AGENT_API.md#approved-runtime-cleanup).

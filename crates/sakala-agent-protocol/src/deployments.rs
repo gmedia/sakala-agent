@@ -4,7 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{RepositoryAccess, RequestedCustomDomains, RequestedProcesses, ValkeyAttachment};
+use crate::{
+    RepositoryAccess, RequestedCustomDomains, RequestedProcesses, ServingMode, ValkeyAttachment,
+};
 
 /// Capability of a node that reads `DeployProject.reuse_image_from_deployment_id`.
 /// The control plane sends the field only to a node that advertises it.
@@ -105,6 +107,10 @@ pub struct DeployProjectResult {
     pub finalization_deferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalization_deferred_reason: Option<FinalizationDeferredReason>,
+    /// How the deployment serves its domain. Present only when the payload
+    /// asked for `static_files`, so every other result stays as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<ServingMode>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -170,6 +176,26 @@ pub struct DeployProjectPayload {
     /// name fails the deployment before anything is built.
     #[serde(default, skip_serializing_if = "RequestedCustomDomains::is_absent")]
     pub custom_domains: RequestedCustomDomains,
+    /// Asks the node to serve the deployment's files from its router instead
+    /// of a container, when the built image is one of Railpack's static-file
+    /// images. Sent only to a node that advertises
+    /// [`crate::STATIC_FILES_CAPABILITY`]. Read leniently: only JSON `true`
+    /// turns it on, and any other value runs the deployment as a container.
+    #[serde(
+        default,
+        deserialize_with = "only_true",
+        skip_serializing_if = "is_false"
+    )]
+    pub static_files: bool,
+}
+
+/// `true` only for JSON `true`. A missing field, `null`, or any other value is
+/// `false`, so a value this Agent does not understand never fails the payload.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(matches!(
+        Value::deserialize(deserializer)?,
+        Value::Bool(true)
+    ))
 }
 
 /// The `reuse_image_from_deployment_id` field of a `DeployProject` payload: the
@@ -496,6 +522,82 @@ mod tests {
                 json!(name)
             );
         }
+    }
+
+    fn static_files(value: Option<Value>) -> bool {
+        let mut payload = json!({
+            "repository_url": "https://github.com/gmedia/example-app.git",
+            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "domain": "portfolio.sakala.app",
+        });
+        if let Some(value) = value {
+            payload["static_files"] = value;
+        }
+        serde_json::from_value::<DeployProjectPayload>(payload)
+            .expect("a static_files value never fails the payload")
+            .static_files
+    }
+
+    #[test]
+    fn only_json_true_asks_for_static_files() {
+        assert!(static_files(Some(json!(true))));
+        for value in [
+            None,
+            Some(Value::Null),
+            Some(json!(false)),
+            Some(json!("true")),
+            Some(json!(1)),
+            Some(json!({ "enabled": true })),
+        ] {
+            assert!(!static_files(value.clone()), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn static_files_is_written_back_only_when_asked_for() {
+        let mut payload: DeployProjectPayload = serde_json::from_value(json!({
+            "repository_url": "https://github.com/gmedia/example-app.git",
+            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "domain": "portfolio.sakala.app",
+        }))
+        .expect("payload");
+        assert!(
+            serde_json::to_value(&payload)
+                .expect("serialize")
+                .get("static_files")
+                .is_none()
+        );
+        payload.static_files = true;
+        assert_eq!(
+            serde_json::to_value(&payload).expect("serialize")["static_files"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn a_result_names_its_serving_mode_only_when_one_is_set() {
+        let mut result = DeployProjectResult {
+            requested_resources: RuntimeResourceLimits::default(),
+            applied_resources: AppliedRuntimeResources {
+                memory_mb: 256,
+                cpu_millis: 500,
+                pids_limit: 128,
+            },
+            finalization_deferred: false,
+            finalization_deferred_reason: None,
+            serving: None,
+        };
+        assert!(
+            serde_json::to_value(&result)
+                .expect("serialize")
+                .get("serving")
+                .is_none()
+        );
+        result.serving = Some(ServingMode::Files);
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize")["serving"],
+            json!("files")
+        );
     }
 
     #[test]

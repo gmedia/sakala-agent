@@ -12,9 +12,11 @@ use sakala_agent_core::{
     reporting::ApiRuntimeReporterFactory,
     scheduler,
 };
+use sakala_agent_protocol::STATIC_FILES_CAPABILITY;
 use sakala_agent_runtime::{
     DockerRuntimeExecutor, NoopRuntimeExecutor, database::PostgresDatabaseAdmin,
-    object_storage::RcObjectStorageAdmin, valkey::DockerValkeyAdmin,
+    object_storage::RcObjectStorageAdmin,
+    static_files::PREFLIGHT_CHECK as STATIC_FILES_PREFLIGHT_CHECK, valkey::DockerValkeyAdmin,
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -25,7 +27,7 @@ use crate::config::{AppConfig, RuntimeDriver};
 /// how long project routes can fail after its container is recreated.
 const PROJECT_NETWORK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub async fn run(config: AppConfig) -> anyhow::Result<()> {
+pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
     info!(
         agent_id = %config.agent.agent_id,
         mode = %config.agent.mode,
@@ -76,6 +78,19 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     log_preflight(&preflight);
     if preflight.has_fatal_failure() {
         anyhow::bail!("runtime preflight found one or more fatal dependency failures");
+    }
+    if !static_files_ready(&preflight) {
+        let advertised = config.agent.capabilities.len();
+        config
+            .agent
+            .capabilities
+            .retain(|capability| capability != STATIC_FILES_CAPABILITY);
+        if config.agent.capabilities.len() != advertised {
+            warn!(
+                capability = STATIC_FILES_CAPABILITY,
+                "static files are configured but the router cannot read them; every site runs as a container"
+            );
+        }
     }
     let database = config.database.map(|database| {
         let admin: Arc<dyn DatabaseAdmin> = Arc::new(PostgresDatabaseAdmin::new(database.admin));
@@ -311,6 +326,15 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the preflight found that the router serves the static files
+/// folder. A node without static files has no such check.
+fn static_files_ready(report: &RuntimePreflightReport) -> bool {
+    report
+        .checks
+        .iter()
+        .any(|check| check.name == STATIC_FILES_PREFLIGHT_CHECK && check.ready)
+}
+
 fn log_preflight(report: &RuntimePreflightReport) {
     for check in &report.checks {
         if check.ready {
@@ -320,5 +344,39 @@ fn log_preflight(report: &RuntimePreflightReport) {
         } else {
             warn!(check = %check.name, detail = %check.detail, "runtime preflight warning");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sakala_agent_core::ports::RuntimePreflightCheck;
+
+    use super::*;
+
+    fn report(checks: &[(&str, bool)]) -> RuntimePreflightReport {
+        RuntimePreflightReport {
+            checks: checks
+                .iter()
+                .map(|(name, ready)| RuntimePreflightCheck {
+                    name: (*name).to_owned(),
+                    fatal: false,
+                    ready: *ready,
+                    detail: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn static_files_are_ready_only_when_their_check_passed() {
+        assert!(static_files_ready(&report(&[
+            ("docker", true),
+            (STATIC_FILES_PREFLIGHT_CHECK, true)
+        ])));
+        assert!(!static_files_ready(&report(&[(
+            STATIC_FILES_PREFLIGHT_CHECK,
+            false
+        )])));
+        assert!(!static_files_ready(&report(&[("docker", true)])));
     }
 }

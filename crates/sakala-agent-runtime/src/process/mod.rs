@@ -2,6 +2,7 @@ mod command;
 
 use crate::{RuntimeError, RuntimeReporter};
 
+pub(crate) use command::inherited_by_children;
 pub use command::{
     CommandSpec, MAX_LINE_BYTES, NullOutputSink, ProcessOutput, ProcessOutputSink, ProcessRunner,
     ProcessStream, TokioProcessRunner,
