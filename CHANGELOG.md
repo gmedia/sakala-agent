@@ -4,6 +4,8 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-12
+
 ### Added
 
 - Situs statis tanpa container, mati secara default (desain `audit/DESIGN_SEO_SLEEP_2026-12-11.md`, bagian a, model M1). Dengan `SAKALA_STATIC_FILES_DIR` diisi dan router me-mount folder itu read-only di `SAKALA_STATIC_FILES_ROUTER_DIR` (default `/srv/sakala-static`), preflight tidak fatal `static-files` membaca balik sebuah file lewat `docker exec <router> cat`, lalu Agent mengiklankan capability `static-files`. `DeployProject` dengan `static_files: true` (hanya JSON `true`) yang image-nya adalah image Caddy Railpack v0.23.0 persis (folder file atau SPA JavaScript, tanpa start command, release command, atau worker, Caddyfile identik dengan template upstream setelah root dan fallback diisi, root di bawah `/app`) disalin dari image lewat container `--network none` yang tidak pernah dijalankan ke `<dir>/<project>/<deployment>`, lalu disajikan router lewat route berpenanda `(files)` yang meniru template Railpack (`try_files`, fallback, header, halaman error, `/health`, gzip dan zstd, `.git` dan `.env*` tersembunyi dan hanya disalin sebagai file kosong bernama sama). Tidak ada container deployment itu yang berjalan. Hasil deployment memuat `serving: files|container` hanya bila payload memintanya; fallback ke container mengirim event `deployment.static_files.skipped` dengan satu `reason`, dan situs yang disajikan mengirim `deployment.static_files.served`. Pakai ulang image dan rollback memakai jalur yang sama tanpa build. `SleepProject` untuk project itu gagal dengan `static_files_never_sleep`, `StopProject` menghapus route dan folder, dan image GC menghitung image route `(files)` sebagai dipakai sehingga image live dan previous tetap. Batas per situs `SAKALA_STATIC_FILES_MAX_MB` (200) dan `SAKALA_STATIC_FILES_MAX_ENTRIES` (20.000). Template Railpack disalin persis dari tag v0.23.0 dan dipin dengan SHA-256 di test. Revisi protokol tetap 4. Lihat [Agent API](docs/AGENT_API.md#situs-statis-tanpa-container), [Caddy Integration](docs/CADDY_INTEGRATION.md#route-situs-statis-files), dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-static-sites-without-a-container).
@@ -450,7 +452,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gmedia/sakala-agent/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/gmedia/sakala-agent/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gmedia/sakala-agent/compare/v0.18.2...v0.19.0
