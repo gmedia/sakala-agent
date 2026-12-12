@@ -36,6 +36,11 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --all-features
 
+      # The release packaging, on the debug binaries: SHA256SUMS must verify
+      # with `sha256sum -c` next to the assets alone.
+      - name: Check release packaging
+        run: scripts/package-release.sh target/debug "$RUNNER_TEMP/dist"
+
   msrv:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest

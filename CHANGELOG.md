@@ -4,6 +4,10 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Fixed
+
+- `SHA256SUMS` di GitHub Release kini menyebut asset dengan namanya saja (`sakala-agent-linux-x86_64`), bukan `dist/sakala-agent-linux-x86_64`, sehingga `sha256sum -c SHA256SUMS` di folder unduhan tidak lagi gagal dengan "No such file" (yang mengunduh satu binary saja memakai `sha256sum -c --ignore-missing SHA256SUMS`). Format lama terbit di semua rilis sejak v0.1.0. Installer yang mencocokkan nama asset dengan `grep -E "(^| |/)<asset>$"`, seperti di `sakala-deployment` dan installer self-host, membaca kedua format. Pengemasan pindah ke `scripts/package-release.sh`, yang memeriksa `SHA256SUMS` seperti pengguna memeriksanya; CI menjalankannya di setiap PR pada binary debug.
+
 ## [0.22.0] - 2026-12-12
 
 ### Added
