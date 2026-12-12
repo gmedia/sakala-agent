@@ -229,7 +229,10 @@ ke pembaca tar di thread blocking. Aturan pembacaannya ada di
 [Runtime Hardening](RUNTIME_HARDENING.md#salinan-situs-statis). Folder ditulis ke
 `<SAKALA_STATIC_FILES_DIR>/<project>/.partial-<uuid>` lalu diganti namanya menjadi
 `<project>/<deployment>`, jadi router tidak pernah melihat situs setengah jadi di bawah
-nama deployment.
+nama deployment. Bila salinan berakhir dengan fallback atau dibatalkan, folder
+`.partial-<uuid>` dihapus, begitu juga folder `<project>` bila sesudahnya kosong. Hasilnya
+sama dengan fallback yang diputuskan sebelum menyalin: tidak ada folder baru yang
+tertinggal, dan folder deployment yang sedang disajikan tetap ada.
 
 `StopProject` dengan `remove_images: true`, yang dikirim API saat project dihapus,
 langsung menghapus semua image project itu setelah container-nya hilang. Aturan

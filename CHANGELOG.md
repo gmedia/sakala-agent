@@ -4,6 +4,10 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Fixed
+
+- Deployment situs statis yang kembali ke container setelah penyalinan dimulai (`unsupported_entry`, `too_large`, `too_many_entries`, atau `copy_failed` saat menyalin) tidak lagi meninggalkan folder `<SAKALA_STATIC_FILES_DIR>/<project>` kosong sampai project dihentikan. Folder `.partial-<uuid>` kini dihapus sebelum fallback dilaporkan, lalu folder project ikut dihapus bila kosong; folder deployment yang sedang disajikan tetap ada. Pembatalan di tengah salinan membersihkan dengan cara yang sama. Smoke test `static_files_smoke_test` kini juga membangun situs dengan symlink dan memastikan tidak ada folder project yang tertinggal.
+
 ## [0.22.0] - 2026-12-12
 
 ### Added

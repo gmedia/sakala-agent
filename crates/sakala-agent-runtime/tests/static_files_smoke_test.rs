@@ -6,8 +6,9 @@
 //! image. Served as files, no container of the project runs, it refuses to
 //! sleep, image GC keeps its live and previous images, moving back to a
 //! container tags the files image as the previous one and removes its folder,
-//! a repository with its own Caddyfile keeps its container, and stopping the
-//! project removes the route and the folder.
+//! a repository with its own Caddyfile keeps its container, a site whose files
+//! hold a symlink falls back after copying began and leaves no folder, and
+//! stopping the project removes the route and the folder.
 //!
 //! Only the Git checkout is replaced: each repository is written into the
 //! workspace. Opt-in, because it needs a daemon, `caddy:2.11.3-alpine` locally,
@@ -111,6 +112,9 @@ enum Site {
     SinglePageApp,
     /// The folder site with its own Caddyfile, which Railpack then uses.
     OwnCaddyfile,
+    /// The folder site with a symlink among its files, which the copy
+    /// refuses only once it reaches it.
+    Symlink,
 }
 
 fn write(root: &Path, name: &str, content: &str) {
@@ -123,7 +127,7 @@ fn write_site(root: &Path, site: Site) {
     std::fs::create_dir_all(root).expect("source");
     let page = |title: &str| format!("<!doctype html><title>{title}</title><p>{title}</p>\n");
     match site {
-        Site::Folder | Site::OwnCaddyfile => {
+        Site::Folder | Site::OwnCaddyfile | Site::Symlink => {
             write(root, "public/index.html", &page("folder home"));
             write(root, "public/about.html", &page("folder about"));
             write(root, "public/404.html", &page("folder not found"));
@@ -135,6 +139,10 @@ fn write_site(root: &Path, site: Site) {
                     "Caddyfile",
                     ":{$PORT:80} {\n\troot * public\n\tfile_server\n}\n",
                 );
+            }
+            if matches!(site, Site::Symlink) {
+                std::os::unix::fs::symlink("index.html", root.join("public/zz-home.html"))
+                    .expect("symlink");
             }
         }
         Site::SinglePageApp => {
@@ -720,8 +728,25 @@ async fn static_sites_served_as_files_answer_like_their_containers() {
         json!({ "reason": "caddyfile_changed" })
     );
     assert!(!running_containers(own).is_empty());
-    assert!(harness.site_folders(own).is_empty());
+    assert!(!harness.static_dir.join(own.to_string()).exists());
     assert_eq!(fetch(&domain(own), "/").status, 200);
+
+    // A symlink is refused only once the copy reaches it: the project's
+    // folder goes with the partial one, as if it fell back before copying.
+    let linked = harness.project();
+    let fell_back = harness.deploy(linked, Site::Symlink, true, None).await;
+    assert_eq!(fell_back.result["serving"], json!("container"));
+    assert_eq!(
+        fell_back.metadata(STATIC_FILES_SKIPPED_EVENT),
+        json!({ "reason": "unsupported_entry" })
+    );
+    assert!(!running_containers(linked).is_empty());
+    assert!(
+        !harness.static_dir.join(linked.to_string()).exists(),
+        "{:?}",
+        harness.site_folders(linked)
+    );
+    assert_eq!(fetch(&domain(linked), "/").status, 200);
 
     // Stopping a project served as files removes its route and its folder.
     let stopped = harness
