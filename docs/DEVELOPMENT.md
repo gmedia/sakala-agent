@@ -58,7 +58,10 @@ CI menjalankan format check, clippy, test, dan build dengan `stable`, ditambah `
 Release dipicu oleh tag semantic version `v*`. Workflow release memverifikasi
 `make check`, membangun binary Linux `x86_64` `sakala-agent` dan `sakala-edge`
 dengan toolchain `stable` yang dipilih `rust-toolchain.toml`, sama seperti CI, lalu menerbitkan keduanya dan `SHA256SUMS` (satu baris per
-binary) sebagai GitHub Release assets. Isi
+binary) sebagai GitHub Release assets. `SHA256SUMS` menyebut nama asset tanpa folder, jadi
+pengguna bisa menjalankan `sha256sum -c SHA256SUMS` di folder tempat asset diunduh.
+`scripts/package-release.sh` menyusun asset dan memeriksa hal itu di folder yang hanya berisi
+file rilis; CI menjalankan skrip yang sama pada binary debug. Isi
 `CHANGELOG.md` harus diperbarui sebelum tag dibuat.
 
 ## Menambah Dependency
