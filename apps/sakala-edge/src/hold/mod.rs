@@ -10,9 +10,17 @@
 //! waking page as before when the app is not up yet. The Edge token stays
 //! read-only: the wake endpoint is the one browsers call.
 //!
+//! With `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED` as well, a `GET` whose
+//! `User-Agent` names Googlebot or bingbot is held the same way, for any
+//! path, `robots.txt` included, once [`crawler`] verified the peer. A crawler
+//! is never held without that check.
+//!
 //! The whole feature is behind `SAKALA_EDGE_HOLD_ENABLED`. Without it the
-//! routes file is the same, byte for byte, as without this module.
+//! routes file is the same, byte for byte, as without this module, and with
+//! the hold but without the crawler flag it is the same as before crawlers
+//! could be held.
 
+pub mod crawler;
 pub mod probe;
 pub mod registry;
 pub mod server;
@@ -21,7 +29,7 @@ pub mod wake;
 use std::{
     collections::HashMap,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -33,6 +41,7 @@ pub use sakala_agent_runtime::routing::{SLEEPING_HEADER, SLEEPING_WAKING};
 use uuid::Uuid;
 
 use crate::table::RouteTable;
+use crawler::Crawler;
 
 /// Where the handler listens when the operator names no socket. The systemd
 /// unit creates `/run/sakala-edge` with `RuntimeDirectory=sakala-edge`.
@@ -50,6 +59,10 @@ pub const DEFAULT_MAX_PER_PROJECT: usize = 50;
 /// Navigations held at once for all projects, by default. Each costs one
 /// connection from Caddy to the handler and one file descriptor.
 pub const DEFAULT_MAX_TOTAL: usize = 500;
+/// Verified crawler requests held at once for one project. They count
+/// toward [`HoldLimits::max_per_project`] and [`HoldLimits::max_total`] as
+/// well, so crawlers never take more than navigations could.
+pub const MAX_CRAWLER_HOLDS_PER_PROJECT: usize = 5;
 /// The most either cap may be set to. With [`CONNECTION_MARGIN`] and the
 /// sockets Edge needs besides, it stays well under the unit's
 /// `LimitNOFILE=4096`, and far under the largest semaphore tokio allows.
@@ -89,6 +102,16 @@ const _: () = assert!(CADDY_KEEPALIVE.as_secs() < HEADER_READ_TIMEOUT.as_secs())
 /// idle kept-alive connections, and requests released at once. A connection
 /// over the cap is closed at once; Caddy then sends the request to the node.
 pub const CONNECTION_MARGIN: usize = 64;
+
+/// Header the routes file sets on every request it sends to the handler
+/// once crawlers are held: [`NAVIGATION_KIND`] or [`CRAWLER_KIND`]. Caddy
+/// sets it, so whatever a client sent is overwritten.
+pub const HOLD_KIND_HEADER: &str = "Sakala-Edge-Hold";
+pub const NAVIGATION_KIND: &str = "navigation";
+pub const CRAWLER_KIND: &str = "crawler";
+/// Header carrying the TCP peer of a crawler request, the
+/// `{http.request.remote.host}` of Caddy, set over anything the client sent.
+pub const PEER_HEADER: &str = "Sakala-Edge-Peer";
 
 /// The placeholder `SAKALA_EDGE_HOLD_WAKE_URL` holds for the project label.
 pub const LABEL_PLACEHOLDER: &str = "{label}";
@@ -173,6 +196,9 @@ pub struct HoldConfig {
     pub wake_url: Option<WakeUrlTemplate>,
     pub limits: HoldLimits,
     pub socket: PathBuf,
+    /// Set when `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED=true`: verified Googlebot
+    /// and bingbot requests are held as well.
+    pub crawlers: bool,
 }
 
 impl HoldConfig {
@@ -182,6 +208,7 @@ impl HoldConfig {
         HoldRender {
             socket: self.socket.clone(),
             timeout: self.limits.timeout,
+            crawlers: self.crawlers,
         }
     }
 }
@@ -210,6 +237,9 @@ pub struct HoldRender {
     pub socket: PathBuf,
     /// The longest hold, which bounds how long Caddy waits for the handler.
     pub timeout: Duration,
+    /// Whether every route also gets the crawler block. Without it the files
+    /// are the same, byte for byte, as before crawlers could be held.
+    pub crawlers: bool,
 }
 
 impl HoldRender {
@@ -297,6 +327,30 @@ impl HoldIndex {
     }
 }
 
+/// What the handler was asked to hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoldKind {
+    /// A page navigation of a browser.
+    Navigation,
+    /// A request that claims to come from `crawler`, from `peer`, the TCP
+    /// peer Caddy saw. `None` when the `User-Agent` names no crawler, or the
+    /// peer cannot be read.
+    Crawler {
+        crawler: Option<Crawler>,
+        peer: Option<IpAddr>,
+    },
+}
+
+impl HoldKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigation => NAVIGATION_KIND,
+            Self::Crawler { .. } => CRAWLER_KIND,
+        }
+    }
+}
+
 /// How one hold ended, as logged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -306,6 +360,12 @@ pub enum Outcome {
     Timeout,
     OverProjectCap,
     OverTotalCap,
+    /// [`MAX_CRAWLER_HOLDS_PER_PROJECT`] crawler requests of the project are
+    /// held already.
+    OverCrawlerCap,
+    /// The crawler request did not pass [`crawler`] verification, which
+    /// includes the lookups being busy. Not held, nothing woken.
+    CrawlerUnverified,
     /// The project is cooling down and was not held.
     Cooldown,
     /// The control plane refused to wake the project (409), or the wake URL
@@ -330,6 +390,8 @@ impl Outcome {
             Self::Timeout => "timeout",
             Self::OverProjectCap => "over_project_cap",
             Self::OverTotalCap => "over_total_cap",
+            Self::OverCrawlerCap => "over_crawler_cap",
+            Self::CrawlerUnverified => "crawler_unverified",
             Self::Cooldown => "cooldown",
             Self::CannotWake => "cannot_wake",
             Self::NoWakeTarget => "no_wake_target",

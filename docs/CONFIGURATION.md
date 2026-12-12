@@ -146,6 +146,10 @@ Saat Agent mulai, preflight `static-files` (tidak fatal) membuat folder dengan m
 
 Folder ini tidak perlu di-backup karena bisa dibangun ulang dari image, tetapi ikut memakai disk node: kira-kira satu salinan output build per project yang disajikan sebagai file.
 
+## Crawler dan project yang tidur
+
+Agent tidak punya konfigurasi untuk crawler mesin pencari. Menahan dan membangunkan project yang tidur untuk Googlebot dan bingbot yang terverifikasi dilakukan Sakala Edge, di balik `SAKALA_EDGE_HOLD_CRAWLERS_ENABLED=false` yang hanya dibaca bersama `SAKALA_EDGE_HOLD_ENABLED=true`. Edge memverifikasi alamat crawler lewat reverse DNS lalu forward DNS dengan resolver host, jadi host Edge harus bisa me-resolve nama publik. Request yang sampai ke Edge lewat proxy lain, misalnya custom domain di belakang Cloudflare milik penyewa, tidak pernah lolos verifikasi dan tetap mendapat halaman tunggu. Variabel dan aturannya ada di [Sakala Edge](EDGE.md#crawler-mesin-pencari).
+
 ## Resource Policy Boundary
 
 `sakala-api` menentukan policy resource berdasarkan project, workspace, atau plan lalu mengirim `resources` pada command deployment. Agent tidak memiliki logic plan. Konfigurasi `DEFAULT` hanya dipakai ketika field command kosong, sedangkan konfigurasi `MAX` melindungi kapasitas node. Request nol atau melebihi maximum ditolak secara eksplisit dan tidak di-clamp diam-diam.

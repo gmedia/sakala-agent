@@ -28,11 +28,26 @@
 //! the waking page instead of a 502. The socket path passed
 //! [`crate::hold::check_socket_path`]. Without the hold, the file is what it
 //! was before the hold existed, byte for byte.
+//!
+//! With crawlers held as well, each route gets a second block after the
+//! navigation block, for a `GET` whose `User-Agent` names Googlebot or
+//! bingbot, for any path. It is the same block, but its proxy to the handler
+//! sets [`HOLD_KIND_HEADER`] to [`CRAWLER_KIND`] and [`PEER_HEADER`] to the
+//! TCP peer Caddy saw, so the handler can verify the crawler; `header_up`
+//! replaces whatever the client sent. The navigation block then sets
+//! [`HOLD_KIND_HEADER`] to [`NAVIGATION_KIND`], so a client cannot pass a
+//! navigation off as a crawler. A browser navigation that names a crawler
+//! still takes the navigation block, which comes first. Without crawlers,
+//! the files are what they were before crawlers could be held, byte for
+//! byte.
 
 use std::{fmt::Write as _, time::Duration};
 
 use crate::{
-    hold::{CADDY_KEEPALIVE, HoldRender, SLEEPING_HEADER, SLEEPING_WAKING},
+    hold::{
+        CADDY_KEEPALIVE, CRAWLER_KIND, HOLD_KIND_HEADER, HoldRender, NAVIGATION_KIND, PEER_HEADER,
+        SLEEPING_HEADER, SLEEPING_WAKING, crawler::Crawler,
+    },
     table::{CustomRoutes, Route, RouteTable},
 };
 
@@ -73,6 +88,18 @@ const CUSTOM_HOLD_MATCHER: &str = "@sakala_hold";
 const HELD_METHOD: &str = "GET";
 const NAVIGATION_HEADER: &str = "Sec-Fetch-Mode";
 const NAVIGATION_MODE: &str = "navigate";
+/// Prefix of the matcher name of each route's crawler block. Like
+/// [`HOLD_MATCHER_PREFIX`], it differs from the other prefixes before the
+/// host starts.
+const CRAWLER_MATCHER_PREFIX: &str = "@sakala_crawler_";
+/// The crawler matcher inside a custom domain site.
+const CUSTOM_CRAWLER_MATCHER: &str = "@sakala_crawler";
+/// The request header the crawler block matches, with a pattern built from
+/// [`Crawler::ALL`] by [`crawler_pattern`].
+const USER_AGENT_HEADER: &str = "User-Agent";
+/// Caddy's placeholder for the TCP peer of the request, without the port.
+/// Unlike `{http.request.client_ip}` it never comes from a header.
+const PEER_PLACEHOLDER: &str = "{http.request.remote.host}";
 /// Response matcher for the waking page of a node.
 const WAKING_MATCHER: &str = "@sakala_edge_waking";
 const WAKING_STATUS: u16 = 503;
@@ -137,7 +164,19 @@ fn render_route(content: &mut String, route: &Route, hold: Option<&HoldRender>) 
             Some(&route.host),
             route,
             hold,
+            HoldBlock::Navigation,
         );
+        if hold.crawlers {
+            render_hold(
+                content,
+                0,
+                &format!("{CRAWLER_MATCHER_PREFIX}{id}"),
+                Some(&route.host),
+                route,
+                hold,
+                HoldBlock::Crawler,
+            );
+        }
     }
     let matcher = format!("{MATCHER_PREFIX}{id}");
     let _ = writeln!(content, "{matcher} host {}", route.host);
@@ -176,11 +215,31 @@ fn render_balancing(content: &mut String, depth: usize) {
     }
 }
 
-/// The hold block of `route` at `depth` tabs: a navigation matcher named
-/// `matcher`, limited to `host` when given, and a `handle` that proxies like
-/// the route, sends a waking 503 to the hold handler, and proxies again once
-/// the handler answers 204. The empty `handle_response` for the 204 is what
-/// passes the request on to the second proxy.
+/// Which requests a hold block takes.
+#[derive(Clone, Copy)]
+enum HoldBlock {
+    /// `GET` page navigations.
+    Navigation,
+    /// `GET` requests whose `User-Agent` names a crawler.
+    Crawler,
+}
+
+/// `(?i)\b(googlebot|bingbot)\b`: a crawler's word, case ignored. The words
+/// are lowercase ASCII letters, so nothing in them means anything to Caddy.
+fn crawler_pattern() -> String {
+    let words = Crawler::ALL
+        .iter()
+        .map(|crawler| crawler.token())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("(?i)\\b({words})\\b")
+}
+
+/// The hold block of `route` at `depth` tabs: a matcher named `matcher` for
+/// the requests of `block`, limited to `host` when given, and a `handle` that
+/// proxies like the route, sends a waking 503 to the hold handler, and
+/// proxies again once the handler answers 204. The empty `handle_response`
+/// for the 204 is what passes the request on to the second proxy.
 fn render_hold(
     content: &mut String,
     depth: usize,
@@ -188,17 +247,18 @@ fn render_hold(
     host: Option<&str>,
     route: &Route,
     hold: &HoldRender,
+    block: HoldBlock,
 ) {
     push_line(content, depth, &format!("{matcher} {{"));
     if let Some(host) = host {
         push_line(content, depth + 1, &format!("host {host}"));
     }
     push_line(content, depth + 1, &format!("method {HELD_METHOD}"));
-    push_line(
-        content,
-        depth + 1,
-        &format!("header {NAVIGATION_HEADER} {NAVIGATION_MODE}"),
-    );
+    let condition = match block {
+        HoldBlock::Navigation => format!("header {NAVIGATION_HEADER} {NAVIGATION_MODE}"),
+        HoldBlock::Crawler => format!("header_regexp {USER_AGENT_HEADER} {}", crawler_pattern()),
+    };
+    push_line(content, depth + 1, &condition);
     push_line(content, depth, "}");
     push_line(content, depth, &format!("handle {matcher} {{"));
 
@@ -246,10 +306,28 @@ fn render_hold(
         ),
         format!("lb_try_interval {}", caddy_duration(HOLD_TRY_INTERVAL)),
         format!("fail_duration {}", caddy_duration(HOLD_FAIL_DURATION)),
-        "transport http {".to_owned(),
     ] {
         push_line(content, options, &line);
     }
+    if hold.crawlers {
+        let kind = match block {
+            HoldBlock::Navigation => NAVIGATION_KIND,
+            HoldBlock::Crawler => CRAWLER_KIND,
+        };
+        push_line(
+            content,
+            options,
+            &format!("header_up {HOLD_KIND_HEADER} {kind}"),
+        );
+        if let HoldBlock::Crawler = block {
+            push_line(
+                content,
+                options,
+                &format!("header_up {PEER_HEADER} {PEER_PLACEHOLDER}"),
+            );
+        }
+    }
+    push_line(content, options, "transport http {");
     push_line(
         content,
         options + 1,
@@ -317,7 +395,26 @@ pub fn render_custom(custom_routes: &CustomRoutes, hold: Option<&HoldRender>) ->
             let _ = writeln!(content, "\timport {NOT_FOUND_SNIPPET}");
         } else {
             if let Some(hold) = hold {
-                render_hold(&mut content, 1, CUSTOM_HOLD_MATCHER, None, route, hold);
+                render_hold(
+                    &mut content,
+                    1,
+                    CUSTOM_HOLD_MATCHER,
+                    None,
+                    route,
+                    hold,
+                    HoldBlock::Navigation,
+                );
+                if hold.crawlers {
+                    render_hold(
+                        &mut content,
+                        1,
+                        CUSTOM_CRAWLER_MATCHER,
+                        None,
+                        route,
+                        hold,
+                        HoldBlock::Crawler,
+                    );
+                }
             }
             render_proxy(&mut content, 1, route);
         }
@@ -498,10 +595,20 @@ mod tests {
         );
     }
 
+    /// The hold as v0.21.0 shipped it, crawlers off: the tests that pin its
+    /// files byte for byte below are unchanged since then.
     fn hold() -> HoldRender {
         HoldRender {
             socket: "/run/sakala-edge/hold.sock".into(),
             timeout: Duration::from_secs(30),
+            crawlers: false,
+        }
+    }
+
+    fn hold_with_crawlers() -> HoldRender {
+        HoldRender {
+            crawlers: true,
+            ..hold()
         }
     }
 
@@ -624,6 +731,7 @@ mod tests {
             Some(&HoldRender {
                 socket: "/srv/edge/hold.sock".into(),
                 timeout: Duration::from_secs(10),
+                crawlers: false,
             }),
         );
 
@@ -686,6 +794,199 @@ mod tests {
                  }}\n"
             )
         );
+    }
+
+    /// The handler proxy of a hold block at four tabs, with the `header_up`
+    /// lines between `fail_duration` and `transport`.
+    fn handler_proxy(header_up: &str) -> String {
+        format!(
+            "\t\t\treverse_proxy unix//run/sakala-edge/hold.sock 10.0.47.201:8180 {{\n\
+             \t\t\t\tlb_policy first\n\
+             \t\t\t\tlb_try_duration 35s\n\
+             \t\t\t\tlb_try_interval 100ms\n\
+             \t\t\t\tfail_duration 5s\n\
+             {header_up}\
+             \t\t\t\ttransport http {{\n"
+        )
+    }
+
+    #[test]
+    fn crawlers_get_a_block_after_the_navigation_block_with_the_peer_set_by_caddy() {
+        let table = policy()
+            .parse(&body(
+                json!([{ "host": "blog.sakala.app", "project_id": PROJECT_A,
+                         "upstreams": ["10.0.47.201:8180"] }]),
+                1,
+            ))
+            .expect("valid");
+
+        let rendered = render(&table, Some(&hold_with_crawlers()));
+
+        let navigation = rendered
+            .find("@sakala_hold_blog_sakala_app {\n")
+            .expect("navigation block");
+        let crawler = rendered
+            .find(
+                "@sakala_crawler_blog_sakala_app {\n\
+                 \thost blog.sakala.app\n\
+                 \tmethod GET\n\
+                 \theader_regexp User-Agent (?i)\\b(googlebot|bingbot)\\b\n\
+                 }\n\
+                 handle @sakala_crawler_blog_sakala_app {\n",
+            )
+            .expect("crawler block");
+        let route = rendered
+            .find("@sakala_edge_blog_sakala_app host blog.sakala.app\n")
+            .expect("route");
+        assert!(navigation < crawler && crawler < route, "{rendered}");
+        // The navigation block marks itself, so a client cannot pass a
+        // navigation off as a crawler; only the crawler block sends the peer.
+        assert_eq!(
+            rendered[navigation..crawler]
+                .matches(&handler_proxy(
+                    "\t\t\t\theader_up Sakala-Edge-Hold navigation\n"
+                ))
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered[crawler..route]
+                .matches(&handler_proxy(
+                    "\t\t\t\theader_up Sakala-Edge-Hold crawler\n\
+                     \t\t\t\theader_up Sakala-Edge-Peer {http.request.remote.host}\n"
+                ))
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("Sakala-Edge-Peer").count(), 1);
+        assert_eq!(rendered.matches('{').count(), rendered.matches('}').count());
+        // Apart from its matcher and header_up lines, the crawler block is
+        // the navigation block.
+        let as_navigation = rendered[crawler..route]
+            .replace("@sakala_crawler_", "@sakala_hold_")
+            .replace(
+                "\theader_regexp User-Agent (?i)\\b(googlebot|bingbot)\\b\n",
+                "\theader Sec-Fetch-Mode navigate\n",
+            )
+            .replace(
+                "\t\t\t\theader_up Sakala-Edge-Hold crawler\n\
+                 \t\t\t\theader_up Sakala-Edge-Peer {http.request.remote.host}\n",
+                "\t\t\t\theader_up Sakala-Edge-Hold navigation\n",
+            );
+        assert_eq!(as_navigation, rendered[navigation..crawler]);
+        // The route block is the one rendered without the hold.
+        let plain = render(&table, None);
+        assert!(rendered.ends_with(&plain[plain.find("@sakala_edge_").expect("route")..]));
+    }
+
+    #[test]
+    fn custom_domain_sites_get_the_crawler_block_after_the_navigation_block() {
+        let table = custom_table(json!([
+            { "host": "contoh.net", "project_id": PROJECT_A, "upstreams": ["10.0.47.201:8180"] },
+            { "host": "kosong.example.org", "project_id": PROJECT_A, "upstreams": [] },
+        ]));
+
+        let rendered = render_custom(table.custom_routes(), Some(&hold_with_crawlers()));
+
+        let navigation = rendered.find("\t@sakala_hold {\n").expect("navigation");
+        let crawler = rendered
+            .find(
+                "\t@sakala_crawler {\n\
+                 \t\tmethod GET\n\
+                 \t\theader_regexp User-Agent (?i)\\b(googlebot|bingbot)\\b\n\
+                 \t}\n\
+                 \thandle @sakala_crawler {\n",
+            )
+            .expect("crawler");
+        let proxy = rendered
+            .find("\n\treverse_proxy 10.0.47.201:8180\n}\n")
+            .expect("site proxy");
+        assert!(navigation < crawler && crawler < proxy, "{rendered}");
+        assert!(rendered[crawler..proxy].contains(
+            "\t\t\t\t\theader_up Sakala-Edge-Hold crawler\n\
+             \t\t\t\t\theader_up Sakala-Edge-Peer {http.request.remote.host}\n"
+        ));
+        assert!(
+            rendered[navigation..crawler]
+                .contains("\t\t\t\t\theader_up Sakala-Edge-Hold navigation\n")
+        );
+        // A site without a node is never held.
+        assert!(rendered.ends_with(
+            "kosong.example.org {\n\timport sakala_custom_domain_tls\n\timport sakala_not_found\n}\n"
+        ));
+    }
+
+    #[test]
+    fn with_crawlers_off_both_files_are_byte_identical_to_the_hold_before_crawlers() {
+        let mut body: serde_json::Value = serde_json::from_slice(&body(
+            json!([
+                { "host": "blog.sakala.app", "project_id": PROJECT_A,
+                  "upstreams": ["10.0.47.201:8180"] },
+                { "host": "shop.sakala.app", "project_id": PROJECT_B,
+                  "upstreams": ["10.0.47.202:8180", "[fd00::1]:8180"] },
+            ]),
+            0,
+        ))
+        .expect("json");
+        body["custom_routes"] = json!([
+            { "host": "contoh.net", "project_id": PROJECT_A, "upstreams": ["10.0.47.201:8180"] },
+        ]);
+        let table = policy()
+            .parse(&serde_json::to_vec(&body).expect("json"))
+            .expect("valid");
+
+        let routes = render(&table, Some(&hold()));
+        let custom = render_custom(table.custom_routes(), Some(&hold()));
+
+        // Nothing of the crawler block, nor the kind header of the
+        // navigation block, is in either file.
+        for file in [&routes, &custom] {
+            for absent in [
+                "crawler",
+                "Sakala-Edge-",
+                "header_up",
+                "header_regexp",
+                "User-Agent",
+            ] {
+                assert!(!file.contains(absent), "{absent} in\n{file}");
+            }
+        }
+        // And the files are the crawler files minus exactly those lines.
+        let without_crawlers = |file: String| {
+            // Drops each block opened by a crawler line, by counting braces,
+            // and every header_up line.
+            let mut kept = Vec::new();
+            let mut depth = 0_usize;
+            for line in file.split_inclusive('\n') {
+                let trimmed = line.trim_start_matches('\t');
+                if depth == 0 && trimmed.contains("@sakala_crawler") {
+                    depth = line.matches('{').count();
+                } else if depth > 0 {
+                    depth = depth + line.matches('{').count() - line.matches('}').count();
+                } else if !trimmed.starts_with("header_up ") {
+                    kept.push(line);
+                }
+            }
+            kept.concat()
+        };
+        assert_eq!(
+            without_crawlers(render(&table, Some(&hold_with_crawlers()))),
+            routes
+        );
+        assert_eq!(
+            without_crawlers(render_custom(
+                table.custom_routes(),
+                Some(&hold_with_crawlers())
+            )),
+            custom
+        );
+    }
+
+    #[test]
+    fn the_crawler_pattern_names_every_crawler() {
+        assert_eq!(crawler_pattern(), "(?i)\\b(googlebot|bingbot)\\b");
     }
 
     #[test]

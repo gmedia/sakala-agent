@@ -199,6 +199,7 @@ async fn with_the_hold_the_routes_hold_navigations_and_the_served_hosts_are_publ
         HoldRender {
             socket: "/run/sakala-edge/hold.sock".into(),
             timeout: Duration::from_secs(30),
+            crawlers: false,
         },
         index,
     );
@@ -243,6 +244,7 @@ async fn a_refused_table_publishes_nothing_to_the_hold_handler() {
         HoldRender {
             socket: "/run/sakala-edge/hold.sock".into(),
             timeout: Duration::from_secs(30),
+            crawlers: false,
         },
         index,
     );
