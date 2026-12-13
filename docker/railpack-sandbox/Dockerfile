@@ -9,7 +9,7 @@
 # in step with SAKALA_RAILPACK_FRONTEND, and the mise version in step with
 # core/mise/version.txt of that Railpack release. Both checksums come from the
 # upstream release (checksums.txt and SHASUMS256.txt). x86_64 only.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 ARG RAILPACK_VERSION=v0.23.0
 ARG RAILPACK_SHA256=e8bffc181c13e68c1c78ec618f1418e60b1602ec548f3ec1054996394ce0f06a
