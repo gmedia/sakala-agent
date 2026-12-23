@@ -161,6 +161,9 @@ printf 'app %s, router %s, runsc %s, bridge-nf-call-iptables %s\n' "$app_address
     "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo absent)"
 
 step "one of each kind of traffic, as raw events"
+# The agent names an owner only for connections 10 seconds after its network was
+# created.
+sleep 12
 # shellcheck disable=SC2024 # the file is this user's
 sudo timeout 15 conntrack -E -e NEW >"$work/events" 2>/dev/null &
 raw=$!

@@ -40,7 +40,7 @@ Docker memberikan alamat container yang berhenti kepada container berikutnya. Ri
 - **Project** disebut hanya bila network project itu dibuat paling sedikit 10 detik sebelum koneksi pertama. Satu network hanya milik satu project dan tetap ada selama project tidur, jadi semua alamat di dalamnya pasti milik project itu, container mana pun yang memegangnya.
 - **Deployment, replika, dan proses** disebut hanya bila container yang memegang alamat itu juga sudah berjalan paling sedikit 10 detik sebelum koneksi pertama. Bila tidak, item hanya menyebut project, dengan `deployment_id` dan `replica` bernilai `null`. Hal yang sama berlaku untuk container job, release, dan container yang sudah hilang.
 - **Angka 10 menit** dikirim `null` bila network project lebih muda dari koneksi pertama di jendela itu, karena sebagian angkanya bisa milik pemakai alamat sebelumnya.
-- Sepuluh detik itu memberi waktu untuk event yang masih antre di buffer, karena waktunya dicatat saat dibaca. Akibatnya, menit pertama project yang network-nya baru dibuat bisa tidak bernama.
+- Sepuluh detik itu memberi waktu untuk event yang masih antre di buffer, karena waktunya dicatat saat dibaca. Akibatnya, project yang network-nya baru dibuat bisa tidak bernama di menit pertamanya, dan angka 10 menitnya bisa `null` selama 10 menit pertama. Hitungan per menitnya tetap terkirim sejak menit kedua.
 - Network project berlabel agent lain, misalnya setelah `SAKALA_AGENT_ID` diganti, juga dianggap tidak pasti.
 - Yang tidak pasti masuk `node.unattributed_new_conns` dan tidak pernah dibebankan ke project.
 - Router dan container platform lain tidak dilaporkan.
