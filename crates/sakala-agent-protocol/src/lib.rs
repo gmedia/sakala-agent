@@ -11,6 +11,7 @@ pub mod commands;
 pub mod custom_domains;
 pub mod databases;
 pub mod deployments;
+pub mod egress;
 pub mod events;
 pub mod heartbeat;
 pub mod inspections;
@@ -52,6 +53,11 @@ pub use deployments::{
     IMAGE_REUSED_EVENT, IMAGE_ROLLBACK_CAPABILITY, ImageReuseFallbackReason, LogBounds,
     RUNTIME_LOG_WINDOW_CAPABILITY, RequestedImageReuse, RequestedReplicas, RuntimeResourceLimits,
     RuntimeTimeoutLimits,
+};
+pub use egress::{
+    EGRESS_SUMMARY_VERSION, EGRESS_WATCH_CAPABILITY, EgressCounts, EgressCoverage, EgressPort,
+    EgressProtocol, EgressSource, EgressSourceWindow, EgressSummary, MAX_TOP_DESTINATION_PORTS,
+    MAX_WORKLOAD_EGRESS_ITEMS, NodeEgress, WorkloadEgress, WorkloadEgressReport,
 };
 pub use events::{DeploymentEvent, DeploymentEventLevel};
 pub use heartbeat::{

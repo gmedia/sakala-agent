@@ -264,6 +264,9 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
                 )
             }),
             probes: probe_rounds,
+            egress: config
+                .egress_summary_file
+                .map(heartbeat::egress::EgressHeartbeat::new),
             database: database.as_ref().map(|(admin, endpoint)| {
                 heartbeat::databases::DatabaseHeartbeat::new(Arc::clone(admin), endpoint.clone())
             }),

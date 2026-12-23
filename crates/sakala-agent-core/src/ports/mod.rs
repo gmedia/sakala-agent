@@ -14,12 +14,12 @@ pub use repository::{
 pub use valkey::{VALKEY_USAGE_BUSY, ValkeyAdmin};
 
 pub use runtime::{
-    CleanupRuntimeRequest, CommandOutput, DeployProjectRequest, InspectProjectRequest,
-    JOB_END_BUDGET, JOB_START_BUDGET, NodeTelemetry, ReconcileWorkloadRequest, RunJobRequest,
-    RuntimeCapacity, RuntimeCompatibilityIssue, RuntimeExecutionError, RuntimeExecutor,
-    RuntimeHealthSnapshot, RuntimeImageCleanup, RuntimeNetworkReconciliation, RuntimeOrphan,
-    RuntimePreflightCheck, RuntimePreflightReport, RuntimeReconciliationReport,
-    RuntimeReplicaRestoration, RuntimeReporter, RuntimeReporterFactory, RuntimeStaleImage,
-    RuntimeStaleRoute, RuntimeWorkload, UpdateProjectDomainsRequest, WorkloadLifecycleRequest,
-    process_reporter,
+    AddressHolder, AddressOwner, CleanupRuntimeRequest, CommandOutput, DeployProjectRequest,
+    InspectProjectRequest, JOB_END_BUDGET, JOB_START_BUDGET, NodeTelemetry,
+    ReconcileWorkloadRequest, RunJobRequest, RuntimeCapacity, RuntimeCompatibilityIssue,
+    RuntimeExecutionError, RuntimeExecutor, RuntimeHealthSnapshot, RuntimeImageCleanup,
+    RuntimeNetwork, RuntimeNetworkReconciliation, RuntimeOrphan, RuntimePreflightCheck,
+    RuntimePreflightReport, RuntimeReconciliationReport, RuntimeReplicaRestoration,
+    RuntimeReporter, RuntimeReporterFactory, RuntimeStaleImage, RuntimeStaleRoute, RuntimeWorkload,
+    UpdateProjectDomainsRequest, WorkloadAddress, WorkloadLifecycleRequest, process_reporter,
 };

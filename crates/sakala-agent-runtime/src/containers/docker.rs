@@ -8,8 +8,8 @@ use std::{
 
 use async_trait::async_trait;
 use sakala_agent_core::ports::{
-    RuntimeCapacity, RuntimeHealthSnapshot, RuntimeNetworkReconciliation, RuntimeOrphan,
-    RuntimeReconciliationReport, RuntimeStaleImage, RuntimeWorkload,
+    RuntimeCapacity, RuntimeHealthSnapshot, RuntimeNetwork, RuntimeNetworkReconciliation,
+    RuntimeOrphan, RuntimeReconciliationReport, RuntimeStaleImage, RuntimeWorkload,
 };
 use sakala_agent_protocol::{
     AppliedRuntimeResources, CrashedWorkloadDetail, LogBounds, RuntimeResourceLimits,
@@ -31,7 +31,7 @@ use crate::{
         ClaimProject, ContainerEngine, ContainerLogLimits, FailureOutput, FilesImages,
         ImageCleanup, ImageRetention, IsActiveOneOff, ListedReplica, ManagedWorkload,
         OneOffContainerRequest, OneOffExit, OneOffRole, ProbeTarget, ResourceSafetyConfig,
-        RoutedWorkload, RunContainerRequest, ServedImages, UnfollowedWorkload,
+        RoutedWorkload, RunContainerRequest, ServedImages, UnfollowedWorkload, addresses,
         images::{
             ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
             InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
@@ -68,8 +68,8 @@ const LOG_MAX_TOTAL_LABEL: &str = "dev.sakala.log-max-total-bytes";
 /// the daily guard. A container of an earlier Agent lacks it and keeps the
 /// lifetime budget until it is redeployed.
 const LOG_RUNTIME_PER_DAY_LABEL: &str = "dev.sakala.log-runtime-max-bytes-per-day";
-const PROJECT_ID_LABEL: &str = "dev.sakala.project-id";
-const DEPLOYMENT_ID_LABEL: &str = "dev.sakala.deployment-id";
+pub(crate) const PROJECT_ID_LABEL: &str = "dev.sakala.project-id";
+pub(crate) const DEPLOYMENT_ID_LABEL: &str = "dev.sakala.deployment-id";
 /// Marks a one-off container, `dev.sakala.role=<role>` with the role of
 /// [`OneOffRole::as_str`]: `release` or `job`. The Agent never sets
 /// `MANAGED_LABEL` on it, but Docker copies the image's labels to the
@@ -991,6 +991,10 @@ impl ContainerEngine for DockerContainerEngine {
             &parse_inspected_states(&output.stdout),
             sampled_at,
         )
+    }
+
+    async fn bridge_networks(&self) -> Result<Vec<RuntimeNetwork>, RuntimeError> {
+        addresses::networks(self.runner.as_ref(), &self.agent_id).await
     }
 
     async fn replica_listing(&self) -> Result<Vec<ListedReplica>, RuntimeError> {

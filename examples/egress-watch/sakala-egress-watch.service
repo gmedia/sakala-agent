@@ -1,0 +1,61 @@
+# Example unit for the outbound connection watcher of a runtime node. The
+# deployment repository installs and adapts it; see docs/EGRESS_WATCH.md.
+#
+# Install as /etc/systemd/system/sakala-egress-watch.service, with the binary at
+# /opt/sakala/bin/sakala-egress-watch and Ubuntu's `conntrack` package.
+[Unit]
+Description=Sakala outbound connection watcher
+Documentation=https://github.com/gmedia/sakala-agent/blob/main/docs/EGRESS_WATCH.md
+# Deliberately no dependency on docker.service: the watcher reads the kernel,
+# and must keep counting while Docker restarts.
+After=network.target
+
+[Service]
+Type=simple
+# Not root. Subscribing to connection events needs CAP_NET_ADMIN in the node's
+# own network namespace, and nothing else does.
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+ExecStart=/opt/sakala/bin/sakala-egress-watch
+Restart=always
+RestartSec=5s
+
+# /run/sakala-egress-watch, where the agent reads summary.json as its own user.
+RuntimeDirectory=sakala-egress-watch
+RuntimeDirectoryMode=0755
+UMask=0022
+
+# The watcher needs at most about 200 MB, and only when every container it
+# follows scans at once.
+MemoryMax=320M
+TasksMax=16
+LimitNOFILE=256
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Netlink only: no internet socket and no Docker socket.
+RestrictAddressFamilies=AF_NETLINK
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

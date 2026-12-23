@@ -10,7 +10,7 @@
 set -eu
 
 # Keep in step with `files:` of the publish step in .github/workflows/release.yml.
-binaries="sakala-agent sakala-edge"
+binaries="sakala-agent sakala-edge sakala-egress-watch"
 asset_suffix="-linux-x86_64"
 
 if [ "$#" -ne 2 ]; then

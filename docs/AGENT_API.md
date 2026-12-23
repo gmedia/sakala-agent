@@ -1751,6 +1751,169 @@ Cara Agent mengisi list ini:
 Keadaan per project (berapa kali gagal berturut-turut, insiden, email) sepenuhnya milik
 API; Agent tidak menyimpan riwayat probe.
 
+### Koneksi keluar
+
+Node dengan capability `egress-watch` melaporkan project yang membuka banyak koneksi
+keluar baru sebagai `workloads.egress`. Hitungannya berasal dari
+[`sakala-egress-watch`](EGRESS_WATCH.md) di node. Capability ini hanya diiklankan
+driver `docker`, dan hanya bila `SAKALA_EGRESS_SUMMARY_FILE` diisi (default kosong,
+mati). Field-nya opsional, aditif pada revision 4, dan contoh heartbeat lengkapnya ada
+di `examples/heartbeat/workload-egress.json`:
+
+```json
+{
+  "workloads": {
+    "egress": {
+      "last_minute": {
+        "started_at": "2026-12-25T09:14:00Z",
+        "ended_at": "2026-12-25T09:15:00Z",
+        "observed_seconds": 60,
+        "lost_events": 0
+      },
+      "last_10_minutes": {
+        "started_at": "2026-12-25T09:05:00Z",
+        "ended_at": "2026-12-25T09:15:00Z",
+        "observed_seconds": 600,
+        "lost_events": 12
+      },
+      "node": {
+        "new_conns": 6930,
+        "unattributed_new_conns": 4,
+        "untracked_new_conns": 0,
+        "refused_new_conns": 0,
+        "conntrack_entries": 7120,
+        "conntrack_max": 65536
+      },
+      "items": [
+        {
+          "project_id": "ff66ed4a-6303-4be6-8ef4-63c28b112680",
+          "deployment_id": "4f1f21ef-730d-42d5-a46d-d965353cb993",
+          "replica": 0,
+          "last_minute": {
+            "new_conns": 6120,
+            "distinct_dst_ips": 1,
+            "distinct_dst_pairs": 2048,
+            "distinct_dst_ports": 2048,
+            "distinct_capped": true,
+            "top_dst_ports": [
+              {
+                "protocol": "tcp",
+                "port": 22,
+                "new_conns": 6
+              },
+              {
+                "protocol": "tcp",
+                "port": 80,
+                "new_conns": 6
+              },
+              {
+                "protocol": "tcp",
+                "port": 443,
+                "new_conns": 6
+              },
+              {
+                "protocol": "tcp",
+                "port": 3306,
+                "new_conns": 6
+              },
+              {
+                "protocol": "tcp",
+                "port": 5432,
+                "new_conns": 6
+              }
+            ]
+          },
+          "last_10_minutes": {
+            "new_conns": 9840,
+            "distinct_dst_ips": 3,
+            "distinct_dst_pairs": 3711,
+            "distinct_dst_ports": 3400,
+            "distinct_capped": true,
+            "top_dst_ports": [
+              {
+                "protocol": "tcp",
+                "port": 443,
+                "new_conns": 96
+              },
+              {
+                "protocol": "udp",
+                "port": 53,
+                "new_conns": 40
+              },
+              {
+                "protocol": "tcp",
+                "port": 22,
+                "new_conns": 9
+              },
+              {
+                "protocol": "tcp",
+                "port": 80,
+                "new_conns": 9
+              },
+              {
+                "protocol": "tcp",
+                "port": 3306,
+                "new_conns": 9
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "detail_counts": {
+    "egress": 1
+  }
+}
+```
+
+Tidak ada alamat IP di laporan ini, baik alamat tujuan maupun alamat container.
+
+| Field | Tipe | Arti |
+| --- | --- | --- |
+| `last_minute`, `last_10_minutes` | object, wajib | Cakupan kedua jendela untuk seluruh node. |
+| `….started_at`, `….ended_at` | RFC 3339 UTC, wajib | Batas jendela. `last_minute.ended_at` mengenali satu laporan: nilainya berbeda di setiap laporan, jadi aman dipakai sebagai kunci supaya kiriman ulang tidak dihitung dua kali. |
+| `….observed_seconds` | integer ≥ 0, wajib | Berapa detik jendela itu benar-benar dipantau. Di bawah 60 atau 600 berarti ada celah, atau service baru menyala; angkanya batas bawah. |
+| `….lost_events` | integer ≥ 0 atau `null`, wajib | Event yang hilang sebelum dihitung. Tidak diketahui milik siapa. `null` berarti jumlahnya tidak bisa dibaca. |
+| `node.new_conns` | integer ≥ 0, wajib | Koneksi keluar baru semua workload di menit terakhir, termasuk project di bawah ambang lapor dan dua field berikutnya. |
+| `node.unattributed_new_conns` | integer ≥ 0, wajib | Bagian yang pemiliknya tidak pasti, misalnya karena alamatnya baru berganti pemakai. |
+| `node.untracked_new_conns` | integer ≥ 0, wajib | Bagian dari alamat di atas batas 256 alamat per node. |
+| `node.refused_new_conns` | integer ≥ 0 atau `null`, wajib | Paket yang ditolak kernel di menit terakhir, terutama karena tabel conntrack penuh. Tidak termasuk di `new_conns`. |
+| `node.conntrack_entries`, `node.conntrack_max` | integer ≥ 0 atau `null`, wajib | Isi dan batas tabel conntrack saat ringkasan ditulis. |
+| `items` | list, wajib | Alamat container yang mencapai ambang lapor, pasangan tujuan terbanyak dulu. Bisa kosong. |
+| `items[].project_id` | UUID, wajib | Project pemilik network. |
+| `items[].deployment_id`, `items[].replica` | UUID dan integer ≥ 0, atau keduanya `null`, wajib | Container yang membuka koneksi. `null` bila yang pasti hanya project-nya: container job atau release, atau alamatnya berganti pemakai di menit itu. |
+| `items[].process` | string, opsional | Nama proses worker. Tidak dikirim untuk container web dan bila container tidak diketahui. |
+| `items[].last_minute` | object, wajib | Hitungan menit terakhir. |
+| `items[].last_10_minutes` | object atau `null`, wajib | Hitungan 10 menit terakhir. `null` bila sebagian angkanya bisa milik project lain; itu bukan 0. |
+
+Isi setiap hitungan:
+
+| Field | Tipe | Arti |
+| --- | --- | --- |
+| `new_conns` | integer ≥ 0 | Koneksi baru, berhasil maupun tidak. Koneksi yang ditolak filter egress **tidak** terhitung, misalnya ke rentang privat dan TCP 25. |
+| `distinct_dst_ips` | integer ≥ 0 | Alamat tujuan yang berbeda. |
+| `distinct_dst_pairs` | integer ≥ 0 | Pasangan alamat dan port yang berbeda. Angka tinggi dengan sedikit alamat berarti pemindaian port; dengan banyak alamat berarti pemindaian host. |
+| `distinct_dst_ports` | integer ≥ 0 | Pasangan protokol dan port yang berbeda. |
+| `distinct_capped` | boolean | `true` bila catatan penuh, sehingga ketiga angka berbeda di atas adalah batas bawah dan `top_dst_ports` bisa melewatkan port yang baru dipakai setelahnya. `new_conns` tetap tepat. |
+| `top_dst_ports` | list, 0–5 item | Port dengan koneksi terbanyak: `{ protocol: "tcp" \| "udp" \| "other", port: 0–65535, new_conns }`. `other` adalah protokol lain yang punya port, misalnya SCTP. Lalu lintas tanpa port, misalnya ICMP, tidak masuk list ini maupun `distinct_dst_ports`, tetapi terhitung di `new_conns`, alamat, dan pasangan. |
+
+Cara Agent mengisinya:
+
+- **Satu item per alamat container.** Satu project bisa muncul beberapa kali, misalnya
+  untuk dua replika. Jumlahkan per project sebelum membandingkannya dengan ambang.
+- **Ambang lapor:** paling sedikit 60 koneksi baru atau 20 alamat tujuan berbeda di
+  menit terakhir. Ini hanya membatasi ukuran heartbeat, bukan penilaian
+  penyalahgunaan; penilaian milik API.
+- **Dikirim sekali, di heartbeat pertama setelah ringkasan baru**, kira-kira semenit
+  sekali. Heartbeat di antaranya tidak membawa `egress` maupun `detail_counts.egress`.
+- **Tidak hadir berarti tidak diketahui, bukan nol.** Bila ringkasan tidak ada, lebih
+  tua dari 150 detik, atau rusak, heartbeat terkirim tanpa `egress` dan status node
+  tidak berubah.
+- **Dibatasi 50 item**; `detail_counts.egress` menyimpan jumlah asli.
+- **API yang menerima harus mengabaikan item yang tidak valid**, bukan menolak
+  heartbeat-nya.
+
 ### Lokasi dan kapasitas node
 
 Tiga field membantu API menempatkan project berdasarkan region dan kapasitas, serta
@@ -1796,8 +1959,8 @@ eksplisit; status workload terkini berada pada bagian `workloads` heartbeat dan
 hasil command reconciliation eksplisit.
 
 Collection detail yang berpotensi membesar (`unhealthy_details`,
-`crashed_details`, `recovered_workloads`, `sleeping_workloads`, `orphans`, `stale_routes`, `stale_images`, dan
-`compatibility_issues`) dibatasi maksimal 50 item per heartbeat. `traffic` dan
+`crashed_details`, `recovered_workloads`, `sleeping_workloads`, `orphans`, `stale_routes`, `stale_images`,
+`compatibility_issues`, dan `egress.items`) dibatasi maksimal 50 item per heartbeat. `traffic` dan
 `replicas` memakai batas `SAKALA_MAX_ACTIVE_CONTAINERS`, dan `metrics` memakai batas
 `SAKALA_MAX_ACTIVE_CONTAINERS` × `SAKALA_MAX_REPLICAS_PER_PROJECT`, seperti dijelaskan
 di atas. Agent

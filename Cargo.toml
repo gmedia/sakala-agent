@@ -2,6 +2,7 @@
 members = [
     "apps/sakala-agent",
     "apps/sakala-edge",
+    "apps/sakala-egress-watch",
     "crates/sakala-agent-core",
     "crates/sakala-agent-protocol",
     "crates/sakala-agent-runtime",

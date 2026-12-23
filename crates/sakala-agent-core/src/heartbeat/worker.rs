@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::{
     databases::DatabaseHeartbeat,
+    egress::{EgressHeartbeat, insert_egress},
     metrics::{WorkloadMetricsSampler, insert_metrics},
     object_storage::ObjectStorageHeartbeat,
     valkey::ValkeyHeartbeat,
@@ -60,6 +61,9 @@ pub struct HeartbeatRuntimeContext {
     /// `workloads.probes`. `None` while `SAKALA_WORKLOAD_PROBE_INTERVAL_SECONDS`
     /// is 0, whose heartbeats never carry the list.
     pub probes: Option<Arc<ProbeRounds>>,
+    /// Reads the summary of `sakala-egress-watch` for `workloads.egress`.
+    /// `None` without `SAKALA_EGRESS_SUMMARY_FILE`.
+    pub egress: Option<EgressHeartbeat>,
     /// `metadata.database` and `metadata.databases` on a database host, `None`
     /// on a node without `SAKALA_DATABASE_DRIVER`.
     pub database: Option<DatabaseHeartbeat>,
@@ -118,9 +122,16 @@ async fn payload(config: &AgentConfig, context: &HeartbeatRuntimeContext) -> Hea
             None => None,
         }
     };
-    let (workloads, metrics) = tokio::join!(
+    let read_egress = async {
+        match &context.egress {
+            Some(egress) => egress.report_if_new(context.runtime.as_ref()).await,
+            None => None,
+        }
+    };
+    let (workloads, metrics, egress) = tokio::join!(
         workload_statistics(context.runtime.as_ref()),
         sample_metrics,
+        read_egress,
     );
     let traffic = tokio::time::timeout(probe_timeout(), context.runtime.workload_traffic())
         .await
@@ -237,6 +248,7 @@ async fn payload(config: &AgentConfig, context: &HeartbeatRuntimeContext) -> Hea
     if let Some(rounds) = &context.probes {
         insert_probes(&mut metadata, rounds.take_fresh().as_deref());
     }
+    insert_egress(&mut metadata, egress.as_ref());
     insert_maximum_active_workloads(&mut metadata, workloads.maximum_active_workloads);
     insert_placement(&mut metadata, &config.placement);
     let database_available = match &context.database {
@@ -690,6 +702,7 @@ mod tests {
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
             probes: None,
+            egress: None,
             database: None,
             object_storage: None,
             valkey: None,
@@ -719,6 +732,7 @@ mod tests {
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
             probes: None,
+            egress: None,
             database: None,
             object_storage: None,
             valkey: None,
@@ -772,6 +786,7 @@ mod tests {
         let rounds = Arc::new(ProbeRounds::default());
         let context = HeartbeatRuntimeContext {
             probes: Some(Arc::clone(&rounds)),
+            egress: None,
             ..heartbeat_context(
                 Arc::new(EmptyRuntime),
                 RuntimeReconciliationReport::default(),
@@ -804,6 +819,7 @@ mod tests {
         let rounds = Arc::new(ProbeRounds::default());
         let context = HeartbeatRuntimeContext {
             probes: Some(Arc::clone(&rounds)),
+            egress: None,
             ..heartbeat_context(
                 Arc::new(EmptyRuntime),
                 RuntimeReconciliationReport::default(),
@@ -2071,6 +2087,7 @@ mod tests {
             max_traffic_items: 20,
             metrics: Some(WorkloadMetricsSampler::new(Duration::from_secs(60), 20)),
             probes: None,
+            egress: None,
             database: None,
             object_storage: None,
             valkey: None,

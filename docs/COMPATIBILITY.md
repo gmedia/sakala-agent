@@ -612,6 +612,29 @@ served as files, so each runs as a container again, then check that no file in
 Agent still reads `(files)` routes, refuses to sleep them, and keeps their images, but
 it no longer removes their folders when the project moves back to a container or stops.
 
+## Revision 4 additions for outbound connections
+
+Still revision 4. The heartbeat field is new and only sent by a node that advertises
+`egress-watch`, which a node does only while `SAKALA_EGRESS_SUMMARY_FILE` is set
+(default unset).
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `egress-watch` | Advertised by the `docker` runtime only while `SAKALA_EGRESS_SUMMARY_FILE` is set. | It says the Agent looks for the report, not that `sakala-egress-watch` runs: without a fresh summary the field is left out. Not advertised by `noop`. |
+| `metadata.workloads.egress` and `metadata.detail_counts.egress` | Sent only in the first heartbeat after a new summary, about once a minute, bound 50 items. | Counts per container address above the report floor, plus node totals. `deployment_id`, `replica`, and `last_10_minutes` are `null` when the owner is not certain. No IP address is sent. Example in `examples/heartbeat/workload-egress.json`. See [Koneksi keluar](AGENT_API.md#koneksi-keluar). |
+
+An API that does not know the field accepts the heartbeat, but keeps the last report in
+the stored node metadata. Deploy the API that handles `workloads.egress` before setting
+`SAKALA_EGRESS_SUMMARY_FILE`.
+
+New binary: `sakala-egress-watch`, an optional host service, see
+[Pemantau koneksi keluar](EGRESS_WATCH.md). It and the Agent share the summary's
+`version`; an Agent that does not know the version leaves the field out, so upgrade both
+from the same release.
+
+Rolling the Agent back: an older Agent ignores the variable and the file. The watcher can
+keep running or be disabled.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.

@@ -4,6 +4,11 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Added
+
+- Binary baru `sakala-egress-watch`, service opsional di runtime node yang menghitung koneksi keluar baru per container untuk 1 dan 10 menit terakhir dari event conntrack, tanpa menulis alamat tujuannya. Berjalan tanpa root dengan satu capability (`CAP_NET_ADMIN`); contoh unit ada di `examples/egress-watch/`, dan binary-nya ikut di GitHub Release. Butuh paket `conntrack` dan Docker rootful. Lihat [Pemantau koneksi keluar](docs/EGRESS_WATCH.md).
+- Heartbeat bisa memuat `metadata.workloads.egress`, yaitu project yang membuka paling sedikit 60 koneksi baru atau menghubungi 20 alamat berbeda dalam semenit, dengan total node. Mati sampai `SAKALA_EGRESS_SUMMARY_FILE` diisi; capability `egress-watch` diiklankan hanya saat itu. Pemilik yang tidak pasti dikirim sebagai `null`, dan ringkasan yang hilang atau rusak tidak menggagalkan heartbeat. Revisi protokol tetap 4. Lihat [Agent API](docs/AGENT_API.md#koneksi-keluar) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-outbound-connections).
+
 ## [0.24.0] - 2026-12-23
 
 ### Added

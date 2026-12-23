@@ -31,7 +31,7 @@ jobs:
           test "$tag_version" = "$package_version"
 
       - name: Build release binaries
-        run: cargo build --release --locked -p sakala-agent -p sakala-edge
+        run: cargo build --release --locked -p sakala-agent -p sakala-edge -p sakala-egress-watch
 
       # SHA256SUMS names each asset without a folder, and is checked the way a
       # user checks the downloaded assets with `sha256sum -c SHA256SUMS`.
@@ -46,4 +46,5 @@ jobs:
           files: |
             dist/sakala-agent-linux-x86_64
             dist/sakala-edge-linux-x86_64
+            dist/sakala-egress-watch-linux-x86_64
             dist/SHA256SUMS

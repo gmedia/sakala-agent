@@ -1,13 +1,14 @@
 use sakala_agent_protocol::{
     AgentCommand, BucketName, CommandPoll, CommandType, CrashedWorkloadDetail, DatabaseEndpoint,
-    DatabaseExtension, DeployProjectResult, FinalizationDeferredReason, HeartbeatPayload,
-    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
-    ManagedBucketUsage, ManagedDatabaseSize, ManagedName, ManagedValkeyUsage, NodePlacement,
-    ObjectStorageMetadata, RUNTIME_LOG_WINDOW_CAPABILITY, RequestedImageReuse, RequestedProcesses,
-    RequestedReplicas, SCHEDULED_JOBS_CAPABILITY, SleepingPage, VALKEY_NAME_PREFIX,
-    ValkeyHostMetadata, ValkeyMode, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
-    WorkloadMetrics, WorkloadProbe, WorkloadProbeFailure, WorkloadProbeOutcome, WorkloadReplicas,
-    WorkloadTraffic, valkey_resource_name,
+    DatabaseExtension, DeployProjectResult, EGRESS_WATCH_CAPABILITY, FinalizationDeferredReason,
+    HeartbeatPayload, MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY,
+    MANAGED_VALKEY_CAPABILITY, MAX_TOP_DESTINATION_PORTS, ManagedBucketUsage, ManagedDatabaseSize,
+    ManagedName, ManagedValkeyUsage, NodePlacement, ObjectStorageMetadata,
+    RUNTIME_LOG_WINDOW_CAPABILITY, RequestedImageReuse, RequestedProcesses, RequestedReplicas,
+    SCHEDULED_JOBS_CAPABILITY, SleepingPage, VALKEY_NAME_PREFIX, ValkeyHostMetadata, ValkeyMode,
+    WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY, WorkloadEgressReport, WorkloadMetrics,
+    WorkloadProbe, WorkloadProbeFailure, WorkloadProbeOutcome, WorkloadReplicas, WorkloadTraffic,
+    valkey_resource_name,
 };
 
 #[test]
@@ -520,6 +521,41 @@ fn a_probe_that_breaks_the_contract_is_caught() {
         serde_json::from_value::<WorkloadProbeFailure>(serde_json::json!("http5xx")).is_err(),
         "the wire name is http_5xx"
     );
+}
+
+/// The report writes back exactly as read, so the example shows every key, and
+/// its `null`s mean what `docs/AGENT_API.md` says.
+#[test]
+fn workload_egress_fixture_round_trips_the_heartbeat_contract() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/heartbeat/workload-egress.json"))
+            .expect("fixture is JSON");
+    let heartbeat: HeartbeatPayload =
+        serde_json::from_value(fixture.clone()).expect("heartbeat fixture must deserialize");
+    let egress = heartbeat.metadata["workloads"]["egress"].clone();
+    let report: WorkloadEgressReport =
+        serde_json::from_value(egress.clone()).expect("egress must match the DTO");
+
+    assert_eq!(serde_json::to_value(&report).expect("serialize"), egress);
+    assert_eq!(
+        serde_json::to_value(&heartbeat).expect("serialize"),
+        fixture
+    );
+    assert_eq!(
+        heartbeat.metadata["detail_counts"]["egress"].as_u64(),
+        Some(report.items.len() as u64)
+    );
+    assert!(
+        heartbeat
+            .node
+            .capabilities
+            .contains(&EGRESS_WATCH_CAPABILITY.to_owned())
+    );
+    for item in &report.items {
+        assert_eq!(item.deployment_id.is_none(), item.replica.is_none());
+        assert!(item.last_minute.top_dst_ports.len() <= MAX_TOP_DESTINATION_PORTS);
+        assert!(item.last_minute.distinct_dst_pairs <= item.last_minute.new_conns);
+    }
 }
 
 #[test]

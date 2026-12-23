@@ -1,6 +1,7 @@
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use ipnet::Ipv4Net;
 use sakala_agent_protocol::{
     CrashedWorkloadDetail, DeployProjectPayload, DeploymentEvent, DeploymentLog,
     DesiredWorkloadState, InspectProjectPayload, LogBounds, ReconcileWorkloadAction,
@@ -9,11 +10,54 @@ use sakala_agent_protocol::{
 };
 use serde_json::Value;
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::RepositoryCredential;
 use crate::logs::redactor::ValueRedactor;
+
+/// One bridge network of the node. A project's network that this agent does not
+/// manage is not listed, so its addresses have no known owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeNetwork {
+    /// `None` for a network that is not a project's, such as the router's.
+    pub project_id: Option<Uuid>,
+    /// Docker hands the addresses of a removed network to the next one, so
+    /// nothing before this moment belongs to it.
+    pub created_at: OffsetDateTime,
+    pub subnets: Vec<Ipv4Net>,
+    /// Who holds which address now. Only listed for a project's network.
+    pub holders: Vec<AddressHolder>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddressHolder {
+    pub address: Ipv4Addr,
+    pub owner: AddressOwner,
+}
+
+/// Who an address on a project's network belongs to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AddressOwner {
+    /// A web replica or a worker of the project.
+    Workload(WorkloadAddress),
+    /// Another container of the project, such as a release command or a job.
+    Project,
+    /// The router, or another container that is not the project's.
+    Platform,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkloadAddress {
+    pub deployment_id: Uuid,
+    pub replica: u32,
+    /// The worker process, `None` for a web replica.
+    pub process: Option<String>,
+    /// A container that stops gives its address back, so nothing before this
+    /// moment is certain to be this container's.
+    pub started_at: OffsetDateTime,
+}
 
 #[derive(Clone, Debug)]
 pub struct InspectProjectRequest {
@@ -534,6 +578,13 @@ pub trait RuntimeExecutor: Send + Sync {
     /// list out; it never sends part of a sample. A runtime that runs no
     /// containers has nothing to sample.
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeExecutionError> {
+        Ok(Vec::new())
+    }
+
+    /// Every bridge network of the node with who holds its addresses now, to
+    /// find the project behind an address. A runtime that runs no containers
+    /// has none.
+    async fn bridge_networks(&self) -> Result<Vec<RuntimeNetwork>, RuntimeExecutionError> {
         Ok(Vec::new())
     }
 
