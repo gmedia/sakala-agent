@@ -4,6 +4,8 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-23
+
 ### Added
 
 - Log setiap container yang dibuat Agent kini dibatasi ukurannya di node: `SAKALA_CONTAINER_LOG_MAX_SIZE_MB` (default 20, dari 10 sampai 1000) dan `SAKALA_CONTAINER_LOG_MAX_FILES` (default 2, dari 2 sampai 10), jadi paling banyak 40 MB per container. Nilai di luar rentang membuat Agent berhenti saat start. Batas ini ukuran, bukan umur: baris lama bertahan sampai container diganti atau dihapus. Container yang sudah ada tetap tanpa batas sampai deploy berikutnya; tidak ada container yang di-restart. Lihat [Log container di node](docs/DOCKER_RUNTIME.md#log-container-di-node).
@@ -478,7 +480,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/gmedia/sakala-agent/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gmedia/sakala-agent/compare/v0.20.0...v0.21.0
