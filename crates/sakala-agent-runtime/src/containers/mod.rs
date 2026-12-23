@@ -14,10 +14,11 @@ use uuid::Uuid;
 
 use crate::{RuntimeError, RuntimeReporter, routing::RouteIdentity};
 use sakala_agent_core::ports::{
-    RuntimeCapacity, RuntimeHealthSnapshot, RuntimeNetworkReconciliation,
+    RuntimeCapacity, RuntimeHealthSnapshot, RuntimeNetwork, RuntimeNetworkReconciliation,
     RuntimeReconciliationReport, RuntimeStaleImage,
 };
 
+pub(crate) mod addresses;
 mod docker;
 pub(crate) mod images;
 pub(crate) mod limits;
@@ -300,6 +301,9 @@ pub trait ContainerEngine: Send + Sync {
     /// workload container, one entry per replica, in one batch. Fails as a
     /// whole when Docker cannot be read or reports no usable values.
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeError>;
+
+    /// Every bridge network with the addresses its running containers hold.
+    async fn bridge_networks(&self) -> Result<Vec<RuntimeNetwork>, RuntimeError>;
 
     /// Every managed container on the node, running or not, in one listing.
     async fn replica_listing(&self) -> Result<Vec<ListedReplica>, RuntimeError>;

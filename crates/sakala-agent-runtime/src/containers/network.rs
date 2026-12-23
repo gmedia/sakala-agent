@@ -25,7 +25,11 @@ const MANAGED_LABEL: &str = "dev.sakala.managed=true";
 const PROJECT_KIND_LABEL: &str = "dev.sakala.network-kind=project";
 const PREFLIGHT_KIND_LABEL: &str = "dev.sakala.network-kind=preflight";
 const PROJECT_LABEL: &str = "dev.sakala.project-id";
-const AGENT_LABEL: &str = "dev.sakala.agent-id";
+/// Says what a network of the Agent is for.
+pub(super) const NETWORK_KIND_LABEL_KEY: &str = "dev.sakala.network-kind";
+/// Value of [`NETWORK_KIND_LABEL_KEY`] in [`PROJECT_KIND_LABEL`].
+pub(super) const PROJECT_NETWORK_KIND: &str = "project";
+pub(super) const AGENT_LABEL: &str = "dev.sakala.agent-id";
 const ROUTER_NETWORKS_FORMAT: &str =
     "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{\"\\n\"}}{{end}}";
 /// A container in `docker ps` with the networks it is on, joined by commas.

@@ -5,6 +5,7 @@ use sakala_agent_core::{
     AgentConfig, CoreError, EDGE_ADDRESS_ENV, MAX_CONCURRENT_JOBS_ENV, REGION_ENV,
     RESERVED_WAKE_SLOTS_ENV,
     heartbeat::{
+        egress::EGRESS_SUMMARY_FILE_ENV,
         metrics::{
             DEFAULT_METRICS_INTERVAL, MAX_METRICS_INTERVAL, METRICS_INTERVAL_ENV,
             MIN_METRICS_INTERVAL,
@@ -18,10 +19,10 @@ use sakala_agent_core::{
     },
 };
 use sakala_agent_protocol::{
-    CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, IMAGE_REUSE_CAPABILITY, IMAGE_ROLLBACK_CAPABILITY,
-    MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY, MANAGED_VALKEY_CAPABILITY,
-    RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY, STATIC_FILES_CAPABILITY,
-    WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
+    CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, EGRESS_WATCH_CAPABILITY, IMAGE_REUSE_CAPABILITY,
+    IMAGE_ROLLBACK_CAPABILITY, MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY,
+    MANAGED_VALKEY_CAPABILITY, RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY,
+    STATIC_FILES_CAPABILITY, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     ContainerLogLimits, DEFAULT_CONTAINER_LOG_MAX_FILES, DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
@@ -255,6 +256,9 @@ pub struct AppConfig {
     /// Always `None` on a runtime other than `docker`, which has nothing to
     /// probe.
     pub workload_probe_interval: Option<Duration>,
+    /// The summary of `sakala-egress-watch`. `None` unless configured, and
+    /// always on a runtime other than `docker`.
+    pub egress_summary_file: Option<PathBuf>,
     /// `None` unless the node is a database host.
     pub database: Option<DatabaseHostConfig>,
     /// `None` unless the node is an object storage host.
@@ -343,6 +347,9 @@ struct Cli {
 
     #[arg(long, env = WORKLOAD_PROBE_INTERVAL_ENV)]
     workload_probe_interval_seconds: Option<String>,
+
+    #[arg(long, env = EGRESS_SUMMARY_FILE_ENV)]
+    egress_summary_file: Option<String>,
 
     #[arg(long, env = "SAKALA_MIN_WORKSPACE_FREE_MB")]
     min_workspace_free_mb: Option<String>,
@@ -572,6 +579,11 @@ pub fn load() -> Result<AppConfig, CoreError> {
     );
     insert(
         &mut values,
+        EGRESS_SUMMARY_FILE_ENV,
+        cli.egress_summary_file,
+    );
+    insert(
+        &mut values,
         "SAKALA_MIN_WORKSPACE_FREE_MB",
         cli.min_workspace_free_mb,
     );
@@ -772,6 +784,11 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
             .capabilities
             .push(WORKLOAD_PROBES_CAPABILITY.to_owned());
     }
+    let egress_summary_file =
+        egress_summary_file(values)?.filter(|_| runtime_driver == RuntimeDriver::Docker);
+    if egress_summary_file.is_some() {
+        agent.capabilities.push(EGRESS_WATCH_CAPABILITY.to_owned());
+    }
     let resource_safety = resource_safety(values)?;
     let min_workspace_free_bytes = positive_u64(values, "SAKALA_MIN_WORKSPACE_FREE_MB", 1_024)?
         .checked_mul(1_024 * 1_024)
@@ -886,6 +903,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         )?),
         metrics_interval: metrics_interval(values)?,
         workload_probe_interval,
+        egress_summary_file,
         database,
         object_storage,
         valkey,
@@ -1038,6 +1056,23 @@ fn workload_probe_interval(
         )));
     }
     Ok(Some(interval))
+}
+
+fn egress_summary_file(values: &HashMap<String, String>) -> Result<Option<PathBuf>, CoreError> {
+    let Some(path) = values
+        .get(EGRESS_SUMMARY_FILE_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return Ok(None);
+    };
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidConfiguration(format!(
+            "{EGRESS_SUMMARY_FILE_ENV} must be an absolute path"
+        )));
+    }
+    Ok(Some(path))
 }
 
 /// One sample keeps Docker busy for about two seconds and the control plane
@@ -2403,6 +2438,42 @@ mod tests {
             "noop has nothing to probe"
         );
         assert!(!advertises(&noop));
+    }
+
+    #[test]
+    fn the_egress_report_is_off_by_default_and_advertised_only_when_on() {
+        let with = |driver: &str, path: Option<&str>| {
+            let mut values =
+                HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), driver.to_owned())]);
+            if let Some(path) = path {
+                values.insert(EGRESS_SUMMARY_FILE_ENV.to_owned(), path.to_owned());
+            }
+            from_values(&values)
+        };
+        let path = "/run/sakala-egress-watch/summary.json";
+        let advertises = |config: &AppConfig| {
+            config
+                .agent
+                .capabilities
+                .contains(&EGRESS_WATCH_CAPABILITY.to_owned())
+        };
+
+        for (driver, off) in [
+            ("docker", None),
+            ("docker", Some(" ")),
+            ("noop", Some(path)),
+        ] {
+            let config = with(driver, off).expect("off is valid");
+            assert_eq!(config.egress_summary_file, None);
+            assert!(!advertises(&config));
+        }
+        let config = with("docker", Some(path)).expect("a path is accepted");
+        assert_eq!(config.egress_summary_file, Some(PathBuf::from(path)));
+        assert!(advertises(&config));
+        assert_eq!(EGRESS_WATCH_CAPABILITY, "egress-watch");
+
+        let error = with("docker", Some("summary.json")).expect_err("a relative path is refused");
+        assert!(error.to_string().contains("absolute path"));
     }
 
     #[test]

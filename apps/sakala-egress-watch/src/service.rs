@@ -36,10 +36,11 @@ const FIRST_RESTART_DELAY: Duration = Duration::from_secs(1);
 const LAST_RESTART_DELAY: Duration = Duration::from_secs(30);
 const STABLE_RUN: Duration = Duration::from_secs(60);
 
-/// How far the wall clock may drift from the monotonic one before the counts
-/// are thrown away. The agent compares `first_seen_at` with the start times
-/// Docker records, which only works while both used the same clock.
-const MAX_CLOCK_DRIFT: Duration = Duration::from_millis(500);
+/// How far the wall clock may go back before the counts are thrown away. The
+/// agent compares `first_seen_at` with the start times Docker records. After a
+/// step back, a container started now looks older than connections that were
+/// opened before it existed. A step forward only makes the agent more careful.
+const MAX_CLOCK_SETBACK: time::Duration = time::Duration::milliseconds(500);
 
 /// World-readable: the agent runs as another user.
 const SUMMARY_MODE: u32 = 0o644;
@@ -140,6 +141,8 @@ impl Growth {
     }
 }
 
+/// The wall clock, compared with the monotonic one.
+#[derive(Clone, Copy)]
 struct Clock {
     monotonic: Instant,
     wall: OffsetDateTime,
@@ -153,9 +156,10 @@ impl Clock {
         }
     }
 
-    fn stepped(&self, now: &Self) -> bool {
-        let expected = self.wall + now.monotonic.duration_since(self.monotonic);
-        (now.wall - expected).unsigned_abs() > MAX_CLOCK_DRIFT
+    /// How much later `now` is than expected, negative when the wall clock was
+    /// set back.
+    fn gained(&self, now: &Self) -> time::Duration {
+        now.wall - (self.wall + now.monotonic.duration_since(self.monotonic))
     }
 }
 
@@ -292,11 +296,15 @@ impl Watch {
         };
 
         let clock = Clock::now();
-        if self.clock.stepped(&clock) {
-            warn!("the clock of the node was changed; the counts so far are discarded");
+        let gained = self.clock.gained(&clock);
+        if gained < -MAX_CLOCK_SETBACK {
+            warn!("the clock of the node was set back; the counts so far are discarded");
             self.counts.windows = Windows::new(clock.wall);
             self.clock = clock;
             return;
+        }
+        if gained.is_positive() {
+            self.clock = clock;
         }
         let summary = self.counts.windows.seal(clock.wall, quality);
         if let Some(lost) = summary.last_minute.lost_events.filter(|lost| *lost > 0) {
@@ -369,14 +377,18 @@ mod tests {
             self.directory.path().join(name)
         }
 
+        fn settings(&self, window: Duration) -> Settings {
+            Settings {
+                conntrack: self.path("conntrack"),
+                output: self.path("summary.json"),
+                buffer_bytes: 1_024,
+                window,
+            }
+        }
+
         async fn run_for(&self, window: Duration, length: Duration) -> Option<EgressSummary> {
             run(
-                Settings {
-                    conntrack: self.path("conntrack"),
-                    output: self.path("summary.json"),
-                    buffer_bytes: 1_024,
-                    window,
-                },
+                self.settings(window),
                 Bridges::fixed(&["10.78.0.1/24"]),
                 tokio::time::sleep(length),
             )
@@ -472,31 +484,43 @@ mod tests {
         assert_eq!(growth.take(), Some(4));
     }
 
-    #[test]
-    fn a_changed_clock_is_noticed_in_both_directions() {
-        let start = Clock::now();
-        let later = |wall: time::Duration| Clock {
-            monotonic: start.monotonic + Duration::from_secs(60),
-            wall: start.wall + wall,
-        };
+    #[tokio::test]
+    async fn counts_from_before_a_clock_set_back_are_discarded() {
+        let node = Node::new("");
+        let mut watch = Watch::new(node.settings(WINDOW), Bridges::fixed(&["10.78.0.1/24"]));
+        let summary_exists = || node.path("summary.json").exists();
+        let now = Clock::now();
+        let line = EVENTS.lines().next();
 
-        assert!(!start.stepped(&later(time::Duration::milliseconds(60_100))));
-        assert!(start.stepped(&later(time::Duration::seconds(62))));
-        assert!(start.stepped(&later(time::Duration::seconds(-3_540))));
+        watch.counts.record(line, now.wall);
+        watch.clock.wall = now.wall + Duration::from_secs(3_600);
+        watch.end_window();
+        assert!(!summary_exists(), "an hour back");
+
+        watch.end_window();
+        let summary = fs::read(node.path("summary.json")).expect("summary");
+        let summary = serde_json::from_slice::<EgressSummary>(&summary).expect("json");
+        assert_eq!(summary.sources, Vec::new(), "the old counts are gone");
+    }
+
+    #[tokio::test]
+    async fn a_clock_set_forward_costs_nothing_and_becomes_the_new_reference() {
+        let node = Node::new("");
+        let mut watch = Watch::new(node.settings(WINDOW), Bridges::fixed(&["10.78.0.1/24"]));
+        let now = Clock::now();
+
+        watch.counts.record(EVENTS.lines().next(), now.wall);
+        watch.clock.wall = now.wall - Duration::from_secs(3_600);
+        watch.end_window();
+
+        assert!(node.path("summary.json").exists());
+        assert!(watch.clock.wall >= now.wall);
     }
 
     #[test]
     fn a_child_that_keeps_dying_is_started_less_and_less_often() {
         let node = Node::new("");
-        let mut watch = Watch::new(
-            Settings {
-                conntrack: node.path("conntrack"),
-                output: node.path("summary.json"),
-                buffer_bytes: 1,
-                window: WINDOW,
-            },
-            Bridges::fixed(&[]),
-        );
+        let mut watch = Watch::new(node.settings(WINDOW), Bridges::fixed(&[]));
         let delays = (0..7)
             .map(|_| {
                 let delay = watch.next_delay().as_secs();

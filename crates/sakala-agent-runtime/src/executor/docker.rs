@@ -13,7 +13,7 @@ use sakala_agent_core::ports::{
     CleanupRuntimeRequest, CommandOutput, DeployProjectRequest, InspectProjectRequest,
     JOB_END_BUDGET, JOB_START_BUDGET, NodeTelemetry, ReconcileWorkloadRequest, RunJobRequest,
     RuntimeCapacity, RuntimeCompatibilityIssue, RuntimeExecutionError, RuntimeExecutor,
-    RuntimeHealthSnapshot, RuntimeImageCleanup, RuntimeNetworkReconciliation,
+    RuntimeHealthSnapshot, RuntimeImageCleanup, RuntimeNetwork, RuntimeNetworkReconciliation,
     RuntimePreflightCheck, RuntimePreflightReport, RuntimeReconciliationReport,
     RuntimeReplicaRestoration, RuntimeReporter, RuntimeReporterFactory,
     UpdateProjectDomainsRequest, WorkloadLifecycleRequest, process_reporter,
@@ -3170,6 +3170,10 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
 
     async fn workload_metrics(&self) -> Result<Vec<WorkloadMetrics>, RuntimeExecutionError> {
         self.containers.workload_metrics().await.map_err(Into::into)
+    }
+
+    async fn bridge_networks(&self) -> Result<Vec<RuntimeNetwork>, RuntimeExecutionError> {
+        self.containers.bridge_networks().await.map_err(Into::into)
     }
 
     async fn probe_workloads(
