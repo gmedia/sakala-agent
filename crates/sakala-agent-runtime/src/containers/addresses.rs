@@ -69,17 +69,19 @@ impl DockerRow for NetworkRow {
     ];
 }
 
+/// A missing label is `null` here and not `""`: the Docker CLI knows the ID as
+/// `.ID`, so for `.Id` it renders the whole template from the API's JSON.
 #[derive(Deserialize)]
 struct HolderRow {
     id: String,
     started_at: String,
-    project_id: String,
-    deployment_id: String,
-    replica: String,
-    replicas: String,
-    workload_kind: String,
-    process: String,
-    role: String,
+    project_id: Option<String>,
+    deployment_id: Option<String>,
+    replica: Option<String>,
+    replicas: Option<String>,
+    workload_kind: Option<String>,
+    process: Option<String>,
+    role: Option<String>,
 }
 
 impl DockerRow for HolderRow {
@@ -101,14 +103,21 @@ impl HolderRow {
     /// without the labels of that project is the router, or something an
     /// operator attached: not the tenant's.
     fn owner(&self, project: Uuid) -> AddressOwner {
-        if Uuid::parse_str(&self.project_id) != Ok(project) {
+        if uuid(&self.project_id) != Some(project) {
             return AddressOwner::Platform;
         }
-        let workload = (!OneOffRole::is_labelled(Some(&self.role))).then(|| {
+        let workload = (!OneOffRole::is_labelled(self.role.as_deref())).then(|| {
             Some(WorkloadAddress {
-                deployment_id: Uuid::parse_str(&self.deployment_id).ok()?,
-                replica: ReplicaSlot::from_labels(Some(&self.replica), Some(&self.replicas)).index,
-                process: process_from_labels(Some(&self.workload_kind), Some(&self.process)),
+                deployment_id: uuid(&self.deployment_id)?,
+                replica: ReplicaSlot::from_labels(
+                    self.replica.as_deref(),
+                    self.replicas.as_deref(),
+                )
+                .index,
+                process: process_from_labels(
+                    self.workload_kind.as_deref(),
+                    self.process.as_deref(),
+                ),
                 started_at: docker_time(&self.started_at)?,
             })
         });
@@ -116,6 +125,10 @@ impl HolderRow {
             .flatten()
             .map_or(AddressOwner::Project, AddressOwner::Workload)
     }
+}
+
+fn uuid(label: &Option<String>) -> Option<Uuid> {
+    Uuid::parse_str(label.as_deref()?).ok()
 }
 
 /// Docker's own nanoseconds, never rounded down: that would make a container

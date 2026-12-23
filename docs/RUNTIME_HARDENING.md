@@ -369,7 +369,9 @@ menjangkau Postgres publik di 5432 dan ditolak ke `10.0.0.1:5432`;
 semula.
 
 Yang tidak dibatasi: laju koneksi baru per workload, dan penyalahgunaan tujuan publik
-di port yang diizinkan, seperti scanning, flood, atau spam HTTP.
+di port yang diizinkan, seperti scanning, flood, atau spam HTTP. Pola seperti itu bisa
+dilihat lewat [`sakala-egress-watch`](EGRESS_WATCH.md), yang menghitung koneksi keluar per
+container tanpa memblokirnya.
 
 ## Host database
 

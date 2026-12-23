@@ -25,8 +25,8 @@ use crate::{
 /// Length of the shorter window, and how often the summary is written.
 pub const WINDOW: Duration = Duration::from_secs(60);
 
-/// How often the bridges and the kernel's counters are read. The counters of a
-/// child that died are lost since the last read, so this is also the most a
+/// How often the bridges and the count of lost events are read. The count of a
+/// child that died is lost since the last read, so this is also the most a
 /// loss count can miss.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -56,6 +56,7 @@ pub struct Settings {
 /// it; the summary then says how little was observed.
 pub async fn run(settings: Settings, bridges: Bridges, shutdown: impl Future<Output = ()>) {
     let mut watch = Watch::new(settings, bridges);
+    watch.observe_refused().await;
     tokio::pin!(shutdown);
     let start = Instant::now();
     let mut windows = interval_at(start + watch.settings.window, watch.settings.window);
@@ -67,7 +68,7 @@ pub async fn run(settings: Settings, bridges: Bridges, shutdown: impl Future<Out
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            _ = windows.tick() => watch.end_window(),
+            _ = windows.tick() => watch.end_window().await,
             _ = samples.tick() => watch.sample(),
             () = sleep_until(watch.start_at), if watch.reader.is_none() => watch.start_reader(),
             open = read_events(&mut watch.reader, &mut watch.lines, &mut watch.counts) => {
@@ -185,8 +186,6 @@ impl Watch {
     fn new(settings: Settings, mut bridges: Bridges) -> Self {
         bridges.refresh();
         let clock = Clock::now();
-        let mut refused = Growth::default();
-        refused.observe(kernel::refused_connections());
         Self {
             settings,
             reader: None,
@@ -202,7 +201,7 @@ impl Watch {
             observing_since: None,
             observed: Duration::ZERO,
             lost: Growth::default(),
-            refused,
+            refused: Growth::default(),
             clock,
             output_failing: false,
         }
@@ -266,7 +265,6 @@ impl Watch {
 
     fn sample(&mut self) {
         self.counts.bridges.refresh();
-        self.refused.observe(kernel::refused_connections());
         if let Some(process) = self.reader.as_ref().and_then(EventReader::process) {
             self.lost.observe(kernel::lost_events(process));
         }
@@ -279,8 +277,14 @@ impl Watch {
         }
     }
 
-    fn end_window(&mut self) {
+    async fn observe_refused(&mut self) {
+        let refused = kernel::refused_connections(&self.settings.conntrack).await;
+        self.refused.observe(refused);
+    }
+
+    async fn end_window(&mut self) {
         self.sample();
+        self.observe_refused().await;
         let observing = self.observing_since.is_some();
         self.stop_observing();
         self.observing_since = observing.then(Instant::now);
@@ -368,7 +372,9 @@ mod tests {
         fn install(&self, script: &str) {
             let path = self.path("conntrack");
             let staged = self.path("conntrack.new");
-            fs::write(&staged, format!("#!/bin/sh\n{script}\n")).expect("script");
+            let script =
+                format!("#!/bin/sh\n[ \"$1\" = -S ] && exec echo cpu=0 drop=3\n{script}\n");
+            fs::write(&staged, script).expect("script");
             fs::set_permissions(&staged, PermissionsExt::from_mode(0o755)).expect("mode");
             fs::rename(staged, path).expect("rename");
         }
@@ -413,6 +419,7 @@ mod tests {
         assert_eq!(source.last_minute.counts.new_conns, 2);
         assert_eq!(source.last_minute.counts.distinct_dst_ips, 2);
         assert_eq!(summary.last_minute.observed_seconds, 1);
+        assert_eq!(summary.refused_new_conns, Some(0), "three before the start");
         let mode = fs::metadata(node.path("summary.json"))
             .expect("metadata")
             .permissions()
@@ -494,10 +501,10 @@ mod tests {
 
         watch.counts.record(line, now.wall);
         watch.clock.wall = now.wall + Duration::from_secs(3_600);
-        watch.end_window();
+        watch.end_window().await;
         assert!(!summary_exists(), "an hour back");
 
-        watch.end_window();
+        watch.end_window().await;
         let summary = fs::read(node.path("summary.json")).expect("summary");
         let summary = serde_json::from_slice::<EgressSummary>(&summary).expect("json");
         assert_eq!(summary.sources, Vec::new(), "the old counts are gone");
@@ -511,7 +518,7 @@ mod tests {
 
         watch.counts.record(EVENTS.lines().next(), now.wall);
         watch.clock.wall = now.wall - Duration::from_secs(3_600);
-        watch.end_window();
+        watch.end_window().await;
 
         assert!(node.path("summary.json").exists());
         assert!(watch.clock.wall >= now.wall);

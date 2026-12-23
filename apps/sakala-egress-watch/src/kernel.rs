@@ -2,13 +2,18 @@
 //! `/proc` of the watcher's own network namespace. Everything here is optional:
 //! a value that cannot be read is unknown, never an error.
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, path::Path, process::Stdio, time::Duration};
+
+use tokio::process::Command;
 
 const NETLINK_SOCKETS: &str = "/proc/net/netlink";
-const CONNTRACK_STATISTICS: &str = "/proc/net/stat/nf_conntrack";
 const CONNTRACK_COUNT: &str = "/proc/sys/net/netfilter/nf_conntrack_count";
 const CONNTRACK_MAX: &str = "/proc/sys/net/netfilter/nf_conntrack_max";
 const CONNTRACK_EVENTS: &str = "/proc/sys/net/netfilter/nf_conntrack_events";
+
+/// `conntrack -S` answers within milliseconds. Events wait in the socket buffer
+/// meanwhile, so it must not take long.
+const STATISTICS_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `NETLINK_NETFILTER` in `linux/netlink.h`.
 const NETLINK_NETFILTER: u64 = 12;
@@ -38,10 +43,23 @@ fn socket_inodes(process: u32) -> Option<HashSet<u64>> {
     )
 }
 
-/// Packets dropped so far because their connection could not be followed.
-#[must_use]
-pub fn refused_connections() -> Option<u64> {
-    dropped_by_conntrack(&read(CONNTRACK_STATISTICS)?)
+/// Packets dropped so far because their connection could not be followed. Asked
+/// through `conntrack`, because kernels built without
+/// `CONFIG_NF_CONNTRACK_PROCFS`, such as Ubuntu's, have no file for it.
+pub async fn refused_connections(conntrack: &Path) -> Option<u64> {
+    let output = Command::new(conntrack)
+        .arg("-S")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(STATISTICS_TIMEOUT, output)
+        .await
+        .ok()?
+        .ok()?;
+    dropped_by_conntrack(&String::from_utf8(output.stdout).ok()?)
 }
 
 #[must_use]
@@ -101,11 +119,18 @@ fn socket_drops(table: &str, sockets: &HashSet<u64>) -> Option<u64> {
     (!drops.is_empty()).then(|| drops.iter().sum())
 }
 
-/// One row per CPU, in hexadecimal.
-fn dropped_by_conntrack(table: &str) -> Option<u64> {
-    columns(table, &["drop"])?
-        .map(|row| u64::from_str_radix(row[0], 16).ok())
-        .sum()
+/// One line per CPU, such as `cpu=0 found=0 insert_failed=0 drop=3`.
+fn dropped_by_conntrack(statistics: &str) -> Option<u64> {
+    let drops = statistics
+        .lines()
+        .map(|line| {
+            line.split_ascii_whitespace()
+                .find_map(|counter| counter.strip_prefix("drop="))?
+                .parse()
+                .ok()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    (!drops.is_empty()).then(|| drops.iter().sum())
 }
 
 #[cfg(test)]
@@ -121,10 +146,10 @@ sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops 
 0000000000000000 12  2586410298 00000001 213504   0        0     2        77       105
 ";
 
+    /// `conntrack` 1.4.8.
     const STATISTICS: &str = "\
-entries  clashres found new invalid ignore delete chainlength insert insert_failed drop early_drop icmp_error  expect_new expect_create expect_delete search_restart
-0000000a  00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 0000000f 00000002 00000000  00000000 00000000 00000000 00000000
-0000000a  00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000010 00000000 00000000  00000000 00000000 00000000 00000000
+cpu=0   \tfound=1 invalid=418 insert=0 insert_failed=2 drop=15 early_drop=2 error=16 search_restart=0 clash_resolve=0 chaintoolong=0
+cpu=1   \tfound=0 invalid=501 insert=0 insert_failed=0 drop=16 early_drop=0 error=287 search_restart=0 clash_resolve=0 chaintoolong=0
 ";
 
     #[test]
@@ -154,7 +179,8 @@ entries  clashres found new invalid ignore delete chainlength insert insert_fail
     #[test]
     fn refused_connections_are_summed_over_every_cpu() {
         assert_eq!(dropped_by_conntrack(STATISTICS), Some(31));
-        assert_eq!(dropped_by_conntrack("entries drop\n0 zz\n"), None);
-        assert_eq!(dropped_by_conntrack("entries found\n0 1\n"), None);
+        assert_eq!(dropped_by_conntrack("cpu=0 drop=zz\n"), None);
+        assert_eq!(dropped_by_conntrack("cpu=0 found=1\n"), None);
+        assert_eq!(dropped_by_conntrack(""), None);
     }
 }

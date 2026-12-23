@@ -22,6 +22,7 @@ Sakala API membuat command. Agent melakukan polling outbound ke API. Agent tidak
 ```txt
 apps/sakala-agent/              Binary, config, telemetry, shutdown
 apps/sakala-edge/               Binary sinkronisasi route Sakala Edge
+apps/sakala-egress-watch/       Binary penghitung koneksi keluar per container
 crates/sakala-agent-protocol/   Tipe payload control-plane-agent
 crates/sakala-agent-core/       HTTP client, workers, lifecycle, ports, redaction
 crates/sakala-agent-runtime/    Implementasi noop, inspection, Docker, Railpack, Caddy
@@ -48,6 +49,10 @@ Repository deployment akan menangani instalasi binary, service `systemd`, permis
 ## Sakala Edge
 
 Workspace ini juga membangun `sakala-edge`, service sinkronisasi route untuk Sakala Edge (ADR-019). Service itu berjalan di host Edge di samping Caddy host, bukan di runtime node: ia menarik tabel route dari `GET /api/edge/v1/routes`, menolak tabel kosong atau tidak valid, menulis potongan Caddyfile, lalu memvalidasi dan me-reload Caddy. Tabel terakhir yang diterima Caddy disimpan di disk, jadi API yang mati atau restart Edge tidak menghapus route. Binary-nya dirilis bersama Agent sebagai `sakala-edge-linux-x86_64`. Lihat [docs/EDGE.md](docs/EDGE.md).
+
+## Pemantau koneksi keluar
+
+`sakala-egress-watch` adalah service opsional di runtime node yang menghitung koneksi keluar baru per container, tanpa menyimpan alamat tujuannya. Agent melaporkan hasilnya di heartbeat supaya control plane bisa mengenali pemindaian port. Binary-nya dirilis bersama Agent sebagai `sakala-egress-watch-linux-x86_64`, dan mati sampai dipasang. Lihat [docs/EGRESS_WATCH.md](docs/EGRESS_WATCH.md).
 
 ## Mode
 

@@ -71,10 +71,26 @@ fn endpoint(id: &str, address: &str) -> String {
     )
 }
 
-fn container(id: &str, project: &str, kind: &str, process: &str, role: &str) -> String {
-    format!(
-        r#"{{"id":"{id}","started_at":"{STARTED}","project_id":"{project}","deployment_id":"{DEPLOYMENT}","replica":"1","replicas":"2","workload_kind":"{kind}","process":"{process}","role":"{role}"}}"#
-    )
+/// Docker prints `null` for a label the container does not have.
+fn container(id: &str, project: &str, labels: &[(&str, &str)]) -> String {
+    let label = |key: &str| {
+        labels
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| *value)
+    };
+    serde_json::json!({
+        "id": id,
+        "started_at": STARTED,
+        "project_id": Some(project).filter(|project| !project.is_empty()),
+        "deployment_id": DEPLOYMENT,
+        "replica": label("replica"),
+        "replicas": label("replicas"),
+        "workload_kind": label("workload_kind"),
+        "process": label("process"),
+        "role": label("role"),
+    })
+    .to_string()
 }
 
 fn node() -> ScriptedRunner {
@@ -101,10 +117,14 @@ fn node() -> ScriptedRunner {
         ]
         .join("\n"),
         containers: [
-            container("web", PROJECT, "web", "", ""),
-            container("worker", PROJECT, "worker", "queue", ""),
-            container("job", PROJECT, "", "", "job"),
-            container("router", "", "", "", ""),
+            container("web", PROJECT, &[("replica", "1"), ("replicas", "2")]),
+            container(
+                "worker",
+                PROJECT,
+                &[("workload_kind", "worker"), ("process", "queue")],
+            ),
+            container("job", PROJECT, &[("role", "job")]),
+            container("router", "", &[]),
         ]
         .join("\n"),
         gone: None,
@@ -157,10 +177,10 @@ async fn each_address_of_a_project_network_has_its_owner() {
         .map(|holder| (holder.address.to_string(), holder.owner.clone()))
         .collect::<Vec<_>>();
     holders.sort_by(|a, b| a.0.cmp(&b.0));
-    let workload = |process: Option<&str>| {
+    let workload = |replica: u32, process: Option<&str>| {
         AddressOwner::Workload(WorkloadAddress {
             deployment_id: Uuid::parse_str(DEPLOYMENT).expect("deployment"),
-            replica: 1,
+            replica,
             process: process.map(str::to_owned),
             started_at: at(STARTED),
         })
@@ -168,8 +188,8 @@ async fn each_address_of_a_project_network_has_its_owner() {
     assert_eq!(
         holders,
         [
-            ("10.78.0.2".to_owned(), workload(None)),
-            ("10.78.0.3".to_owned(), workload(Some("queue"))),
+            ("10.78.0.2".to_owned(), workload(1, None)),
+            ("10.78.0.3".to_owned(), workload(0, Some("queue"))),
             ("10.78.0.4".to_owned(), AddressOwner::Project),
             ("10.78.0.5".to_owned(), AddressOwner::Platform),
             ("10.78.0.6".to_owned(), AddressOwner::Project),
