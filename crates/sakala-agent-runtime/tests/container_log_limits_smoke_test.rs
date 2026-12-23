@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     process::Command,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -26,7 +26,7 @@ use sakala_agent_runtime::{
     ContainerLogLimits, ResourceSafetyConfig, TokioProcessRunner,
     containers::{
         ContainerEngine, DockerContainerEngine, FollowFrom, OneOffContainerRequest, OneOffRole,
-        ReplicaSlot, RunContainerRequest, WorkloadIsolation,
+        ReplicaSlot, RunContainerRequest, WorkloadIsolation, project_network_name,
     },
 };
 use tempfile::TempDir;
@@ -48,14 +48,13 @@ const STEADY_LINES: usize = 25_000;
 const STEADY_BURST: usize = 1_000;
 /// Lines of the flooding containers, some 160 MB as fast as they print.
 const FLOOD_LINES: usize = 150_000;
+/// Printed on stdout like the flood: Docker reads stdout and stderr side by
+/// side, so a line on stderr can be recorded ahead of the flood's last lines
+/// and fall outside the last 100, whatever the log's bound is.
 const LAST_WORDS: &str = "FATAL: cannot reach the database";
 const FLOOD_EXIT_CODE: i32 = 3;
 const DEADLINE: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(200);
-/// A wall clock that moved this much more or less than the monotonic clock
-/// was stepped, as WSL 2 does; `--since` then tests the host's clock.
-const CLOCK_STEP_TOLERANCE: Duration = Duration::from_millis(50);
-const MAX_ATTEMPTS: usize = 5;
 
 fn docker(args: &[&str]) -> (bool, String) {
     let output = Command::new("timeout")
@@ -78,16 +77,17 @@ fn inspect(container: &str, format: &str) -> String {
     text.trim().to_owned()
 }
 
-/// Removes the container, and with `network` the project's network, when the
-/// test ends, also when it fails.
+/// Removes the container, the router, and the project's network when the test
+/// ends, also when it fails.
 struct Cleanup {
     container: String,
+    router: String,
     network: String,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        docker(&["rm", "--force", &self.container]);
+        docker(&["rm", "--force", &self.container, &self.router]);
         docker(&["network", "rm", &self.network]);
     }
 }
@@ -135,9 +135,18 @@ impl Smoke {
     fn new(kind: &str) -> Self {
         let project = Uuid::new_v4();
         let name = format!("{PREFIX}{kind}-{}", project.simple());
+        // Joins the project's network, as the node's Caddy does.
+        let router = format!("{PREFIX}router-{}", project.simple());
+        let cleanup = Cleanup {
+            container: name.clone(),
+            router: router.clone(),
+            network: project_network_name(project),
+        };
+        let (ok, output) = docker(&["run", "--detach", "--name", &router, IMAGE, "sleep", "3600"]);
+        assert!(ok, "the router did not start: {output}");
         let engine = DockerContainerEngine::new(
             Arc::new(TokioProcessRunner::new(Duration::from_secs(60))),
-            format!("{PREFIX}no-router"),
+            router,
             ResourceSafetyConfig::default(),
             20,
             format!("{PREFIX}agent"),
@@ -151,11 +160,8 @@ impl Smoke {
             engine,
             project,
             temp: TempDir::new().expect("temp directory"),
-            _cleanup: Cleanup {
-                container: name.clone(),
-                network: sakala_agent_runtime::containers::project_network_name(project),
-            },
             name,
+            _cleanup: cleanup,
         }
     }
 
@@ -210,8 +216,8 @@ impl Smoke {
     }
 }
 
-/// `awk` that prints `line <i> <padding>` for `count` lines, and pauses for a
-/// second after each `burst` when it is not zero.
+/// `awk` that prints `line <i> <padding>` for `count` lines, and pauses for
+/// half a second after each `burst` when it is not zero.
 fn print_lines(count: usize, burst: usize) -> String {
     let pause = if burst == 0 {
         String::new()
@@ -245,24 +251,12 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 #[tokio::test]
 #[ignore = "needs a local Docker daemon and busybox:1.37"]
 async fn a_steady_container_is_reported_line_by_line_across_rotations_and_a_restart() {
-    for attempt in 1..=MAX_ATTEMPTS {
-        let wall = SystemTime::now();
-        let monotonic = Instant::now();
-        let messages = follow_across_a_restart().await;
-        let wall = wall.elapsed().map_or(-1.0, |elapsed| elapsed.as_secs_f64());
-        if (wall - monotonic.elapsed().as_secs_f64()).abs() > CLOCK_STEP_TOLERANCE.as_secs_f64() {
-            println!("attempt {attempt}: the wall clock was stepped, trying again");
-            continue;
-        }
-        let expected = (1..=STEADY_LINES)
-            .chain(1..=STEADY_LINES)
-            .collect::<Vec<_>>();
-        let reported = numbers(&messages);
-        assert_eq!(reported.len(), expected.len(), "lines of both runs");
-        assert!(reported == expected, "every line once and in order");
-        return;
-    }
-    panic!("the wall clock was stepped during every attempt");
+    let reported = numbers(&follow_across_a_restart().await);
+    let expected = (1..=STEADY_LINES)
+        .chain(1..=STEADY_LINES)
+        .collect::<Vec<_>>();
+    assert_eq!(reported.len(), expected.len(), "lines of both runs");
+    assert!(reported == expected, "every line once and in order");
 }
 
 /// Runs the steady container twice with a follower for each run, and returns
@@ -271,7 +265,9 @@ async fn a_steady_container_is_reported_line_by_line_across_rotations_and_a_rest
 async fn follow_across_a_restart() -> Vec<String> {
     let smoke = Smoke::new("steady");
     let reporter = Arc::new(Recording::default());
-    // Waits for the follower first, and stays up after the last line.
+    // Waits for the follower first, and stays up after the last line. The wait
+    // also keeps the second run's lines later than the first run's when the
+    // wall clock steps back a little in between, as it does under WSL 2.
     let script = format!(
         "sleep 2; {}; echo end of run; sleep 600",
         print_lines(STEADY_LINES, STEADY_BURST)
@@ -323,7 +319,7 @@ async fn a_flood_keeps_the_first_lines_and_the_crash_output_and_bounds_the_log()
     let reporter = Arc::new(Recording::default());
     // Docker starts it again after the crash, and then it stays up.
     let script = format!(
-        "if [ -e /tmp/crashed ]; then echo second run; sleep 600; fi; touch /tmp/crashed; sleep 2; {}; echo '{LAST_WORDS}' >&2; exit {FLOOD_EXIT_CODE}",
+        "if [ -e /tmp/crashed ]; then echo second run; sleep 600; fi; touch /tmp/crashed; sleep 2; {}; echo '{LAST_WORDS}'; exit {FLOOD_EXIT_CODE}",
         print_lines(FLOOD_LINES, 0)
     );
     smoke.start(script).await;
@@ -400,7 +396,7 @@ async fn a_job_that_floods_and_fails_reports_its_last_words_and_exit_code() {
                 resources: Smoke::resources(),
                 port: 3000,
                 command: format!(
-                    "{}; echo '{LAST_WORDS}' >&2; exit {FLOOD_EXIT_CODE}",
+                    "{}; echo '{LAST_WORDS}'; exit {FLOOD_EXIT_CODE}",
                     print_lines(FLOOD_LINES, 0)
                 ),
                 valkey_network: None,

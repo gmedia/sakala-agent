@@ -1219,6 +1219,11 @@ Yang bisa terlewat karena rotasi, semuanya hanya pada output yang membanjir:
   crash, bila lebih dari satu file ditulis sebelum putaran worker kesehatan berikutnya
   (default 30 detik).
 
+Satu hal yang mirip tetapi bukan akibat rotasi: Docker membaca stdout dan stderr lewat
+dua jalur. Aplikasi yang membanjiri stdout lalu menulis error di stderr bisa tercatat
+dengan error itu ratusan baris sebelum akhir log, sehingga `--tail 100` pada deploy yang
+gagal tidak memuatnya. Itu terjadi juga tanpa batas log.
+
 Tidak ada baris yang terkirim dua kali: follower berikutnya melanjutkan dari timestamp
 baris terakhir, bukan dari posisi di file. Restart Agent dan restart Docker tidak
 mengubah batas ini, karena opsi log melekat pada container.
