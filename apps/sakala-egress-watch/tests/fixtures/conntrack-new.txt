@@ -1,0 +1,7 @@
+    [NEW] tcp      6 120 SYN_SENT src=10.78.0.2 dst=198.51.100.7 sport=40652 dport=80 [UNREPLIED] src=198.51.100.7 dst=192.0.2.1 sport=80 dport=40652
+    [NEW] tcp      6 120 SYN_SENT src=10.78.0.2 dst=198.51.100.7 sport=57024 dport=81 [UNREPLIED] src=198.51.100.7 dst=192.0.2.1 sport=81 dport=57024
+    [NEW] tcp      6 120 SYN_SENT src=10.78.0.2 dst=10.78.0.1 sport=60140 dport=22 [UNREPLIED] src=10.78.0.1 dst=10.78.0.2 sport=22 dport=60140
+    [NEW] udp      17 30 src=10.78.0.2 dst=203.0.113.9 sport=43167 dport=5353 [UNREPLIED] src=203.0.113.9 dst=192.0.2.1 sport=5353 dport=43167
+    [NEW] udp      17 30 src=10.78.0.2 dst=198.51.100.53 sport=59133 dport=53 [UNREPLIED] src=198.51.100.53 dst=192.0.2.1 sport=53 dport=59133
+    [NEW] tcp      6 120 SYN_SENT src=10.78.0.2 dst=10.78.0.3 sport=45372 dport=8000 [UNREPLIED] src=10.78.0.3 dst=10.78.0.2 sport=8000 dport=45372
+    [NEW] icmp     1 30 src=10.78.0.2 dst=198.51.100.8 type=8 code=0 id=13 [UNREPLIED] src=198.51.100.8 dst=192.0.2.1 type=0 code=0 id=13
