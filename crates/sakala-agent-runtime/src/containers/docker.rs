@@ -28,10 +28,10 @@ use crate::{
     atomic_file::{self, FileMode},
     containers::limits::docker_cpu_value,
     containers::{
-        ClaimProject, ContainerEngine, FailureOutput, FilesImages, ImageCleanup, ImageRetention,
-        IsActiveOneOff, ListedReplica, ManagedWorkload, OneOffContainerRequest, OneOffExit,
-        OneOffRole, ProbeTarget, ResourceSafetyConfig, RoutedWorkload, RunContainerRequest,
-        ServedImages, UnfollowedWorkload,
+        ClaimProject, ContainerEngine, ContainerLogLimits, FailureOutput, FilesImages,
+        ImageCleanup, ImageRetention, IsActiveOneOff, ListedReplica, ManagedWorkload,
+        OneOffContainerRequest, OneOffExit, OneOffRole, ProbeTarget, ResourceSafetyConfig,
+        RoutedWorkload, RunContainerRequest, ServedImages, UnfollowedWorkload,
         images::{
             ContainerImageRow, ContainerUsage, IMAGE_LABELS_FORMAT, ImageInspectRow, ImageListRow,
             InspectedImage, ListedImage, NO_SUCH_IMAGE, ProjectContainerRow, Retention, StaleImage,
@@ -110,7 +110,7 @@ const ONE_OFF_REMOVAL_IN_PROGRESS_WAIT: Duration = Duration::from_secs(30);
 const ONE_OFF_REMOVAL_POLL: Duration = Duration::from_millis(500);
 /// `docker inspect` of how a one-off container ended.
 pub(crate) const ONE_OFF_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
-const STARTUP_LOG_TAIL_LINES: u64 = 100;
+pub(super) const STARTUP_LOG_TAIL_LINES: u64 = 100;
 /// `docker ps` of the web replicas an uptime round probes.
 const PROBE_LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 /// `docker inspect` of when those replicas started.
@@ -241,6 +241,8 @@ impl StopGrace {
 pub struct WorkloadIsolation {
     pub container_runtime: Option<String>,
     pub container_dns: Option<ContainerDns>,
+    /// Applies to one-off containers too.
+    pub log_limits: ContainerLogLimits,
 }
 
 pub struct DockerContainerEngine {
@@ -252,6 +254,7 @@ pub struct DockerContainerEngine {
     crash_stable_window: Duration,
     container_runtime: Option<String>,
     container_dns: Option<ContainerDns>,
+    log_limits: ContainerLogLimits,
     stop_grace: StopGrace,
     /// Restarts already written to the operator log, by container.
     logged_restarts: Mutex<HashMap<String, u32>>,
@@ -448,6 +451,7 @@ impl DockerContainerEngine {
             crash_stable_window,
             container_runtime: isolation.container_runtime,
             container_dns: isolation.container_dns,
+            log_limits: isolation.log_limits,
             stop_grace: StopGrace::default(),
             logged_restarts: Mutex::new(HashMap::new()),
             log_followers: LogFollowers::new(OffsetDateTime::now_utc()),
@@ -668,6 +672,9 @@ impl DockerContainerEngine {
         }
         if let Some(restart) = restart {
             command = command.arg("--restart").arg(restart);
+        }
+        for option in self.log_limits.docker_options() {
+            command = command.arg(option);
         }
         command = command
             .arg("--security-opt")

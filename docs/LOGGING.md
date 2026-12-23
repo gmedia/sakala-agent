@@ -42,6 +42,8 @@ Bearer token dan prefix token GitHub umum (`ghp_`, `gho_`, `github_pat_`) juga d
 
 Agent tidak menyimpan deployment log secara persisten. Agent mengirim baris yang sudah diredaksi ke `sakala-api`, dan capture internal setiap stream dibatasi 1 MiB agar output subprocess tidak menghabiskan memory node.
 
+Docker di node menyimpan salinan output setiap container, paling banyak 40 MB per container secara default. Salinan itu dibatasi ukuran, bukan umur: baris di container yang jarang mencetak atau sedang tidur bisa lebih tua dari retention control plane. Lihat [Log container di node](DOCKER_RUNTIME.md#log-container-di-node).
+
 Draft pilot untuk control plane:
 
 - `sakala-api` menjadi source of truth retention, bukan agent.

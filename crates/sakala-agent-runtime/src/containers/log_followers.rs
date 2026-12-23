@@ -26,6 +26,9 @@
 //!   carry a Docker timestamp in the middle of its text. Lines are cut at
 //!   `max_line_length` after that, so the 4 KiB the control plane sends
 //!   today never shows it.
+//! - Docker rotates a container's log (see [`super::log_limits`]). A follower
+//!   that is more than one file behind, or that starts after more than the
+//!   kept files were written, misses the lines in between.
 
 use std::{
     collections::{HashMap, HashSet},

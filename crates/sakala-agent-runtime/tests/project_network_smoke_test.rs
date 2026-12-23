@@ -238,7 +238,7 @@ async fn projects_reach_only_the_router_and_leave_no_network_behind() {
         Duration::from_secs(300),
         WorkloadIsolation {
             container_runtime: runtime.clone(),
-            container_dns: None,
+            ..WorkloadIsolation::default()
         },
     );
     let health = DockerHealthChecker::new(

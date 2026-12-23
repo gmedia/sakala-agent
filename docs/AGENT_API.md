@@ -2705,6 +2705,10 @@ Batas yang diketahui:
   potongan timestamp sendiri. Dengan `max_line_length` di atas 16 KiB, baris yang
   dilaporkan bisa memuat timestamp Docker di tengah teksnya. Batas 4 KiB yang dikirim
   API sekarang tidak pernah memperlihatkannya.
+- Docker berotasi setelah satu file log penuh (default 20 MB). Container yang mencetak
+  lebih dari satu file selagi tidak ada follower, atau lebih cepat daripada follower
+  membaca, kehilangan bagian tengah banjir itu; awal dan akhirnya tetap terbaca. Lihat
+  [Log container di node](DOCKER_RUNTIME.md#log-container-di-node).
 
 Baris yang tertulis di antara container menyala dan putaran berikutnya dikirim
 terlambat, paling lama satu interval, dengan `recorded_at` saat baris itu

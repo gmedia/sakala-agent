@@ -22,6 +22,7 @@ mod docker;
 pub(crate) mod images;
 pub(crate) mod limits;
 pub(crate) mod log_followers;
+pub(crate) mod log_limits;
 pub(crate) mod metrics;
 pub(crate) mod network;
 pub(crate) mod replicas;
@@ -36,6 +37,11 @@ pub use images::{PREVIOUS_IMAGE_TAG, previous_image_reference, project_repositor
 
 pub use limits::ResourceSafetyConfig;
 pub use log_followers::FollowFrom;
+pub use log_limits::{
+    ContainerLogLimits, DEFAULT_CONTAINER_LOG_MAX_FILES, DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
+    MAX_CONTAINER_LOG_MAX_FILES, MAX_CONTAINER_LOG_MAX_SIZE_MB, MIN_CONTAINER_LOG_MAX_FILES,
+    MIN_CONTAINER_LOG_MAX_SIZE_MB,
+};
 pub use network::project_network_name;
 pub use replicas::{MAX_REPLICAS_PER_PROJECT_CEILING, ReplicaSlot};
 pub use workers::worker_container_name;

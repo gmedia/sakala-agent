@@ -48,7 +48,8 @@ use sakala_agent_protocol::{
     ValkeyMode, valkey_resource_name,
 };
 use sakala_agent_runtime::{
-    DockerRuntimeConfig, DockerRuntimeExecutor, NoopRuntimeExecutor, TokioProcessRunner,
+    ContainerLogLimits, DockerRuntimeConfig, DockerRuntimeExecutor, NoopRuntimeExecutor,
+    TokioProcessRunner,
     containers::{container_name, image_name, project_network_name},
     valkey::{DEFAULT_VALKEY_IMAGE, DockerValkeyAdmin, ValkeyAdminConfig},
 };
@@ -317,6 +318,7 @@ fn admin_config(data_dir: PathBuf) -> ValkeyAdminConfig {
         network_pool: POOL.parse().expect("pool"),
         total_memory_mb: 384,
         container_runtime: None,
+        container_log_limits: ContainerLogLimits::default(),
         command_timeout: Duration::from_secs(600),
     }
 }

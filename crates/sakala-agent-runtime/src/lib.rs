@@ -28,7 +28,11 @@ pub use config::{
     DEFAULT_WORKER_STARTUP_WINDOW, DEFAULT_WORKER_STOP_GRACE, DockerRuntimeConfig,
     TimeoutSafetyConfig,
 };
-pub use containers::{MAX_REPLICAS_PER_PROJECT_CEILING, ResourceSafetyConfig};
+pub use containers::{
+    ContainerLogLimits, DEFAULT_CONTAINER_LOG_MAX_FILES, DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
+    MAX_CONTAINER_LOG_MAX_FILES, MAX_CONTAINER_LOG_MAX_SIZE_MB, MAX_REPLICAS_PER_PROJECT_CEILING,
+    MIN_CONTAINER_LOG_MAX_FILES, MIN_CONTAINER_LOG_MAX_SIZE_MB, ResourceSafetyConfig,
+};
 pub use domains::{
     CustomDomainPolicy, CustomDomainRejection, DEFAULT_CUSTOM_DOMAIN_FORBIDDEN_ZONES,
     DEFAULT_PROJECT_DOMAIN_SUFFIXES, ForbiddenZones, ProjectDomainSuffixes,

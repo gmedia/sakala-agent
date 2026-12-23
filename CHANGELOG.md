@@ -4,6 +4,16 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+### Added
+
+- Log setiap container yang dibuat Agent kini dibatasi ukurannya di node: `SAKALA_CONTAINER_LOG_MAX_SIZE_MB` (default 20, dari 10 sampai 1000) dan `SAKALA_CONTAINER_LOG_MAX_FILES` (default 2, dari 2 sampai 10), jadi paling banyak 40 MB per container. Nilai di luar rentang membuat Agent berhenti saat start. Batas ini ukuran, bukan umur: baris lama bertahan sampai container diganti atau dihapus. Container yang sudah ada tetap tanpa batas sampai deploy berikutnya; tidak ada container yang di-restart. Lihat [Log container di node](docs/DOCKER_RUNTIME.md#log-container-di-node).
+- Smoke test Docker nyata `container_log_limits_smoke_test` (opt-in, `--ignored`) membuktikan output yang melewati beberapa rotasi dilaporkan tanpa baris hilang atau berulang, juga setelah restart, dan container serta job yang membanjir lalu gagal tetap melaporkan pesan terakhirnya.
+
+### Changed
+
+- Container web, worker, release, job, dan store Valkey selalu memakai driver log `json-file`, bukan default daemon. Node yang mengatur default lain di `daemon.json`, misalnya `journald`, tidak lagi menerima log container project di sana.
+- Sandbox Railpack berjalan dengan `--log-driver none`, sehingga output analisis repository tidak lagi ditulis ke disk node. Yang dilaporkan ke deployment tidak berubah.
+
 ## [0.23.0] - 2026-12-12
 
 ### Added

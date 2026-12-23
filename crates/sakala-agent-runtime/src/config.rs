@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use crate::{
-    containers::ResourceSafetyConfig,
+    containers::{ContainerLogLimits, ResourceSafetyConfig},
     domains::{ForbiddenZones, ProjectDomainSuffixes},
 };
 
@@ -124,6 +124,9 @@ pub struct DockerRuntimeConfig {
     /// Empty leaves DNS to Docker, which `runsc` cannot use on a user-defined network:
     /// the embedded server lives on the host side of its network stack.
     pub container_dns: Vec<std::net::IpAddr>,
+    /// `SAKALA_CONTAINER_LOG_MAX_SIZE_MB` and `SAKALA_CONTAINER_LOG_MAX_FILES`:
+    /// the log Docker keeps for each workload, release, and job container.
+    pub container_log_limits: ContainerLogLimits,
     /// Suffixes a deployment domain must sit under, one label deep. The default
     /// is the hosted Sakala zones; a self-hosted node names its own.
     pub project_domain_suffixes: ProjectDomainSuffixes,
@@ -181,6 +184,7 @@ impl Default for DockerRuntimeConfig {
             railpack_network: "sakala-railpack".to_owned(),
             container_runtime: None,
             container_dns: Vec::new(),
+            container_log_limits: ContainerLogLimits::default(),
             project_domain_suffixes: ProjectDomainSuffixes::default(),
             custom_domain_forbidden_zones: ForbiddenZones::default(),
             resource_safety: ResourceSafetyConfig::default(),

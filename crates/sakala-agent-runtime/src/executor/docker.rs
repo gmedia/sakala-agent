@@ -275,6 +275,7 @@ impl DockerRuntimeExecutor {
                     crate::containers::WorkloadIsolation {
                         container_runtime: config.container_runtime,
                         container_dns,
+                        log_limits: config.container_log_limits,
                     },
                 )
                 .with_stop_grace(stop_grace)
