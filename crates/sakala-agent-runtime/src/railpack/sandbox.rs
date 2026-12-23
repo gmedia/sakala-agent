@@ -205,6 +205,10 @@ impl RailpackSandbox {
         let mut command = CommandSpec::new("docker")
             .arg("run")
             .arg("--rm")
+            // Its output is read from the attached client, never with
+            // `docker logs`, so the node keeps no copy of it.
+            .arg("--log-driver")
+            .arg("none")
             .arg("--name")
             .arg(name)
             .arg("--network")

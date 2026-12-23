@@ -94,7 +94,8 @@ CPU setiap store 250 millicore (`--cpus 0.25`), PID 64, `maxclients 64`.
 
 ```text
 docker run --detach --name sakala-valkey-<id> --network sakala-valkey-<id> --ip <subnet>.2
-  [--runtime runsc] --restart unless-stopped --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m
+  [--runtime runsc] --log-driver json-file --log-opt max-size=20m --log-opt max-file=2
+  --restart unless-stopped --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m
   --security-opt no-new-privileges:true --cap-drop ALL --user 999:1000
   --memory <limit>m --memory-swap <limit>m --cpus 0.25 --pids-limit 64
   --mount type=bind,source=<data_dir>/<id>/conf,target=/etc/valkey,readonly

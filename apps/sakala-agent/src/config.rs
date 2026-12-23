@@ -24,10 +24,12 @@ use sakala_agent_protocol::{
     WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
+    ContainerLogLimits, DEFAULT_CONTAINER_LOG_MAX_FILES, DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
     DEFAULT_MAX_REPLICAS_PER_PROJECT, DEFAULT_RELEASE_COMMAND_TIMEOUT,
     DEFAULT_WORKER_STARTUP_WINDOW, DEFAULT_WORKER_STOP_GRACE, DockerRuntimeConfig, ForbiddenZones,
-    MAX_REPLICAS_PER_PROJECT_CEILING, ProjectDomainSuffixes, ResourceSafetyConfig,
-    TimeoutSafetyConfig,
+    MAX_CONTAINER_LOG_MAX_FILES, MAX_CONTAINER_LOG_MAX_SIZE_MB, MAX_REPLICAS_PER_PROJECT_CEILING,
+    MIN_CONTAINER_LOG_MAX_FILES, MIN_CONTAINER_LOG_MAX_SIZE_MB, ProjectDomainSuffixes,
+    ResourceSafetyConfig, TimeoutSafetyConfig,
     database::{DATABASE_ADMIN_DSN_ENV, PostgresAdminConfig},
     object_storage::{
         DEFAULT_OBJECT_STORAGE_CONTAINER, DEFAULT_OBJECT_STORAGE_DATA_DIR,
@@ -63,6 +65,11 @@ const WORKER_STARTUP_ENV: &str = "SAKALA_WORKER_STARTUP_SECONDS";
 
 /// How long a worker gets between `SIGTERM` and `SIGKILL` (ADR-022).
 const WORKER_STOP_GRACE_ENV: &str = "SAKALA_WORKER_STOP_GRACE_SECONDS";
+
+/// The most log Docker keeps for one container the Agent creates: this many
+/// files of this many megabytes.
+const CONTAINER_LOG_MAX_SIZE_ENV: &str = "SAKALA_CONTAINER_LOG_MAX_SIZE_MB";
+const CONTAINER_LOG_MAX_FILES_ENV: &str = "SAKALA_CONTAINER_LOG_MAX_FILES";
 
 /// No longer used: a project with containers keeps its live and previous
 /// images, whatever their age, and nothing else. Still read and checked, so a
@@ -382,6 +389,12 @@ struct Cli {
     #[arg(long, env = WORKER_STOP_GRACE_ENV)]
     worker_stop_grace_seconds: Option<String>,
 
+    #[arg(long, env = CONTAINER_LOG_MAX_SIZE_ENV)]
+    container_log_max_size_mb: Option<String>,
+
+    #[arg(long, env = CONTAINER_LOG_MAX_FILES_ENV)]
+    container_log_max_files: Option<String>,
+
     #[arg(long, env = MAX_CONCURRENT_JOBS_ENV)]
     max_concurrent_jobs: Option<String>,
 
@@ -610,6 +623,16 @@ pub fn load() -> Result<AppConfig, CoreError> {
     );
     insert(
         &mut values,
+        CONTAINER_LOG_MAX_SIZE_ENV,
+        cli.container_log_max_size_mb,
+    );
+    insert(
+        &mut values,
+        CONTAINER_LOG_MAX_FILES_ENV,
+        cli.container_log_max_files,
+    );
+    insert(
+        &mut values,
         MAX_CONCURRENT_JOBS_ENV,
         cli.max_concurrent_jobs,
     );
@@ -723,7 +746,14 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         agent.capabilities.push(MANAGED_S3_CAPABILITY.to_owned());
     }
     let container_runtime = container_runtime(values)?;
-    let valkey = valkey_host(values, runtime_driver, &agent, container_runtime.as_ref())?;
+    let container_log_limits = container_log_limits(values)?;
+    let valkey = valkey_host(
+        values,
+        runtime_driver,
+        &agent,
+        container_runtime.as_ref(),
+        container_log_limits,
+    )?;
     if valkey.is_some() {
         agent
             .capabilities
@@ -824,6 +854,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
             railpack_network: get(values, "SAKALA_RAILPACK_NETWORK", "sakala-railpack"),
             container_runtime,
             container_dns: container_dns(values)?,
+            container_log_limits,
             project_domain_suffixes: project_domain_suffixes(values)?,
             custom_domain_forbidden_zones: custom_domain_forbidden_zones(values)?,
             resource_safety,
@@ -1207,6 +1238,7 @@ fn valkey_host(
     runtime_driver: RuntimeDriver,
     agent: &AgentConfig,
     container_runtime: Option<&String>,
+    container_log_limits: ContainerLogLimits,
 ) -> Result<Option<ValkeyAdminConfig>, CoreError> {
     let driver: ValkeyDriver = get(values, VALKEY_DRIVER_ENV, "none").trim().parse()?;
     if driver == ValkeyDriver::None {
@@ -1252,6 +1284,7 @@ fn valkey_host(
         network_pool,
         total_memory_mb,
         container_runtime: container_runtime.cloned(),
+        container_log_limits,
         command_timeout: agent.command_timeout(),
     }))
 }
@@ -1371,6 +1404,26 @@ fn public_console_url(values: &HashMap<String, String>) -> Result<Option<String>
         CoreError::InvalidConfiguration(format!("{PUBLIC_CONSOLE_URL_ENV} {reason}"))
     })?;
     Ok(Some(value.to_owned()))
+}
+
+/// The bounds are checked at start, so a typo cannot leave a node without a
+/// log bound, or with one that throws a crash's output away.
+fn container_log_limits(values: &HashMap<String, String>) -> Result<ContainerLogLimits, CoreError> {
+    let size = positive_u32(
+        values,
+        CONTAINER_LOG_MAX_SIZE_ENV,
+        DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
+    )?;
+    let files = positive_u32(
+        values,
+        CONTAINER_LOG_MAX_FILES_ENV,
+        DEFAULT_CONTAINER_LOG_MAX_FILES,
+    )?;
+    ContainerLogLimits::new(size, files).ok_or_else(|| {
+        CoreError::InvalidConfiguration(format!(
+            "{CONTAINER_LOG_MAX_SIZE_ENV} ({size}) must be between {MIN_CONTAINER_LOG_MAX_SIZE_MB} and {MAX_CONTAINER_LOG_MAX_SIZE_MB}, and {CONTAINER_LOG_MAX_FILES_ENV} ({files}) between {MIN_CONTAINER_LOG_MAX_FILES} and {MAX_CONTAINER_LOG_MAX_FILES}"
+        ))
+    })
 }
 
 fn max_replicas_per_project(values: &HashMap<String, String>) -> Result<u32, CoreError> {
@@ -1804,6 +1857,48 @@ mod tests {
                 from_values(&HashMap::from([(key.to_owned(), value.to_owned())])).expect_err(key);
             assert!(
                 error.to_string().contains(expected),
+                "{key}={value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_logs_are_bounded_by_default_and_the_bounds_are_checked() {
+        let config = from_values(&HashMap::new()).expect("default app config should load");
+        assert_eq!(
+            config.docker_runtime.container_log_limits,
+            ContainerLogLimits::new(20, 2).expect("limits")
+        );
+
+        let config = from_values(&HashMap::from([
+            (
+                "SAKALA_CONTAINER_LOG_MAX_SIZE_MB".to_owned(),
+                "50".to_owned(),
+            ),
+            ("SAKALA_CONTAINER_LOG_MAX_FILES".to_owned(), "3".to_owned()),
+        ]))
+        .expect("custom values load");
+        assert_eq!(
+            config.docker_runtime.container_log_limits,
+            ContainerLogLimits::new(50, 3).expect("limits")
+        );
+
+        for (key, value, expected) in [
+            ("SAKALA_CONTAINER_LOG_MAX_SIZE_MB", "0", "greater than zero"),
+            (
+                "SAKALA_CONTAINER_LOG_MAX_SIZE_MB",
+                "20m",
+                "must be a number",
+            ),
+            ("SAKALA_CONTAINER_LOG_MAX_SIZE_MB", "9", "between 10 and"),
+            ("SAKALA_CONTAINER_LOG_MAX_SIZE_MB", "1001", "and 1000"),
+            ("SAKALA_CONTAINER_LOG_MAX_FILES", "1", "between 2 and 10"),
+            ("SAKALA_CONTAINER_LOG_MAX_FILES", "11", "between 2 and 10"),
+        ] {
+            let error =
+                from_values(&HashMap::from([(key.to_owned(), value.to_owned())])).expect_err(key);
+            assert!(
+                error.to_string().contains(expected) && error.to_string().contains(key),
                 "{key}={value}: {error}"
             );
         }

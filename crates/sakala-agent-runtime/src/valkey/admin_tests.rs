@@ -420,6 +420,7 @@ fn node_with(docker: Docker, total_memory_mb: u64, pool: &str) -> Node {
             network_pool: pool.parse().expect("pool"),
             total_memory_mb,
             container_runtime: Some("runsc".to_owned()),
+            container_log_limits: ContainerLogLimits::new(30, 4).expect("limits"),
             command_timeout: Duration::from_secs(900),
         },
     );
@@ -496,6 +497,12 @@ async fn a_store_runs_hardened_on_its_own_network_at_a_fixed_address() {
     assert_eq!(run.value_of("--ip"), Some("10.213.0.2"));
     assert_eq!(run.value_of("--runtime"), Some("runsc"));
     assert_eq!(run.value_of("--restart"), Some("unless-stopped"));
+    assert_eq!(run.value_of("--log-driver"), Some("json-file"));
+    assert_eq!(
+        run.values_of("--log-opt"),
+        ["max-size=30m", "max-file=4"],
+        "a store's log is bounded like a workload's"
+    );
     assert!(run.args.iter().any(|arg| arg == "--read-only"));
     assert_eq!(
         run.value_of("--tmpfs"),

@@ -25,8 +25,9 @@ use sakala_agent_protocol::{
     ReconcileWorkloadAction, RuntimeCleanupTarget, SleepingPage,
 };
 use sakala_agent_runtime::{
-    CommandSpec, DockerRuntimeConfig, DockerRuntimeExecutor, ProcessOutput, ProcessOutputSink,
-    ProcessRunner, ProcessStream, ProjectDomainSuffixes, RuntimeError, health::HostCheck,
+    CommandSpec, ContainerLogLimits, DockerRuntimeConfig, DockerRuntimeExecutor, ProcessOutput,
+    ProcessOutputSink, ProcessRunner, ProcessStream, ProjectDomainSuffixes, RuntimeError,
+    health::HostCheck,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -5868,6 +5869,7 @@ async fn railpack_only_ever_runs_in_the_locked_down_sandbox() {
         ["--memory-swap", "512m"],
         ["--pids-limit", "256"],
         ["--network", "sakala-railpack"],
+        ["--log-driver", "none"],
     ] {
         assert!(
             arguments.windows(2).any(|found| found == pair),
@@ -5922,6 +5924,59 @@ async fn inspection_runs_railpack_in_the_sandbox_too() {
     assert_eq!(runner.count_commands(|spec| spec.program == "railpack"), 0);
     assert_eq!(runner.count_commands(is_sandbox), 1);
     assert_eq!(output.result["railpack"]["provider"], "node");
+}
+
+/// Every container that runs a project's code gets a bounded log: Docker's
+/// own default keeps every line, and one loop could fill the node's disk.
+#[tokio::test]
+async fn every_container_of_a_project_has_the_nodes_log_limits() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let config = DockerRuntimeConfig {
+        container_log_limits: ContainerLogLimits::new(30, 4).expect("limits"),
+        ..runtime_config(&temp)
+    };
+    let deploy_runner = Arc::new(FakeRunner::new(true));
+    let mut deploy = deploy_with_workers(queue_worker());
+    deploy.payload["release_command"] = json!("php artisan migrate --force");
+    dispatch(
+        DockerRuntimeExecutor::with_runner(config.clone(), deploy_runner.clone()),
+        &deploy,
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("deployment completes");
+    let job_runner = Arc::new(FakeRunner::new(true).with_reuse_image_labels(live_image_labels()));
+    run_job(
+        job_runner.clone(),
+        config,
+        &job_command(json!({})),
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("job");
+
+    for (kind, run) in [
+        ("web", find_command(&deploy_runner, is_web_run)),
+        ("worker", find_command(&deploy_runner, is_worker_run)),
+        ("release", find_command(&deploy_runner, is_release_run)),
+        ("job", find_command(&job_runner, is_job_run)),
+    ] {
+        let arguments = string_arguments(&run);
+        let expected = [
+            "--log-driver",
+            "json-file",
+            "--log-opt",
+            "max-size=30m",
+            "--log-opt",
+            "max-file=4",
+        ];
+        assert!(
+            arguments
+                .windows(expected.len())
+                .any(|found| found == expected),
+            "{kind}: {arguments:?}"
+        );
+    }
 }
 
 /// Images that start as root and then drop to an unprivileged user need

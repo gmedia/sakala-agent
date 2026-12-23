@@ -50,7 +50,8 @@ use super::{
 };
 use crate::{
     CommandSpec, NullOutputSink, ProcessOutput, ProcessRunner, TokioProcessRunner,
-    containers::limits::docker_cpu_value, error::describe_exit,
+    containers::{ContainerLogLimits, limits::docker_cpu_value},
+    error::describe_exit,
 };
 
 /// Carries the admin password into the container, by name only.
@@ -145,6 +146,9 @@ pub struct ValkeyAdminConfig {
     pub total_memory_mb: u64,
     /// `SAKALA_CONTAINER_RUNTIME`, the workloads' runtime, such as `runsc`.
     pub container_runtime: Option<String>,
+    /// The workloads' log bound. A store that exists keeps what it was
+    /// created with until its container is recreated.
+    pub container_log_limits: ContainerLogLimits,
     /// `SAKALA_COMMAND_TIMEOUT_SECONDS`: every command finishes inside it.
     pub command_timeout: Duration,
 }
@@ -663,6 +667,9 @@ impl DockerValkeyAdmin {
             .arg(store_host(record.subnet).to_string());
         if let Some(runtime) = &self.config.container_runtime {
             spec = spec.arg("--runtime").arg(runtime);
+        }
+        for option in self.config.container_log_limits.docker_options() {
+            spec = spec.arg(option);
         }
         spec.arg("--restart")
             .arg(RESTART_POLICY)

@@ -1166,6 +1166,111 @@ Project yang sedang menjalankan command dilewati. Batas harian ikut tersimpan di
 `dev.sakala.log-max-batch-lines`, dan `dev.sakala.log-max-total-bytes`. Lihat
 [Follower yang hilang](AGENT_API.md#follower-yang-hilang).
 
+### Log container di node
+
+Docker menyimpan salinan output setiap container di node, dan dari salinan itulah
+Agent membaca. Tanpa opsi log, driver `json-file` menyimpan semuanya tanpa batas, jadi
+satu aplikasi yang mencetak terus-menerus bisa memenuhi disk node. Agent karena itu
+membuat setiap container dengan:
+
+```text
+--log-driver json-file --log-opt max-size=20m --log-opt max-file=2
+```
+
+Angkanya dari `SAKALA_CONTAINER_LOG_MAX_SIZE_MB` dan `SAKALA_CONTAINER_LOG_MAX_FILES`
+(lihat [Configuration](CONFIGURATION.md)).
+
+| Container | Log di node |
+| --- | --- |
+| Web (setiap replika), worker, release, job | Paling banyak 40 MB per container; container release dan job dihapus begitu selesai |
+| Store Valkey | Sama |
+| Sandbox Railpack | Tidak ada (`--log-driver none`); output-nya dibaca langsung dari proses yang terhubung |
+| Container untuk menyalin file statis dan memberi label image | Tidak ada; container-nya tidak pernah dijalankan |
+
+Batas disk per project adalah jumlah replika web dan worker dikali 40 MB: 40 MB untuk
+project biasa, 200 MB untuk empat replika dengan satu worker. Selama deploy, container
+lama dan baru ada bersamaan. Pembaca yang lambat menahan file yang sudah
+dirotasi sampai selesai dibaca: satu file untuk follower yang sedang berjalan, dan
+sebanyak `max-file` untuk yang baru dipasang. Jadi sesaat bisa bertambah sampai 40 MB.
+
+Kenapa 20 MB kali 2:
+
+- `docker logs --follow` membaca file yang sedang dibukanya sampai habis, juga setelah
+  file itu dirotasi, lalu pindah ke file terbaru. Baris hanya terlewat bila Docker
+  berotasi lebih dari sekali sementara itu, artinya follower tertinggal lebih dari satu
+  file. Karena itu file yang besar lebih penting daripada file yang banyak.
+- Satu file penuh memuat lebih banyak daripada yang diterima control plane dari satu
+  follower: 4 MiB sehari untuk baris rata-rata sekitar 10 byte ke atas, atau 10 MiB per
+  deployment untuk sekitar 60 byte ke atas. `json-file` menambah sekitar 71 byte per
+  baris, dan awalan `[runtime] ` ikut dihitung dalam budget.
+- `--tail 100` untuk baris startup dan output kegagalan paling besar 9,84 MB di disk (100
+  baris berisi 16 KiB karakter kontrol). Tepat setelah rotasi, `max-file` minimal 2
+  masih menyisakan satu file penuh. Itu alasan batas bawah 10 MB dan 2 file.
+- Driver `local` menyimpan baris yang sama dalam byte lebih sedikit, tetapi aturan
+  followernya sama dan isinya biner. `journald` memakai satu rate limit untuk seluruh
+  daemon, sehingga satu project yang berisik menghilangkan baris project lain.
+
+Yang bisa terlewat karena rotasi, semuanya hanya pada output yang membanjir:
+
+- Bagian tengah banjir, saat container mencetak lebih cepat daripada follower membaca.
+  Awal dan akhirnya tetap terkirim, selama budget log belum habis. Diukur dengan 1 juta
+  baris 100 karakter secepat mungkin: 113 ribu baris pertama (12 MB) utuh, lalu ada
+  bagian yang terlewat, dan baris terakhir sebelum crash sampai. Log daemon mencatat
+  `file rotations were missed while following logs`.
+- Baris yang ditulis selagi container belum punya follower, misalnya setelah wake atau
+  crash, bila lebih dari satu file ditulis sebelum putaran worker kesehatan berikutnya
+  (default 30 detik).
+
+Satu hal yang mirip tetapi bukan akibat rotasi: Docker membaca stdout dan stderr lewat
+dua jalur. Aplikasi yang membanjiri stdout lalu menulis error di stderr bisa tercatat
+dengan error itu ratusan baris sebelum akhir log, sehingga `--tail 100` pada deploy yang
+gagal tidak memuatnya. Itu terjadi juga tanpa batas log.
+
+Tidak ada baris yang terkirim dua kali: follower berikutnya melanjutkan dari timestamp
+baris terakhir, bukan dari posisi di file. Restart Agent dan restart Docker tidak
+mengubah batas ini, karena opsi log melekat pada container.
+
+#### Umur baris
+
+Batas ini ukuran, bukan umur. Docker tidak punya batas umur untuk `json-file`, dan
+Agent, yang berjalan tanpa root, tidak bisa membuka file lognya. Container yang jarang
+mencetak, atau project yang tidur berbulan-bulan, menyimpan baris lamanya sampai
+container-nya diganti atau dihapus. Yang mengganti container: deploy, termasuk deploy
+ulang yang [memakai ulang image](#memakai-ulang-image) tanpa build. Yang menghapusnya:
+`StopProject`. `SleepProject`, `WakeProject`, dan `RestartProject` memakai container
+yang sama, jadi log-nya ikut tetap.
+
+Agent sengaja tidak membuat ulang container saat project tidur. Itu akan menghapus file
+yang ditulis aplikasi ke dalam container pada node dengan `runc`, dan bergantung pada
+salinan sempurna dari environment, network, dan batasnya setiap kali project tidur. Bila
+node perlu batas umur, kerjakan dari host sebagai root: file yang sudah dirotasi
+(`*-json.log.1` dan seterusnya) boleh dihapus kapan saja, dan file yang sedang dipakai
+hanya boleh dipotong selagi container-nya berhenti. Memotong file milik container yang
+berjalan merusak pembacaan follower.
+
+#### Container yang sudah ada
+
+Docker menetapkan opsi log saat container dibuat, dan tidak bisa mengubahnya sesudah itu.
+Agent tidak me-restart atau mengganti container penyewa untuk menerapkan batas baru;
+container lama mendapatkannya pada deploy berikutnya. Untuk mencari yang belum berbatas:
+
+```bash
+docker ps --all --quiet --filter label=dev.sakala.agent-id | xargs -r docker inspect \
+  --format '{{.Name}} {{.State.Status}} max-size={{index .HostConfig.LogConfig.Config "max-size"}}'
+```
+
+- Container yang berjalan: deploy ulang project-nya, tanpa build bila image-nya masih
+  ada. Sampai saat itu log-nya tetap tanpa batas, jadi pantau ukurannya.
+- Container project yang tidur: deploy ulang, atau sebagai root kosongkan file di
+  `docker inspect --format '{{.LogPath}}'` selagi container berstatus `exited`. Yang
+  hilang hanya salinan log di node. Opsi log-nya tetap tanpa batas sampai deploy
+  berikutnya.
+- Store Valkey: mendapat batas saat container-nya dibuat ulang, misalnya karena
+  `SAKALA_VALKEY_IMAGE` berganti.
+
+`log-opts` di `/etc/docker/daemon.json` hanya menjadi default untuk container baru, dan
+nilai dari Agent mengalahkannya.
+
 ## Payload
 
 Lihat `examples/commands/deploy-project.json`. `builder=auto` memilih root Dockerfile bila tersedia dan Railpack bila tidak tersedia. Dockerfile pada subdirectory dan manual command belum didukung.
@@ -1192,6 +1297,15 @@ bersama lewat nama, project A gagal menjangkau project B dan workload lama lewat
 nama maupun IP, worker berkala menyambungkan ulang Caddy yang dibuat ulang,
 `StopProject` menghapus network A dan memutus Caddy, serta startup menyambungkan
 ulang Caddy dan menghapus network yang kosong.
+
+Batas log container diuji dengan cara yang sama, dengan resource berawalan
+`sakala-smlim-`: container yang mencetak melewati beberapa rotasi dilaporkan baris demi
+baris, juga setelah restart, dan container serta job yang membanjir lalu gagal tetap
+melaporkan pesan terakhirnya:
+
+```bash
+cargo test -p sakala-agent-runtime --test container_log_limits_smoke_test -- --ignored --nocapture
+```
 
 Perilaku Docker dan `wget` diuji sungguhan oleh smoke test opt-in. Test ini menjalankan executor dan reporter asli terhadap daemon lokal, hanya checkout Git dan build image yang diganti, serta hanya membuat dan menghapus resource berawalan `sakala-agent-sm`:
 
