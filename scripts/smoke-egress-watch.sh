@@ -211,7 +211,7 @@ if [ -n "$runsc_address" ]; then
         --arg a "$runsc_address"
 fi
 check "the whole minute was observed and nothing was lost" \
-    '.last_minute.observed_seconds >= 59 and .last_minute.lost_events == 0'
+    '.last_minute.observed_seconds == 60 and .last_minute.lost_events == 0'
 if grep -qF -e "$target" -e "$name_server" "$summary" ||
     sudo journalctl --no-pager -u "$unit" | grep -qF -e "$target" -e "$name_server"; then
     fail "a destination address was written"
@@ -251,7 +251,9 @@ docker exec app /work/flood 1000 8
 sudo sysctl -q "net.netfilter.nf_conntrack_max=$limit"
 next_window
 jq -c '{last_minute, refused_new_conns, conntrack_entries, conntrack_max}' "$summary"
-check "refused connections are reported" '.refused_new_conns > 1000'
+# Most of them already fail in the container: its namespace has a table of its
+# own, with the same limit.
+check "refused connections are reported" '.refused_new_conns > 100'
 
 step "cost under a flood, watcher and conntrack together, in percent of one CPU"
 usage() { systemctl show -p CPUUsageNSec --value "$unit"; }

@@ -217,13 +217,15 @@ fn coverage(minutes: &[SealedMinute], ended_at: OffsetDateTime) -> EgressCoverag
     EgressCoverage {
         started_at: minutes.first().map_or(ended_at, |minute| minute.started_at),
         ended_at,
-        observed_seconds: minutes
-            .iter()
-            .map(|minute| minute.observed)
-            .sum::<Duration>()
-            .as_secs(),
+        observed_seconds: whole_seconds(minutes.iter().map(|minute| minute.observed).sum()),
         lost_events: minutes.iter().map(|minute| minute.lost_events).sum(),
     }
+}
+
+/// To the nearest second: the timer drifts by milliseconds, and a full minute
+/// that reads as 59 would look like a gap.
+fn whole_seconds(duration: Duration) -> u64 {
+    (duration + Duration::from_millis(500)).as_secs()
 }
 
 /// `None` when the source opened nothing in these minutes.
@@ -310,6 +312,13 @@ mod tests {
     fn only_source(summary: &EgressSummary) -> &EgressSource {
         assert_eq!(summary.sources.len(), 1);
         &summary.sources[0]
+    }
+
+    #[test]
+    fn a_minute_a_few_milliseconds_short_is_whole_and_a_second_is_a_gap() {
+        assert_eq!(whole_seconds(Duration::from_millis(59_993)), 60);
+        assert_eq!(whole_seconds(Duration::from_millis(60_007)), 60);
+        assert_eq!(whole_seconds(Duration::from_millis(58_990)), 59);
     }
 
     #[test]

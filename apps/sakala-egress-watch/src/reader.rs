@@ -6,7 +6,7 @@ use tokio::{
     io::{self, AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Events are read in blocks, not one line at a time.
 const READ_BYTES: usize = 64 * 1_024;
@@ -15,6 +15,9 @@ const READ_BYTES: usize = 64 * 1_024;
 /// events is in the summary, so the log keeps only the first lines.
 const MAX_LOGGED_LINES: usize = 5;
 const MAX_LOGGED_CHARACTERS: usize = 200;
+
+/// How `conntrack` starts a message that is no problem.
+const NOTICE: &str = "NOTICE";
 
 /// How long a child gets to end after it closed its output.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -89,6 +92,10 @@ async fn log_messages(stderr: ChildStderr) {
             .chars()
             .take(MAX_LOGGED_CHARACTERS)
             .collect::<String>();
-        warn!(message_from = "conntrack", detail = %message, "conntrack reported a problem");
+        if message.starts_with(NOTICE) {
+            info!(detail = %message, "conntrack said");
+        } else {
+            warn!(detail = %message, "conntrack reported a problem");
+        }
     }
 }

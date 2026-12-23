@@ -51,7 +51,7 @@ Container dengan capability `NET_RAW` bisa memalsukan alamat asal. Workload Saka
 | --- | --- |
 | `conntrack` mati, atau belum terpasang | Dijalankan lagi setelah 1 detik, lalu berlipat dua sampai 30 detik. `observed_seconds` turun di bawah 60, jadi celahnya terlihat. |
 | Buffer event penuh (`ENOBUFS`) | `conntrack` lanjut membaca. Jumlah event yang hilang dibaca dari kernel (`Drops` di `/proc/net/netlink`) dan dilaporkan sebagai `lost_events`; `null` berarti jumlahnya tidak bisa dibaca. |
-| Tabel conntrack penuh | Koneksi baru ditolak kernel tanpa event. Jumlahnya, dari `conntrack -S`, dilaporkan sebagai `node.refused_new_conns`, di samping `conntrack_entries` dan `conntrack_max`. |
+| Tabel conntrack penuh | Koneksi baru ditolak kernel tanpa event. Jumlahnya, dari `conntrack -S`, dilaporkan sebagai `node.refused_new_conns`, di samping `conntrack_entries` dan `conntrack_max`. Network namespace container punya tabel sendiri dengan batas yang sama; yang ditolak di sana tidak pernah sampai ke node dan tidak terhitung. |
 | Docker restart | Pemantau tidak bergantung pada Docker dan terus menghitung. Alamat container bisa berganti; aturan di atas yang menjaganya. |
 | Satu container memindai terus | Per alamat dan menit dicatat paling banyak 2.048 pasangan dan 256 port; sisanya hanya dihitung jumlahnya, dan `distinct_capped` menjadi `true`. Paling banyak 256 alamat container; koneksi dari alamat di atas itu masuk `untracked_new_conns`. |
 | `summary.json` tidak ada, terpotong, lebih tua dari 150 detik, versinya lain, atau angkanya bertentangan | Heartbeat tetap terkirim tanpa `workloads.egress`. Agent mencatat satu WARN per rentetan kegagalan. |
