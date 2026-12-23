@@ -22,13 +22,14 @@ const DRIVER: &str = "json-file";
 /// Default of `SAKALA_CONTAINER_LOG_MAX_SIZE_MB`. A follower that falls behind
 /// a flood still reads one whole file, and a full file holds more than the
 /// control plane takes of a container's output: 4 MiB a day when lines average
-/// 6 bytes or more, or 10 MiB per deployment from 56 bytes (`json-file` adds
-/// about 70 bytes to each line).
+/// about 10 bytes or more, or 10 MiB per deployment from about 60 bytes.
+/// `json-file` adds some 71 bytes to each line, and the Agent's `[runtime] `
+/// prefix counts against the budget.
 pub const DEFAULT_CONTAINER_LOG_MAX_SIZE_MB: u32 = 20;
 
 /// One file must hold the 100 lines a failed deployment reports, at their
 /// worst: Docker cuts lines at 16 KiB and `json-file` writes a control
-/// character as six bytes, which makes 9.9 MB.
+/// character as six bytes, which makes 9.84 MB.
 pub const MIN_CONTAINER_LOG_MAX_SIZE_MB: u32 = 10;
 
 /// Keeps a slip of the keyboard from turning the bound off in practice.

@@ -1189,8 +1189,9 @@ Angkanya dari `SAKALA_CONTAINER_LOG_MAX_SIZE_MB` dan `SAKALA_CONTAINER_LOG_MAX_F
 
 Batas disk per project adalah jumlah replika web dan worker dikali 40 MB: 40 MB untuk
 project biasa, 200 MB untuk empat replika dengan satu worker. Selama deploy, container
-lama dan baru ada bersamaan. Pembaca yang lambat bisa menahan satu file yang sudah
-dirotasi sampai selesai dibaca, jadi sesaat bisa bertambah 20 MB.
+lama dan baru ada bersamaan. Pembaca yang lambat menahan file yang sudah
+dirotasi sampai selesai dibaca: satu file untuk follower yang sedang berjalan, dan
+sebanyak `max-file` untuk yang baru dipasang. Jadi sesaat bisa bertambah sampai 40 MB.
 
 Kenapa 20 MB kali 2:
 
@@ -1199,9 +1200,10 @@ Kenapa 20 MB kali 2:
   berotasi lebih dari sekali sementara itu, artinya follower tertinggal lebih dari satu
   file. Karena itu file yang besar lebih penting daripada file yang banyak.
 - Satu file penuh memuat lebih banyak daripada yang diterima control plane dari satu
-  follower: 4 MiB sehari untuk baris rata-rata 6 byte ke atas, atau 10 MiB per
-  deployment untuk 56 byte ke atas. `json-file` menambah sekitar 70 byte per baris.
-- `--tail 100` untuk baris startup dan output kegagalan paling besar 9,9 MB di disk (100
+  follower: 4 MiB sehari untuk baris rata-rata sekitar 10 byte ke atas, atau 10 MiB per
+  deployment untuk sekitar 60 byte ke atas. `json-file` menambah sekitar 71 byte per
+  baris, dan awalan `[runtime] ` ikut dihitung dalam budget.
+- `--tail 100` untuk baris startup dan output kegagalan paling besar 9,84 MB di disk (100
   baris berisi 16 KiB karakter kontrol). Tepat setelah rotasi, `max-file` minimal 2
   masih menyisakan satu file penuh. Itu alasan batas bawah 10 MB dan 2 file.
 - Driver `local` menyimpan baris yang sama dalam byte lebih sedikit, tetapi aturan
@@ -1290,6 +1292,12 @@ yang hanya membuat resource berawalan `sakala-netiso-` dan tidak membangun image
 cargo test -p sakala-agent-runtime --test project_network_smoke_test -- --ignored --nocapture
 ```
 
+Test ini membuktikan Caddy menjangkau dua project dan workload lama di network
+bersama lewat nama, project A gagal menjangkau project B dan workload lama lewat
+nama maupun IP, worker berkala menyambungkan ulang Caddy yang dibuat ulang,
+`StopProject` menghapus network A dan memutus Caddy, serta startup menyambungkan
+ulang Caddy dan menghapus network yang kosong.
+
 Batas log container diuji dengan cara yang sama, dengan resource berawalan
 `sakala-smlim-`: container yang mencetak melewati beberapa rotasi dilaporkan baris demi
 baris, juga setelah restart, dan container serta job yang membanjir lalu gagal tetap
@@ -1298,12 +1306,6 @@ melaporkan pesan terakhirnya:
 ```bash
 cargo test -p sakala-agent-runtime --test container_log_limits_smoke_test -- --ignored --nocapture
 ```
-
-Test ini membuktikan Caddy menjangkau dua project dan workload lama di network
-bersama lewat nama, project A gagal menjangkau project B dan workload lama lewat
-nama maupun IP, worker berkala menyambungkan ulang Caddy yang dibuat ulang,
-`StopProject` menghapus network A dan memutus Caddy, serta startup menyambungkan
-ulang Caddy dan menghapus network yang kosong.
 
 Perilaku Docker dan `wget` diuji sungguhan oleh smoke test opt-in. Test ini menjalankan executor dan reporter asli terhadap daemon lokal, hanya checkout Git dan build image yang diganti, serta hanya membuat dan menghapus resource berawalan `sakala-agent-sm`:
 
