@@ -29,6 +29,8 @@ target=198.51.100.7
 name_server=198.51.100.53
 project=ff66ed4a-6303-4be6-8ef4-63c28b112680
 deployment=4f1f21ef-730d-42d5-a46d-d965353cb993
+next_project=33333333-3333-4333-8333-333333333333
+next_deployment=44444444-4444-4444-8444-444444444444
 runsc_project=11111111-1111-4111-8111-111111111111
 runsc_deployment=22222222-2222-4222-8222-222222222222
 # The capabilities the agent leaves a workload; NET_RAW is not among them.
@@ -221,7 +223,8 @@ sudo -u nobody head -c 1 "$summary" >/dev/null || fail "another user cannot read
 (
     cd "$repository"
     EGRESS_SMOKE_SUMMARY=$summary EGRESS_SMOKE_AGENT=$agent EGRESS_SMOKE_DEPLOYMENT=$deployment \
-        cargo test -q -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture
+        cargo test -q -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture \
+        a_real_heartbeat
 )
 
 step "conntrack dies, then Docker restarts"
@@ -269,11 +272,20 @@ jq -c '{last_minute, conntrack_entries, sources: [.sources[].last_minute | del(.
 check "a flood is marked as capped" 'any(.sources[]; .last_minute.distinct_capped)'
 
 step "Docker gives a removed project's addresses to the next one"
+docker exec app python /work/scan.py "$target" 1 1200
 docker rm -f app router >/dev/null
 docker network rm "sakala-project-$project" >/dev/null
-create_network "$project"
-start_workload app "$project" "$deployment"
-printf 'before %s, after %s\n' "$app_address" "$(address app)"
+create_network "$next_project"
+start_workload next-app "$next_project" "$next_deployment"
+printf 'before %s, after %s\n' "$app_address" "$(address next-app)"
+[ "$(address next-app)" = "$app_address" ] || fail "the address was not reused, so nothing is shown"
+next_window
+(
+    cd "$repository"
+    EGRESS_SMOKE_SUMMARY=$summary EGRESS_SMOKE_AGENT=$agent EGRESS_SMOKE_NEXT_PROJECT=$next_project \
+        cargo test -q -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture \
+        a_project_that_took_over
+)
 
 sudo systemctl stop "$unit"
 [ ! -e "$summary" ] || fail "the summary outlived the service"

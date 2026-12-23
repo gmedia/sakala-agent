@@ -17,7 +17,8 @@ use uuid::Uuid;
 use super::RepositoryCredential;
 use crate::logs::redactor::ValueRedactor;
 
-/// One bridge network of the node.
+/// One bridge network of the node. A project's network that this agent does not
+/// manage is not listed, so its addresses have no known owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeNetwork {
     /// `None` for a network that is not a project's, such as the router's.

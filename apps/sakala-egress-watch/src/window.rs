@@ -30,10 +30,6 @@ const MINUTES: usize = 10;
 /// minute.
 pub const MAX_PAIRS_PER_MINUTE: usize = 2_048;
 
-/// Ports counted by name per source and minute. A source that uses more has no
-/// meaningful top ports.
-const MAX_PORTS_PER_MINUTE: usize = 256;
-
 /// Container addresses followed per minute.
 pub const MAX_SOURCES: usize = 256;
 
@@ -82,7 +78,8 @@ struct LiveSource {
     new_conns: u64,
     pairs: HashSet<PairKey>,
     capped: bool,
-    ports: HashMap<PortKey, u64>,
+    /// Connections per port. A minute never holds more than 32 bits of them.
+    ports: HashMap<PortKey, u32>,
 }
 
 /// One source during a minute that ended.
@@ -91,7 +88,7 @@ struct SealedSource {
     new_conns: u64,
     pairs: Box<[PairKey]>,
     capped: bool,
-    ports: Box<[(PortKey, u64)]>,
+    ports: Box<[(PortKey, u32)]>,
 }
 
 /// What the kernel and the event reader said about a minute.
@@ -152,8 +149,10 @@ impl Windows {
         let port = port_key(event.port);
         if port != PORTLESS {
             if let Some(count) = source.ports.get_mut(&port) {
-                *count += 1;
-            } else if source.ports.len() < MAX_PORTS_PER_MINUTE {
+                *count = count.saturating_add(1);
+            } else if source.ports.len() < MAX_PAIRS_PER_MINUTE {
+                // A new port is a new pair as well, so `capped` is set before
+                // a port is left out.
                 source.ports.insert(port, 1);
             }
         }
@@ -263,7 +262,7 @@ fn source_window(minutes: &[SealedMinute], address: Ipv4Addr) -> Option<EgressSo
 fn top_ports(sources: &[&SealedSource]) -> Vec<EgressPort> {
     let mut totals = HashMap::<PortKey, u64>::new();
     for (port, count) in sources.iter().flat_map(|source| source.ports.iter()) {
-        *totals.entry(*port).or_default() += count;
+        *totals.entry(*port).or_default() += u64::from(*count);
     }
     let mut totals = totals.into_iter().collect::<Vec<_>>();
     totals.sort_unstable_by(|(port_a, count_a), (port_b, count_b)| {
@@ -338,6 +337,36 @@ mod tests {
         assert_eq!(window.counts.distinct_dst_ports, 1_000);
         assert!(!window.counts.distinct_capped);
         assert_eq!(window.counts.top_dst_ports.len(), MAX_TOP_DESTINATION_PORTS);
+    }
+
+    #[test]
+    fn junk_ports_cannot_hide_the_scanned_port() {
+        let mut windows = Windows::new(at(0));
+        for port in 0..256 {
+            windows.record(&tcp(7, 10_000 + port), at(1));
+        }
+        for host in 0..1_700 {
+            windows.record(&tcp(host, 22), at(1));
+        }
+
+        let summary = windows.seal(at(60), quality());
+        let counts = &only_source(&summary).last_minute.counts;
+
+        assert_eq!(counts.top_dst_ports[0].port, 22);
+        assert_eq!(counts.top_dst_ports[0].new_conns, 1_700);
+        assert!(!counts.distinct_capped);
+    }
+
+    #[test]
+    fn a_port_left_out_is_never_silent() {
+        let mut windows = Windows::new(at(0));
+        for port in 0..MAX_PAIRS_PER_MINUTE as u16 {
+            windows.record(&tcp(7, 10_000 + port), at(1));
+        }
+        windows.record(&tcp(7, 22), at(1));
+
+        let summary = windows.seal(at(60), quality());
+        assert!(only_source(&summary).last_minute.counts.distinct_capped);
     }
 
     #[test]
@@ -503,7 +532,7 @@ mod tests {
                     windows.record(
                         &Event {
                             source: Ipv4Addr::from_bits(APP.to_bits() + source),
-                            ..tcp(minute * 5_000 + destination, (destination % 300) as u16 + 1)
+                            ..tcp(minute * 5_000 + destination, destination as u16 + 1)
                         },
                         now,
                     );

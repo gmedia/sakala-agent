@@ -53,9 +53,10 @@ const MAX_SUMMARY_BYTES: u64 = 1_024 * 1_024;
 const MAX_PLAUSIBLE_COUNT: u64 = u32::MAX as u64;
 
 /// How long the watcher may take to see a connection: an event of a container
-/// that stopped can be stamped this much later than it happened. What started
+/// that stopped waits in the watcher's buffer and is stamped when it is read,
+/// within a few seconds even for the largest buffer it accepts. What started
 /// less than this before the first connection is not certain to have opened it.
-const ATTRIBUTION_MARGIN: time::Duration = time::Duration::seconds(2);
+const ATTRIBUTION_MARGIN: time::Duration = time::Duration::seconds(10);
 
 /// How long reading the file and asking Docker may take together.
 fn read_timeout() -> Duration {

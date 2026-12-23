@@ -166,8 +166,8 @@ async fn each_address_of_a_project_network_has_its_owner() {
                 "10.78.0.0/24".to_owned()
             ),
             (None, "10.79.0.0/24".to_owned()),
-            (None, "10.80.0.0/24".to_owned()),
-        ]
+        ],
+        "the network of another agent has no known owner"
     );
     let project = &networks[0];
     assert_eq!(project.created_at, at(CREATED), "to the nanosecond");
@@ -212,7 +212,7 @@ async fn something_removed_in_between_does_not_fail_the_lookup_but_docker_does()
             gone: Some(gone),
             ..node()
         });
-        assert_eq!(networks(runner).await.expect(gone).len(), 3);
+        assert_eq!(networks(runner).await.expect(gone).len(), 2);
     }
 
     let runner = Arc::new(ScriptedRunner {

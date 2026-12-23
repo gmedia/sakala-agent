@@ -1891,12 +1891,12 @@ Isi setiap hitungan:
 
 | Field | Tipe | Arti |
 | --- | --- | --- |
-| `new_conns` | integer ≥ 0 | Koneksi baru, berhasil maupun tidak. Koneksi yang ditolak filter egress **tidak** terhitung. |
+| `new_conns` | integer ≥ 0 | Koneksi baru, berhasil maupun tidak. Koneksi yang ditolak filter egress **tidak** terhitung, misalnya ke rentang privat dan TCP 25. |
 | `distinct_dst_ips` | integer ≥ 0 | Alamat tujuan yang berbeda. |
 | `distinct_dst_pairs` | integer ≥ 0 | Pasangan alamat dan port yang berbeda. Angka tinggi dengan sedikit alamat berarti pemindaian port; dengan banyak alamat berarti pemindaian host. |
 | `distinct_dst_ports` | integer ≥ 0 | Pasangan protokol dan port yang berbeda. |
-| `distinct_capped` | boolean | `true` bila catatan penuh, sehingga ketiga angka berbeda di atas adalah batas bawah. `new_conns` tetap tepat. |
-| `top_dst_ports` | list, 0–5 item | Port dengan koneksi terbanyak: `{ protocol: "tcp" \| "udp" \| "other", port: 0–65535, new_conns }`. Protokol tanpa port, misalnya ICMP, memakai `other` dan port 0. |
+| `distinct_capped` | boolean | `true` bila catatan penuh, sehingga ketiga angka berbeda di atas adalah batas bawah dan `top_dst_ports` bisa melewatkan port yang baru dipakai setelahnya. `new_conns` tetap tepat. |
+| `top_dst_ports` | list, 0–5 item | Port dengan koneksi terbanyak: `{ protocol: "tcp" \| "udp" \| "other", port: 0–65535, new_conns }`. `other` adalah protokol lain yang punya port, misalnya SCTP. Lalu lintas tanpa port, misalnya ICMP, tidak masuk list ini maupun `distinct_dst_ports`, tetapi terhitung di `new_conns`, alamat, dan pasangan. |
 
 Cara Agent mengisinya:
 

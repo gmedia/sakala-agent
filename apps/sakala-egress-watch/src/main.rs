@@ -41,11 +41,14 @@ struct Cli {
     output: PathBuf,
 
     /// Kernel buffer for events that were not read yet, in bytes.
+    ///
+    /// Events get their time when they are read, so the largest buffer must
+    /// drain well within the margin the agent keeps before it names an owner.
     #[arg(
         long,
         env = "SAKALA_EGRESS_WATCH_BUFFER_BYTES",
         default_value_t = 8 * 1_024 * 1_024,
-        value_parser = clap::value_parser!(u32).range(262_144..=134_217_728)
+        value_parser = clap::value_parser!(u32).range(262_144..=33_554_432)
     )]
     buffer_bytes: u32,
 

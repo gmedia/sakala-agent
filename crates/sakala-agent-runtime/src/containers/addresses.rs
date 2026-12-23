@@ -137,8 +137,8 @@ fn docker_time(value: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(value.trim(), &Rfc3339).ok()
 }
 
-/// Every bridge network of the node. Only those labelled for `agent_id` and a
-/// project have an owner.
+/// The bridge networks of the node, without those of projects that `agent_id`
+/// does not manage.
 pub(crate) async fn networks(
     runner: &dyn ProcessRunner,
     agent_id: &str,
@@ -198,6 +198,9 @@ fn runtime_network(
     holders: &HashMap<String, HolderRow>,
 ) -> Option<RuntimeNetwork> {
     let project_id = owner(network, agent_id);
+    if project_id.is_none() && network.kind == PROJECT_NETWORK_KIND {
+        return None;
+    }
     Some(RuntimeNetwork {
         project_id,
         created_at: docker_time(&network.created)?,

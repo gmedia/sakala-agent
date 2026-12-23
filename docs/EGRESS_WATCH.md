@@ -37,9 +37,11 @@ Yang dihitung adalah koneksi baru, bukan paket. Banjir UDP ke satu alamat dan po
 
 Docker memberikan alamat container yang berhenti kepada container berikutnya. Ringkasan karena itu menyertakan `first_seen_at`, waktu koneksi pertama alamat itu di setiap jendela, dan Agent membandingkannya dengan inventaris Docker:
 
-- **Project** disebut hanya bila network project itu dibuat paling sedikit 2 detik sebelum koneksi pertama. Satu network hanya milik satu project dan tetap ada selama project tidur, jadi semua alamat di dalamnya pasti milik project itu, container mana pun yang memegangnya.
-- **Deployment, replika, dan proses** disebut hanya bila container yang memegang alamat itu juga sudah berjalan paling sedikit 2 detik sebelum koneksi pertama. Bila tidak, item hanya menyebut project, dengan `deployment_id` dan `replica` bernilai `null`. Hal yang sama berlaku untuk container job, release, dan container yang sudah hilang.
+- **Project** disebut hanya bila network project itu dibuat paling sedikit 10 detik sebelum koneksi pertama. Satu network hanya milik satu project dan tetap ada selama project tidur, jadi semua alamat di dalamnya pasti milik project itu, container mana pun yang memegangnya.
+- **Deployment, replika, dan proses** disebut hanya bila container yang memegang alamat itu juga sudah berjalan paling sedikit 10 detik sebelum koneksi pertama. Bila tidak, item hanya menyebut project, dengan `deployment_id` dan `replica` bernilai `null`. Hal yang sama berlaku untuk container job, release, dan container yang sudah hilang.
 - **Angka 10 menit** dikirim `null` bila network project lebih muda dari koneksi pertama di jendela itu, karena sebagian angkanya bisa milik pemakai alamat sebelumnya.
+- Sepuluh detik itu memberi waktu untuk event yang masih antre di buffer, karena waktunya dicatat saat dibaca. Akibatnya, menit pertama project yang network-nya baru dibuat bisa tidak bernama.
+- Network project berlabel agent lain, misalnya setelah `SAKALA_AGENT_ID` diganti, juga dianggap tidak pasti.
 - Yang tidak pasti masuk `node.unattributed_new_conns` dan tidak pernah dibebankan ke project.
 - Router dan container platform lain tidak dilaporkan.
 
@@ -53,7 +55,7 @@ Container dengan capability `NET_RAW` bisa memalsukan alamat asal. Workload Saka
 | Buffer event penuh (`ENOBUFS`) | `conntrack` lanjut membaca. Jumlah event yang hilang dibaca dari kernel (`Drops` di `/proc/net/netlink`) dan dilaporkan sebagai `lost_events`; `null` berarti jumlahnya tidak bisa dibaca. |
 | Tabel conntrack penuh | Koneksi baru ditolak kernel tanpa event. Jumlahnya, dari `conntrack -S`, dilaporkan sebagai `node.refused_new_conns`, di samping `conntrack_entries` dan `conntrack_max`. Network namespace container punya tabel sendiri dengan batas yang sama; yang ditolak di sana tidak pernah sampai ke node dan tidak terhitung. |
 | Docker restart | Pemantau tidak bergantung pada Docker dan terus menghitung. Alamat container bisa berganti; aturan di atas yang menjaganya. |
-| Satu container memindai terus | Per alamat dan menit dicatat paling banyak 2.048 pasangan dan 256 port; sisanya hanya dihitung jumlahnya, dan `distinct_capped` menjadi `true`. Paling banyak 256 alamat container; koneksi dari alamat di atas itu masuk `untracked_new_conns`. |
+| Satu container memindai terus | Per alamat dan menit dicatat paling banyak 2.048 pasangan dan 2.048 port; sisanya hanya dihitung jumlahnya, dan `distinct_capped` menjadi `true`. Paling banyak 256 alamat container; koneksi dari alamat di atas itu masuk `untracked_new_conns`. |
 | `summary.json` tidak ada, terpotong, lebih tua dari 150 detik, versinya lain, atau angkanya bertentangan | Heartbeat tetap terkirim tanpa `workloads.egress`. Agent mencatat satu WARN per rentetan kegagalan. |
 | Docker tidak menjawab saat Agent mencocokkan alamat | Sama seperti di atas, dan ringkasan yang sama dicoba lagi di heartbeat berikutnya. |
 | Jam node mundur lebih dari 0,5 detik | Hitungan yang ada dibuang, karena umurnya tidak bisa dipercaya lagi. |
@@ -81,7 +83,7 @@ Agent membaca `summary.json` sebagai user-nya sendiri; file itu bermode 0644.
 | --- | --- | --- |
 | `SAKALA_EGRESS_WATCH_CONNTRACK` | `/usr/sbin/conntrack` | Binary `conntrack`. |
 | `SAKALA_EGRESS_WATCH_OUTPUT` | `/run/sakala-egress-watch/summary.json` | File ringkasan. Folder induknya harus ada dan bisa ditulis. |
-| `SAKALA_EGRESS_WATCH_BUFFER_BYTES` | `8388608` | Buffer socket event, antara 256 KiB dan 128 MiB. Naikkan bila `lost_events` sering di atas 0. |
+| `SAKALA_EGRESS_WATCH_BUFFER_BYTES` | `8388608` | Buffer socket event, antara 256 KiB dan 32 MiB. Naikkan bila `lost_events` sering di atas 0. Batas atasnya menjaga supaya antrean habis terbaca dalam 10 detik yang dipakai Agent saat menentukan pemilik. |
 | `SAKALA_EGRESS_WATCH_LOG_LEVEL` | `info` | Filter log. |
 
 Setelan pertama sampai ketiga juga tersedia sebagai flag; lihat `sakala-egress-watch --help`.
@@ -99,7 +101,7 @@ Pemantau dan `conntrack` bersama-sama, persen dari satu CPU, diukur CI (runner G
 
 Di laptop WSL yang lebih lambat, 5.000 per detik memakai 19%. Di sana sekitar 12.400 per detik, laju tertinggi yang tercapai, menghilangkan 1.417 dari 125.071 event, dan `lost_events` melaporkan tepat angka itu.
 
-Memori proses pemantau sekitar 4 MB saat biasa. Keadaan terburuk, yaitu 256 container yang semuanya memenuhi batas catatan selama 10 menit, memakai 70 MB dan 0,4 detik CPU per menit untuk menyusun ringkasan sebesar 214 KB. `MemoryMax=192M` di unit memberi ruang di atas itu.
+Memori proses pemantau sekitar 4 MB saat biasa. Keadaan terburuk, yaitu 256 container yang semuanya memenuhi batas catatan selama 10 menit, memakai 113 MB dan sekitar 0,5 detik CPU per menit untuk menyusun ringkasan sebesar 214 KB. `MemoryMax=256M` di unit memberi ruang di atas itu.
 
 ## Kenapa `conntrack`, bukan crate netlink
 
@@ -107,7 +109,7 @@ Memori proses pemantau sekitar 4 MB saat biasa. Keadaan terburuk, yaitu 256 cont
 
 ## Batas
 
-- **Filter egress menyembunyikan pemindaian yang ditolaknya.** Selama pembatas laju di `sakala-deployment` hanya mencatat (mode audit), semua percobaan terlihat. Setelah ia menolak, percobaan yang ditolak tidak menjadi event, jadi ambang yang lebih tinggi dari pembatas itu tidak akan pernah tercapai di laporan ini. Pakai counter filter untuk melihat yang ditolak.
+- **Filter egress menyembunyikan pemindaian yang ditolaknya.** Pemblokiran tujuan dan pembatas laju di `sakala-deployment` punya mode sendiri-sendiri. Bila pemblokiran sudah `enforce`, percobaan ke rentang privat, ke port node, dan ke TCP 25 tidak pernah terlihat di laporan ini, walaupun pembatas lajunya masih `audit`; laporan yang bersih bukan bukti tidak ada pemindaian ke jaringan privat. Setelah pembatas laju ikut menolak, percobaan ke tujuan publik yang ditolak tidak menjadi event, jadi ambang yang lebih tinggi dari pembatas itu tidak akan pernah tercapai di laporan ini. Pakai counter filter untuk melihat yang ditolak.
 - Alamat, port, dan pasangan yang berbeda di atas batas catatan adalah batas bawah, ditandai `distinct_capped`.
 - Angka 10 menit bergerak per menit, bukan per detik.
 - Penyebaran pelan di bawah ambang lapor tidak masuk daftar, tetapi tetap dihitung di `node.new_conns`.

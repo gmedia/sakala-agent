@@ -5,7 +5,7 @@
 //! ```text
 //! EGRESS_SMOKE_SUMMARY=/run/sakala-egress-watch/summary.json \
 //! EGRESS_SMOKE_AGENT=smoke EGRESS_SMOKE_DEPLOYMENT=<uuid> \
-//! cargo test -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture
+//! cargo test -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture a_real
 //! ```
 
 use std::{
@@ -33,9 +33,8 @@ fn setting(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
-#[tokio::test]
-#[ignore = "needs a running sakala-egress-watch and Docker"]
-async fn a_real_heartbeat_names_the_container_behind_the_connections() {
+/// The report in the first heartbeat of a worker that reads the real node.
+async fn reported() -> WorkloadEgressReport {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(204))
@@ -79,8 +78,13 @@ async fn a_real_heartbeat_names_the_container_behind_the_connections() {
         .expect("a heartbeat the contract accepts");
     let egress = &heartbeat.metadata["workloads"]["egress"];
     println!("{}", serde_json::to_string_pretty(egress).expect("json"));
-    let report = serde_json::from_value::<WorkloadEgressReport>(egress.clone())
-        .expect("the heartbeat carries the report");
+    serde_json::from_value(egress.clone()).expect("the heartbeat carries the report")
+}
+
+#[tokio::test]
+#[ignore = "needs a running sakala-egress-watch and Docker"]
+async fn a_real_heartbeat_names_the_container_behind_the_connections() {
+    let report = reported().await;
     let deployment = setting("EGRESS_SMOKE_DEPLOYMENT");
     let item = report
         .items
@@ -89,4 +93,19 @@ async fn a_real_heartbeat_names_the_container_behind_the_connections() {
         .expect("the scanning container is named");
     assert!(item.last_minute.distinct_dst_pairs >= 1_000);
     assert!(item.last_10_minutes.is_some());
+}
+
+#[tokio::test]
+#[ignore = "needs a running sakala-egress-watch and Docker"]
+async fn a_project_that_took_over_an_address_is_not_blamed_for_the_scan_before_it() {
+    let report = reported().await;
+    let next = setting("EGRESS_SMOKE_NEXT_PROJECT");
+
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| item.project_id.to_string() != next)
+    );
+    assert!(report.node.unattributed_new_conns >= 1_200);
 }
