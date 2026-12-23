@@ -26,9 +26,9 @@ RuntimeDirectory=sakala-egress-watch
 RuntimeDirectoryMode=0755
 UMask=0022
 
-# The watcher needs at most about 113 MB, and only when every container it
+# The watcher needs at most about 200 MB, and only when every container it
 # follows scans at once.
-MemoryMax=256M
+MemoryMax=320M
 TasksMax=16
 LimitNOFILE=256
 

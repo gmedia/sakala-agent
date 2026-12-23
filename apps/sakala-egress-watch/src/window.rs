@@ -532,7 +532,10 @@ mod tests {
                     windows.record(
                         &Event {
                             source: Ipv4Addr::from_bits(APP.to_bits() + source),
-                            ..tcp(minute * 5_000 + destination, destination as u16 + 1)
+                            ..tcp(
+                                minute * 5_000 + destination,
+                                (minute * 3_000 + destination) as u16 + 1,
+                            )
                         },
                         now,
                     );

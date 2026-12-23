@@ -83,7 +83,7 @@ Agent membaca `summary.json` sebagai user-nya sendiri; file itu bermode 0644.
 | --- | --- | --- |
 | `SAKALA_EGRESS_WATCH_CONNTRACK` | `/usr/sbin/conntrack` | Binary `conntrack`. |
 | `SAKALA_EGRESS_WATCH_OUTPUT` | `/run/sakala-egress-watch/summary.json` | File ringkasan. Folder induknya harus ada dan bisa ditulis. |
-| `SAKALA_EGRESS_WATCH_BUFFER_BYTES` | `8388608` | Buffer socket event, antara 256 KiB dan 32 MiB. Naikkan bila `lost_events` sering di atas 0. Batas atasnya menjaga supaya antrean habis terbaca dalam 10 detik yang dipakai Agent saat menentukan pemilik. |
+| `SAKALA_EGRESS_WATCH_BUFFER_BYTES` | `8388608` | Buffer socket event, antara 256 KiB dan 32 MiB. Naikkan bila `lost_events` sering di atas 0. Batas atasnya dipilih supaya antrean diperkirakan habis terbaca dalam 10 detik yang dipakai Agent saat menentukan pemilik. |
 | `SAKALA_EGRESS_WATCH_LOG_LEVEL` | `info` | Filter log. |
 
 Setelan pertama sampai ketiga juga tersedia sebagai flag; lihat `sakala-egress-watch --help`.
@@ -101,7 +101,7 @@ Pemantau dan `conntrack` bersama-sama, persen dari satu CPU, diukur CI (runner G
 
 Di laptop WSL yang lebih lambat, 5.000 per detik memakai 19%. Di sana sekitar 12.400 per detik, laju tertinggi yang tercapai, menghilangkan 1.417 dari 125.071 event, dan `lost_events` melaporkan tepat angka itu.
 
-Memori proses pemantau sekitar 4 MB saat biasa. Keadaan terburuk, yaitu 256 container yang semuanya memenuhi batas catatan selama 10 menit, memakai 113 MB dan sekitar 0,5 detik CPU per menit untuk menyusun ringkasan sebesar 214 KB. `MemoryMax=256M` di unit memberi ruang di atas itu.
+Memori proses pemantau sekitar 4 MB saat biasa. Keadaan terburuk, yaitu 256 container yang semuanya memenuhi batas catatan dengan port yang terus berganti, memakai sekitar 200 MB dan 1 sampai 2 detik CPU per menit untuk menyusun ringkasan sebesar 222 KB. `MemoryMax=320M` di unit memberi ruang di atas itu.
 
 ## Kenapa `conntrack`, bukan crate netlink
 

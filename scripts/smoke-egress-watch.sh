@@ -63,6 +63,13 @@ next_window() {
     done
     fail "no new summary within 80 seconds"
 }
+# Runs one of the agent's smoke tests. A name that matches none passes as well,
+# so the count is checked.
+agent_test() { # <start of the test's name>
+    (cd "$repository" && cargo test -q -p sakala-agent --test egress_watch_smoke_test -- \
+        --ignored --nocapture "$1") | tee "$work/test"
+    grep -q '1 passed' "$work/test" || fail "the test $1 did not run"
+}
 address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 start_workload() { # <name> <project> <deployment> [docker options]
     local name=$1 owner=$2 release=$3
@@ -145,7 +152,7 @@ if [ "${RUNSC:-}" = yes ]; then
     sudo systemctl reload docker
     create_network "$runsc_project"
     start_workload runsc-app "$runsc_project" "$runsc_deployment" --runtime runsc
-    docker exec runsc-app dmesg | head -n 1
+    docker exec runsc-app dmesg | sed -n 1p
     runsc_address=$(address runsc-app)
 fi
 app_address=$(address app)
@@ -214,18 +221,18 @@ if [ -n "$runsc_address" ]; then
 fi
 check "the whole minute was observed and nothing was lost" \
     '.last_minute.observed_seconds == 60 and .last_minute.lost_events == 0'
-if grep -qF -e "$target" -e "$name_server" "$summary" ||
-    sudo journalctl --no-pager -u "$unit" | grep -qF -e "$target" -e "$name_server"; then
+# Into a file: a reader that stops early would end the pipe with an error, which
+# looks like "not found".
+# shellcheck disable=SC2024 # the file is this user's
+sudo journalctl --no-pager -u "$unit" >"$work/journal"
+grep -q 'conntrack started' "$work/journal" || fail "the log could not be read"
+if grep -qF -e "$target" -e "$name_server" "$summary" "$work/journal"; then
     fail "a destination address was written"
 fi
 printf 'ok: no destination address in the summary or the log\n'
 sudo -u nobody head -c 1 "$summary" >/dev/null || fail "another user cannot read the summary"
-(
-    cd "$repository"
-    EGRESS_SMOKE_SUMMARY=$summary EGRESS_SMOKE_AGENT=$agent EGRESS_SMOKE_DEPLOYMENT=$deployment \
-        cargo test -q -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture \
-        a_real_heartbeat
-)
+export EGRESS_SMOKE_SUMMARY=$summary EGRESS_SMOKE_AGENT=$agent
+EGRESS_SMOKE_DEPLOYMENT=$deployment agent_test a_real_heartbeat
 
 step "conntrack dies, then Docker restarts"
 sudo kill -KILL "$reader"
@@ -280,12 +287,7 @@ start_workload next-app "$next_project" "$next_deployment"
 printf 'before %s, after %s\n' "$app_address" "$(address next-app)"
 [ "$(address next-app)" = "$app_address" ] || fail "the address was not reused, so nothing is shown"
 next_window
-(
-    cd "$repository"
-    EGRESS_SMOKE_SUMMARY=$summary EGRESS_SMOKE_AGENT=$agent EGRESS_SMOKE_NEXT_PROJECT=$next_project \
-        cargo test -q -p sakala-agent --test egress_watch_smoke_test -- --ignored --nocapture \
-        a_project_that_took_over
-)
+EGRESS_SMOKE_NEXT_PROJECT=$next_project agent_test a_project_that_took_over
 
 sudo systemctl stop "$unit"
 [ ! -e "$summary" ] || fail "the summary outlived the service"
