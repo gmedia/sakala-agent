@@ -12,7 +12,11 @@
 	}
 	import /var/lib/sakala-edge/routes.caddy
 	handle {
+		header X-Robots-Tag noindex
 		respond "Not found" 404
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }
 
@@ -22,6 +26,10 @@
 	}
 	import /var/lib/sakala-edge/routes.caddy
 	handle {
+		header X-Robots-Tag noindex
 		respond "Not found" 404
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }

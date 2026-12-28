@@ -124,6 +124,12 @@ error milik router sendiri, misalnya 502 saat aplikasi tidak menjawab. Caddy tid
 menjalankan blok itu untuk response aplikasi, jadi 404 atau 500 dari aplikasi tidak
 berubah, dan status error-nya tetap.
 
+Efek sampingnya di Caddy 2.11: begitu satu site punya `handle_errors`, error Caddy untuk
+semua site di port yang sama hanya dicatat di level `DEBUG`, yang tidak ditulis log
+bawaan. Supaya penyebab 502 tetap terlihat di `docker logs`, router perlu opsi global
+`log` yang menyertakan `http.log.error` di level `DEBUG`, seperti `sakala_errors` di
+`runtime/caddy/Caddyfile` milik `sakala-deployment`. Pasang itu sebelum menaikkan Agent.
+
 Project yang disembunyikan dari mesin pencari (`search_hidden`) mendapat satu baris
 tambahan tepat sebelum kurung penutup, di route biasa, replika, file, maupun tidur:
 

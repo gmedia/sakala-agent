@@ -651,6 +651,9 @@ advertises `search-hidden`: an older Agent cannot parse a poll response that con
 Every serving route and route that serves files now has a `handle_errors` block that marks
 the router's own errors `noindex`. A route already on the node gets it when it is written
 again: by a deploy, wake, restart, sleep, or `RefreshRoute`.
+Before upgrading, give the router the log block described in
+[Caddy Integration](CADDY_INTEGRATION.md#mesin-pencari), or it stops logging why an app
+answers 502.
 
 Rolling the Agent back: an older Agent keeps serving the route files as they are and drops
 both lines when it writes a route again, so a hidden project becomes visible to search
