@@ -337,7 +337,9 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 `caddy/sakala.custom-domains.<env>.Caddyfile`:
 
 - `sakala_custom_domain_tls`: Let's Encrypt saja, lewat HTTP-01 atau TLS-ALPN-01,
-  dengan akun ACME tanpa alamat email (alasannya ada di bawah contoh).
+  dengan akun ACME tanpa alamat email (alasannya ada di bawah contoh). Karena setiap site
+  custom domain mengimportnya, blok `handle_errors` di sini juga memberi `noindex` pada
+  error Caddy host sendiri, misalnya 502 saat node tidak menjawab.
 - `sakala_not_found`: satu blok `handle` yang memasang header halaman (HTML, `no-store`,
   `noindex`, CSP) dan menjawab halaman "Belum ada aplikasi di alamat ini" dengan 404,
   halaman yang sama dengan site wildcard untuk project yang tidak dikenal.
@@ -350,6 +352,9 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 		issuer acme {
 			dir https://acme-v02.api.letsencrypt.org/directory
 		}
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }
 

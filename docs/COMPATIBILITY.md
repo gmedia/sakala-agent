@@ -635,6 +635,27 @@ from the same release.
 Rolling the Agent back: an older Agent ignores the variable and the file. The watcher can
 keep running or be disabled.
 
+## Revision 4 additions for hiding a site from search engines
+
+Still revision 4. The API must send the field and the command only to a node that
+advertises `search-hidden`: an older Agent cannot parse a poll response that contains
+`UpdateProjectSearchHidden`. Deploying either side first is safe.
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `search-hidden` | Advertised by the `docker` runtime. | Not advertised by `noop`. |
+| Payload field `search_hidden` on `DeployProject`, `WakeProject`, `RestartProject`, `SleepProject` | Honoured. | Absent or `null` keeps what the node's route has; another type is `invalid_runtime_command`. |
+| Command `UpdateProjectSearchHidden` | Honoured, after `UpdateProjectDomains`. | Changes one line of the project's route, no container. Result `{ status: updated \| unchanged \| no_route, search_hidden }`. See [Mesin pencari](AGENT_API.md#mesin-pencari). |
+| Event `workload.search_hidden.updated` | Sent when the route changed. | Metadata `{ project_id, search_hidden }`. |
+
+Every serving route and route that serves files now has a `handle_errors` block that marks
+the router's own errors `noindex`. A route already on the node gets it when it is written
+again: by a deploy, wake, restart, sleep, or `RefreshRoute`.
+
+Rolling the Agent back: an older Agent keeps serving the route files as they are and drops
+both lines when it writes a route again, so a hidden project becomes visible to search
+engines at its next deploy or wake. Nothing on the node needs cleaning up.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.

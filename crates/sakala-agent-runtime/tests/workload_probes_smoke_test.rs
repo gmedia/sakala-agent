@@ -210,6 +210,7 @@ async fn real_probes_judge_like_readiness_and_never_count_as_visits() {
             .activate(
                 &RouteSpec {
                     custom_domains: Vec::new(),
+                    search_hidden: None,
                     project_id,
                     deployment_id,
                     domain: domain.to_owned(),

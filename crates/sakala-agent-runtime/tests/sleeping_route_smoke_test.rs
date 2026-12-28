@@ -226,6 +226,7 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
 
     let route = SleepingRouteSpec {
         custom_domains: Vec::new(),
+        search_hidden: None,
         project_id,
         deployment_id,
         domain: DOMAIN.to_owned(),
@@ -324,6 +325,7 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
         .activate_after_wake(
             &RouteSpec {
                 custom_domains: Vec::new(),
+                search_hidden: None,
                 project_id,
                 deployment_id,
                 domain: DOMAIN.to_owned(),
@@ -356,6 +358,7 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
         .activate_after_wake(
             &RouteSpec {
                 custom_domains: vec![TAKEN_HOST.to_owned()],
+                search_hidden: None,
                 project_id,
                 deployment_id,
                 domain: DOMAIN.to_owned(),
@@ -449,6 +452,7 @@ async fn real_caddy_serves_the_sleeping_page_and_counts_the_visit() {
         .activate(
             &RouteSpec {
                 custom_domains: Vec::new(),
+                search_hidden: None,
                 project_id,
                 deployment_id,
                 domain: DOMAIN.to_owned(),

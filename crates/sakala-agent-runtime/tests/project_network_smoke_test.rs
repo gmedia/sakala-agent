@@ -417,6 +417,7 @@ async fn projects_reach_only_the_router_and_leave_no_network_behind() {
     worker.await.expect("worker");
     let lifecycle = |project: &Project| WorkloadLifecycleRequest {
         custom_domains: Default::default(),
+        search_hidden: None,
         command_id: Uuid::new_v4(),
         project_id: project.id,
         deployment_id: project.deployment,

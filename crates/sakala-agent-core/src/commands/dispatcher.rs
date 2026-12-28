@@ -15,8 +15,8 @@ use crate::{
         CleanupRuntimeRequest, CommandOutput, DatabaseAdmin, ObjectStorageAdmin,
         ReconcileWorkloadRequest, RepositoryCredentialProvider, RuntimeExecutionError,
         RuntimeExecutor, RuntimeReporter, RuntimeReporterFactory,
-        UnavailableRepositoryCredentialProvider, UpdateProjectDomainsRequest, ValkeyAdmin,
-        WorkloadLifecycleRequest,
+        UnavailableRepositoryCredentialProvider, UpdateProjectDomainsRequest,
+        UpdateProjectSearchHiddenRequest, ValkeyAdmin, WorkloadLifecycleRequest,
     },
 };
 
@@ -146,6 +146,7 @@ impl CommandDispatcher {
             CommandType::RestartProject => {
                 let mut request = lifecycle_request(command, cancellation)?;
                 request.custom_domains = custom_domains(command)?;
+                request.search_hidden = search_hidden(command)?;
                 self.runtime.restart_project(request, reporter).await
             }
             CommandType::StopProject => {
@@ -162,11 +163,13 @@ impl CommandDispatcher {
                 let mut request = lifecycle_request(command, cancellation)?;
                 request.sleeping_page = sleeping_page(command);
                 request.custom_domains = custom_domains(command)?;
+                request.search_hidden = search_hidden(command)?;
                 self.runtime.sleep_project(request, reporter).await
             }
             CommandType::WakeProject => {
                 let mut request = lifecycle_request(command, cancellation)?;
                 request.custom_domains = custom_domains(command)?;
+                request.search_hidden = search_hidden(command)?;
                 self.runtime.wake_project(request, reporter).await
             }
             CommandType::UpdateProjectDomains => {
@@ -186,6 +189,31 @@ impl CommandDispatcher {
                             command_id: command.id,
                             project_id,
                             custom_domains: payload.custom_domains,
+                            cancellation,
+                        },
+                        reporter,
+                    )
+                    .await
+            }
+            CommandType::UpdateProjectSearchHidden => {
+                let project_id = command.project_id.ok_or_else(|| {
+                    RuntimeExecutionError::invalid_command(
+                        "UpdateProjectSearchHidden requires project_id",
+                    )
+                })?;
+                let payload = command
+                    .update_project_search_hidden_payload()
+                    .map_err(|error| {
+                        RuntimeExecutionError::invalid_command(format!(
+                            "UpdateProjectSearchHidden payload is invalid: {error}"
+                        ))
+                    })?;
+                self.runtime
+                    .update_project_search_hidden(
+                        UpdateProjectSearchHiddenRequest {
+                            command_id: command.id,
+                            project_id,
+                            search_hidden: payload.search_hidden,
                             cancellation,
                         },
                         reporter,
@@ -346,6 +374,7 @@ fn lifecycle_request(
         remove_images: false,
         sleeping_page: SleepingPage::default(),
         custom_domains: RequestedCustomDomains::Absent,
+        search_hidden: None,
         cancellation,
     })
 }
@@ -363,6 +392,17 @@ fn custom_domains(command: &AgentCommand) -> Result<RequestedCustomDomains, Runt
                 command.command_type
             ))
         })
+}
+
+/// The `search_hidden` of a command that writes a route, refused like
+/// [`custom_domains`] when it is not a boolean.
+fn search_hidden(command: &AgentCommand) -> Result<Option<bool>, RuntimeExecutionError> {
+    command.search_hidden_payload().map_err(|error| {
+        RuntimeExecutionError::invalid_command(format!(
+            "{:?} payload has an invalid search_hidden: {error}",
+            command.command_type
+        ))
+    })
 }
 
 /// A payload this build does not understand still puts the project to sleep,
@@ -399,6 +439,8 @@ mod tests {
         sleeps: Mutex<Vec<(bool, SleepingPage)>>,
         jobs: Mutex<Vec<crate::ports::RunJobRequest>>,
         wakes: Mutex<Vec<RequestedCustomDomains>>,
+        hidden_wakes: Mutex<Vec<Option<bool>>>,
+        hidden_updates: Mutex<Vec<bool>>,
     }
 
     #[async_trait]
@@ -408,10 +450,26 @@ mod tests {
             request: WorkloadLifecycleRequest,
             _reporter: Arc<dyn RuntimeReporter>,
         ) -> Result<CommandOutput, RuntimeExecutionError> {
+            self.hidden_wakes
+                .lock()
+                .expect("lock")
+                .push(request.search_hidden);
             self.wakes
                 .lock()
                 .expect("lock")
                 .push(request.custom_domains);
+            Ok(CommandOutput::empty())
+        }
+
+        async fn update_project_search_hidden(
+            &self,
+            request: UpdateProjectSearchHiddenRequest,
+            _reporter: Arc<dyn RuntimeReporter>,
+        ) -> Result<CommandOutput, RuntimeExecutionError> {
+            self.hidden_updates
+                .lock()
+                .expect("lock")
+                .push(request.search_hidden);
             Ok(CommandOutput::empty())
         }
 
@@ -664,6 +722,65 @@ mod tests {
                 RequestedCustomDomains::List(Vec::new()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_wake_carries_search_hidden_or_keeps_what_the_route_has() {
+        let runtime = Arc::new(RecordingRuntime::default());
+        let dispatcher = CommandDispatcher::new(Arc::clone(&runtime) as Arc<dyn RuntimeExecutor>);
+
+        for payload in [
+            Value::Null,
+            json!({ "search_hidden": null }),
+            json!({ "search_hidden": true }),
+            json!({ "search_hidden": false }),
+        ] {
+            dispatch(&dispatcher, CommandType::WakeProject, payload)
+                .await
+                .expect("wake");
+        }
+        for command_type in [
+            CommandType::WakeProject,
+            CommandType::RestartProject,
+            CommandType::SleepProject,
+            CommandType::UpdateProjectSearchHidden,
+        ] {
+            let error = dispatch(&dispatcher, command_type, json!({ "search_hidden": "yes" }))
+                .await
+                .expect_err("refused");
+            assert_eq!(error.code(), "invalid_runtime_command", "{command_type:?}");
+        }
+
+        assert_eq!(
+            *runtime.hidden_wakes.lock().expect("lock"),
+            [None, None, Some(true), Some(false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_search_hidden_update_requires_its_value() {
+        let runtime = Arc::new(RecordingRuntime::default());
+        let dispatcher = CommandDispatcher::new(Arc::clone(&runtime) as Arc<dyn RuntimeExecutor>);
+        for hidden in [true, false] {
+            dispatch(
+                &dispatcher,
+                CommandType::UpdateProjectSearchHidden,
+                json!({ "search_hidden": hidden }),
+            )
+            .await
+            .expect("update");
+        }
+        for payload in [Value::Null, json!({}), json!({ "search_hidden": null })] {
+            let error = dispatch(
+                &dispatcher,
+                CommandType::UpdateProjectSearchHidden,
+                payload.clone(),
+            )
+            .await
+            .expect_err("refused");
+            assert_eq!(error.code(), "invalid_runtime_command", "{payload}");
+        }
+        assert_eq!(*runtime.hidden_updates.lock().expect("lock"), [true, false]);
     }
 
     #[tokio::test]

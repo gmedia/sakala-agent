@@ -8,13 +8,14 @@ use std::{
 
 use async_trait::async_trait;
 use sakala_agent_core::ports::{RuntimeExecutionError, RuntimeReporter};
-use sakala_agent_protocol::{DeploymentEvent, DeploymentLog, ProjectDomainsUpdate};
+use sakala_agent_protocol::{DeploymentEvent, DeploymentLog, ProjectRouteUpdate};
 use sakala_agent_runtime::{
     CommandSpec, ProcessOutput, ProcessOutputSink, ProcessRunner, ProcessStream, RuntimeError,
     routing::{
-        CaddyFileRouteManager, CaddyReloader, DockerExecCaddyReloader, KnownRoutes, RouteIdentity,
-        RouteManager, RouteSpec, SleepingRoutePage, SleepingRouteSpec, wake_url,
+        CaddyFileRouteManager, CaddyReloader, DockerExecCaddyReloader, FilesRouteSpec, KnownRoutes,
+        RouteIdentity, RouteManager, RouteSpec, SleepingRoutePage, SleepingRouteSpec, wake_url,
     },
+    static_files::SiteKind,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -243,6 +244,7 @@ fn sleeping_with(
 ) -> SleepingRouteSpec {
     SleepingRouteSpec {
         custom_domains: Vec::new(),
+        search_hidden: None,
         project_id,
         deployment_id,
         domain: "portfolio.run.sakala.localhost".to_owned(),
@@ -364,6 +366,7 @@ async fn assert_sleeping_route_ownership(page: SleepingRoutePage) {
 fn route(project_id: Uuid) -> RouteSpec {
     RouteSpec {
         custom_domains: Vec::new(),
+        search_hidden: None,
         project_id,
         deployment_id: Uuid::new_v4(),
         domain: "portfolio.run.sakala.localhost".to_owned(),
@@ -632,7 +635,7 @@ async fn updating_custom_domains_rewrites_only_the_addresses_of_either_route_kin
             .update_custom_domains(project_id, &domains(&["www.contoh.com"]), &NoopReporter)
             .await
             .expect("no route"),
-        ProjectDomainsUpdate::NoRoute
+        ProjectRouteUpdate::NoRoute
     );
     assert_eq!(
         manager.custom_domains(project_id).await.expect("read"),
@@ -662,7 +665,7 @@ async fn updating_custom_domains_rewrites_only_the_addresses_of_either_route_kin
                 )
                 .await
                 .expect("update"),
-            ProjectDomainsUpdate::Updated
+            ProjectRouteUpdate::Updated
         );
         let after = std::fs::read_to_string(&path).expect("route");
         assert_eq!(
@@ -682,17 +685,130 @@ async fn updating_custom_domains_rewrites_only_the_addresses_of_either_route_kin
                 )
                 .await
                 .expect("again"),
-            ProjectDomainsUpdate::Unchanged
+            ProjectRouteUpdate::Unchanged
         );
         assert_eq!(
             manager
                 .update_custom_domains(project_id, &[], &NoopReporter)
                 .await
                 .expect("remove all"),
-            ProjectDomainsUpdate::Updated
+            ProjectRouteUpdate::Updated
         );
         assert_eq!(std::fs::read_to_string(&path).expect("route"), before);
     }
+}
+
+/// The line that hides a route, right before its closing brace.
+const HIDDEN_ENDING: &str = "\n\theader X-Robots-Tag noindex\n}\n";
+
+#[tokio::test]
+async fn hiding_from_search_engines_changes_one_line_and_is_kept_by_later_routes() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let manager = CaddyFileRouteManager::new(temp.path().to_owned(), Arc::new(SuccessfulReloader));
+    let project_id = Uuid::new_v4();
+    let path = temp.path().join(format!("{project_id}.Caddyfile"));
+    let read = || std::fs::read_to_string(&path).expect("route");
+    let files = || FilesRouteSpec {
+        project_id,
+        deployment_id: Uuid::new_v4(),
+        domain: "portfolio.run.sakala.localhost".to_owned(),
+        custom_domains: Vec::new(),
+        search_hidden: None,
+        root: "/srv/sakala-static/site".to_owned(),
+        image_id: format!("sha256:{}", "0".repeat(64)),
+        site: SiteKind::SinglePageApp,
+    };
+
+    assert_eq!(
+        manager
+            .update_search_hidden(project_id, true, &NoopReporter)
+            .await
+            .expect("no route"),
+        ProjectRouteUpdate::NoRoute
+    );
+
+    for kind in ["serving", "sleeping", "files"] {
+        match kind {
+            "serving" => manager.activate(&route(project_id), &NoopReporter).await,
+            "sleeping" => {
+                manager
+                    .activate_sleeping(&sleeping(project_id, Uuid::new_v4()), &NoopReporter)
+                    .await
+            }
+            _ => manager.activate_files(&files(), &NoopReporter).await,
+        }
+        .expect("route");
+        let shown = read();
+        assert!(!shown.ends_with(HIDDEN_ENDING), "{kind}");
+        for (hidden, expected) in [
+            (false, ProjectRouteUpdate::Unchanged),
+            (true, ProjectRouteUpdate::Updated),
+            (true, ProjectRouteUpdate::Unchanged),
+        ] {
+            assert_eq!(
+                manager
+                    .update_search_hidden(project_id, hidden, &NoopReporter)
+                    .await
+                    .expect("update"),
+                expected,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            read(),
+            format!(
+                "{}{HIDDEN_ENDING}",
+                shown.strip_suffix("\n}\n").expect("site block")
+            ),
+            "{kind}"
+        );
+        // A custom domain change keeps it.
+        manager
+            .update_custom_domains(project_id, &["contoh.com".to_owned()], &NoopReporter)
+            .await
+            .expect("domains");
+        assert!(read().ends_with(HIDDEN_ENDING), "{kind}");
+        manager
+            .update_custom_domains(project_id, &[], &NoopReporter)
+            .await
+            .expect("domains");
+        assert_eq!(
+            manager
+                .update_search_hidden(project_id, false, &NoopReporter)
+                .await
+                .expect("show"),
+            ProjectRouteUpdate::Updated
+        );
+        assert_eq!(read(), shown, "{kind}");
+    }
+
+    // A route that says nothing keeps the setting whichever kind replaces it;
+    // one that says so changes it.
+    manager
+        .update_search_hidden(project_id, true, &NoopReporter)
+        .await
+        .expect("hide");
+    manager
+        .activate_sleeping(&sleeping(project_id, Uuid::new_v4()), &NoopReporter)
+        .await
+        .expect("sleep");
+    assert!(read().ends_with(HIDDEN_ENDING));
+    manager
+        .activate_after_wake(&route(project_id), &NoopReporter)
+        .await
+        .expect("wake");
+    assert!(read().ends_with(HIDDEN_ENDING));
+    manager
+        .activate_files(&files(), &NoopReporter)
+        .await
+        .expect("files");
+    assert!(read().ends_with(HIDDEN_ENDING));
+    let show = RouteSpec {
+        search_hidden: Some(false),
+        ..route(project_id)
+    };
+    manager.activate(&show, &NoopReporter).await.expect("show");
+    assert!(!read().ends_with(HIDDEN_ENDING));
 }
 
 #[tokio::test]
@@ -732,7 +848,14 @@ async fn a_route_file_the_agent_does_not_own_is_never_updated() {
             .update_custom_domains(project_id, &["www.contoh.com".to_owned()], &NoopReporter)
             .await
             .expect("not ours"),
-        ProjectDomainsUpdate::NoRoute
+        ProjectRouteUpdate::NoRoute
+    );
+    assert_eq!(
+        manager
+            .update_search_hidden(project_id, true, &NoopReporter)
+            .await
+            .expect("not ours"),
+        ProjectRouteUpdate::NoRoute
     );
     assert_eq!(
         std::fs::read_to_string(&path).expect("file"),

@@ -301,6 +301,7 @@ async fn real_caddy_makes_every_upstream_cookie_host_only() {
             .activate(
                 &RouteSpec {
                     custom_domains: Vec::new(),
+                    search_hidden: None,
                     project_id,
                     deployment_id: Uuid::new_v4(),
                     domain: DOMAIN.to_owned(),

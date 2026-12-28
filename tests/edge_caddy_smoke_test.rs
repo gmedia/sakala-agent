@@ -842,6 +842,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
             deployment_id,
             domain: domain.to_owned(),
             custom_domains: custom.iter().map(|host| (*host).to_owned()).collect(),
+            search_hidden: None,
             page,
             console_url: None,
         };
@@ -854,6 +855,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
         deployment_id,
         domain: BLOG.to_owned(),
         custom_domains: vec![CUSTOM.to_owned()],
+        search_hidden: None,
         upstreams: vec![app.clone()],
         port: 3000,
     };
@@ -875,6 +877,7 @@ async fn real_caddy_holds_a_navigation_until_the_node_wakes() {
                 deployment_id,
                 domain: FORGED.to_owned(),
                 custom_domains: Vec::new(),
+                search_hidden: None,
                 upstreams: vec![forger.clone()],
                 port: 3000,
             },
@@ -1481,6 +1484,7 @@ async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
         deployment_id,
         domain: domain.to_owned(),
         custom_domains: Vec::new(),
+        search_hidden: None,
         page: SleepingRoutePage::Waking {
             wake_url: wake_url("https://api.staging.sakala.dev", label).expect("wake URL"),
         },
@@ -1491,6 +1495,7 @@ async fn real_caddy_holds_only_verified_crawlers_and_sets_the_peer_itself() {
         deployment_id,
         domain: BLOG.to_owned(),
         custom_domains: Vec::new(),
+        search_hidden: None,
         upstreams: vec![app.clone()],
         port: 3000,
     };

@@ -791,6 +791,7 @@ async fn real_docker_runs_managed_valkey_stores_and_attached_workloads() {
     // the store network.
     let lifecycle = WorkloadLifecycleRequest {
         custom_domains: Default::default(),
+        search_hidden: None,
         command_id: Uuid::new_v4(),
         project_id,
         deployment_id: deployment,

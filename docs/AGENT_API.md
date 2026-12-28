@@ -2489,6 +2489,74 @@ Contoh body `fail` untuk setiap kode ada di
 | `invalid_runtime_command` | `custom_domains` bertipe salah, atau `UpdateProjectDomains` tanpa `project_id` atau tanpa `custom_domains`. | Bug di API. |
 | `unsupported_runtime_command` | Node tidak mendukung custom domain (driver `noop`). | Bug penempatan di API. |
 
+## Mesin pencari
+
+Node dengan driver `docker` mengiklankan capability `search-hidden`. Router node lalu bisa
+meminta mesin pencari tidak menampilkan situs sebuah project, dengan menambah
+`X-Robots-Tag: noindex` ke setiap response situs itu: di domain project dan semua custom
+domain-nya, dari container maupun dari folder file. API hanya boleh mengirim field dan
+command di bagian ini ke node dengan capability itu: Agent yang lebih lama gagal membaca
+respons polling yang berisi `UpdateProjectSearchHidden` dan mengabaikan `search_hidden`.
+Revisi protokol tetap 4.
+
+Header `X-Robots-Tag` dari aplikasi tetap diteruskan di sebelah milik router. Halaman tidur
+dan halaman `unavailable`, serta error router sendiri (misalnya 502 saat aplikasi tidak
+menjawab), selalu memakai `noindex`, tersembunyi atau tidak.
+
+### Field `search_hidden`
+
+`DeployProject`, `WakeProject`, `RestartProject`, dan `SleepProject` boleh membawa
+`search_hidden`. Contohnya `examples/commands/wake-project-search-hidden.json`.
+
+| Nilai | Arti |
+| --- | --- |
+| tidak ada, atau `null` | Pertahankan yang ada di route project di node sekarang, atau tidak tersembunyi bila belum ada route. Ini juga yang terjadi pada `RefreshRoute` dan `ReconcileWorkload` dengan `restore_route`. |
+| `true`, `false` | Sembunyikan, atau izinkan. |
+| tipe lain | `invalid_runtime_command`, tidak ada yang berubah. |
+
+API sebaiknya selalu mengirim nilai terkini di keempat command itu, supaya route tidak
+bergantung pada isi file di node.
+
+### `UpdateProjectSearchHidden`
+
+Mengubahnya tanpa redeploy dan tanpa menyentuh container, juga untuk project yang sedang
+tidur atau disajikan sebagai file. Contoh lengkapnya ada di
+`examples/commands/update-project-search-hidden.json`.
+
+```json
+{
+  "type": "UpdateProjectSearchHidden",
+  "project_id": "ff66ed4a-6303-4be6-8ef4-63c28b112680",
+  "deployment_id": null,
+  "payload": { "search_hidden": true }
+}
+```
+
+| Field | Tipe | Aturan |
+| --- | --- | --- |
+| `project_id` | UUID, wajib | Project yang route-nya diubah. Tanpa ini: `invalid_runtime_command`. |
+| `deployment_id` | UUID atau `null`, opsional | Tidak dicocokkan, seperti pada `UpdateProjectDomains`. |
+| `payload.search_hidden` | boolean, wajib | Tidak ada, `null`, atau tipe lain: `invalid_runtime_command`. |
+
+Agent hanya mengubah satu baris file route, lalu memvalidasi dan me-reload router. Bila
+router menolak, file lama dikembalikan dan command gagal dengan `runtime_routing_failed`.
+Command ini memegang kunci project yang sama dengan deploy, wake, dan sleep, jadi berjalan
+sesudah command project yang sedang berlangsung.
+
+Result saat `complete`:
+
+```json
+{ "status": "updated", "search_hidden": true }
+```
+
+| `status` | Arti |
+| --- | --- |
+| `updated` | Route sekarang sesuai permintaan. Agent juga mengirim event `workload.search_hidden.updated` dengan metadata `{ project_id, search_hidden }`. |
+| `unchanged` | Route sudah sesuai; tidak ada yang ditulis. Mengirim ulang aman. |
+| `no_route` | Project tidak punya route milik Sakala di node ini. Tidak ada yang ditulis, dan `search_hidden` `false`. Command berikutnya yang menulis route membawa nilainya. |
+
+Driver `noop` menjawab `unsupported_runtime_command`.
+
 ## Situs statis tanpa container
 
 Node yang operatornya mengisi `SAKALA_STATIC_FILES_DIR`, dan yang preflight-nya

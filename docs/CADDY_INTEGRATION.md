@@ -97,6 +97,9 @@ portfolio.sakala.app:80, contoh.com:80, www.contoh.com:80 {
 	reverse_proxy sakala-app-<project8>-<deployment-id>:3000 {
 		...
 	}
+	handle_errors {
+		header X-Robots-Tag noindex
+	}
 }
 ```
 
@@ -106,14 +109,34 @@ pertama selalu domain project; halaman tidur memakainya untuk slug wake, sehingg
 halaman yang dibuka lewat custom domain membangunkan project yang benar. Agent menolak
 custom domain yang sudah ada di file route project lain, di bawah kunci yang sama
 dengan penulisan file, dan hanya membaca kembali file yang bentuknya persis seperti
-yang ia tulis. Project tanpa custom domain mendapat file yang sama byte per byte
-seperti sebelum fitur ini. Uji Docker nyata ada di
+yang ia tulis. Uji Docker nyata ada di
 `crates/sakala-agent-runtime/tests/custom_domains_smoke_test.rs`.
 
 Router node hanya menerima custom domain project yang punya route. Custom domain project
 tanpa workload tidak sampai ke node: site-nya di Sakala Edge hanya mengimport snippet
 `sakala_not_found`, halaman 404 bermerek yang sama dengan site wildcard (lihat
 [Sakala Edge](EDGE.md#custom-domain)).
+
+## Mesin pencari
+
+Setiap route project punya blok `handle_errors` yang menambah `X-Robots-Tag: noindex` ke
+error milik router sendiri, misalnya 502 saat aplikasi tidak menjawab. Caddy tidak
+menjalankan blok itu untuk response aplikasi, jadi 404 atau 500 dari aplikasi tidak
+berubah, dan status error-nya tetap.
+
+Project yang disembunyikan dari mesin pencari (`search_hidden`) mendapat satu baris
+tambahan tepat sebelum kurung penutup, di route biasa, replika, file, maupun tidur:
+
+```caddyfile
+	header X-Robots-Tag noindex
+}
+```
+
+Baris itu satu-satunya catatan pilihan tersebut di node. Agent membacanya kembali saat
+command yang menulis route tidak membawa `search_hidden`, dan `UpdateProjectSearchHidden`
+hanya menambah atau menghapusnya. Header dipasang sebelum aplikasi menjawab, sehingga
+`X-Robots-Tag` milik aplikasi ikut terkirim di sebelahnya. Uji Docker nyata ada di
+`crates/sakala-agent-runtime/tests/search_hidden_smoke_test.rs`.
 
 ## Route untuk beberapa replika
 
@@ -132,6 +155,9 @@ portfolio.sakala.app:80 {
 		header_up X-Real-IP {client_ip}
 		header_down Set-Cookie "(?i);\s*domain\s*=[^;]*" ""
 		header_down -Sakala-Sleeping
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }
 ```
@@ -254,6 +280,9 @@ portfolio.sakala.app:80, www.contoh.com:80 {
 		zstd
 	}
 	try_files {path} {path}.html {path}/index.html /index.html
+	handle_errors {
+		header X-Robots-Tag noindex
+	}
 }
 ```
 
@@ -261,6 +290,7 @@ Isinya disalin dari template Caddy Railpack v0.23.0 jenis situs itu. SPA JavaScr
 
 ```caddyfile
 	handle_errors {
+		header X-Robots-Tag noindex
 		rewrite * /{err.status_code}.html
 		file_server
 	}
@@ -276,6 +306,7 @@ Route `(files)` mengikuti aturan kepemilikan yang sama:
 - Discovery route basi tidak pernah menganggap route `(files)` basi, karena memang tidak ada container di belakangnya. Route itu hilang bersama project (`StopProject` untuk deployment-nya) atau saat deployment lain menggantinya.
 - `SleepProject` menolak project yang route-nya `(files)` dengan `static_files_never_sleep`, dan route tidak diganti halaman tidur.
 - `UpdateProjectDomains` mengganti baris alamat seperti pada route lain; baris image tetap di tempatnya.
+- `UpdateProjectSearchHidden` menambah atau menghapus satu baris terakhirnya, seperti pada route lain.
 
 ## Arah Host Caddy
 

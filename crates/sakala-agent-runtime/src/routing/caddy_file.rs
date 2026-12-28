@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use sakala_agent_protocol::ProjectDomainsUpdate;
+use sakala_agent_protocol::ProjectRouteUpdate;
 use tokio::fs;
 use uuid::Uuid;
 
@@ -44,8 +44,21 @@ const FILES_ENCODINGS: [&str; 2] = ["gzip", "zstd"];
 const FILES_TRY: &str = "\ttry_files {path} {path}.html {path}/index.html";
 const FILES_INDEX_FALLBACK: &str = " /index.html";
 /// The folder-of-files template's error pages.
-const FILES_ERROR_PAGES: &str =
-    "\thandle_errors {\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n";
+const FILES_ERROR_PAGES: &str = "\thandle_errors {\n\t\theader X-Robots-Tag noindex\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n";
+/// Marks the router's own error answers, such as the 502 of an app that does
+/// not answer, as not for search engines. Caddy runs `handle_errors` only for
+/// errors of the router itself, never for a response of the app, and answers
+/// with the error's status when nothing in the block does.
+const ROUTER_ERRORS: &str = "\thandle_errors {\n\t\theader X-Robots-Tag noindex\n\t}\n";
+
+/// How every route this Agent writes ends.
+const SITE_BLOCK_ENDING: &str = "\n}\n";
+/// How a route ends when its project is hidden from search engines, and the
+/// only record of that on the node. Caddy sorts directives itself, so the line
+/// may come last. It is set before the app answers, so an `X-Robots-Tag` of
+/// the app is added next to it instead of replacing it, and search engines
+/// apply the most restrictive of the two.
+const SEARCH_HIDDEN_ENDING: &str = "\n\theader X-Robots-Tag noindex\n}\n";
 
 /// How the router picks a replica: the one with the fewest requests in flight,
 /// so a replica stuck on slow requests gets fewer new ones.
@@ -222,6 +235,25 @@ fn with_custom_domains(content: &str, custom_domains: &[String]) -> Option<Strin
     ))
 }
 
+fn is_search_hidden(content: &str) -> bool {
+    content.ends_with(SEARCH_HIDDEN_ENDING)
+}
+
+/// `content` with or without the line that hides the site from search
+/// engines, everything else unchanged. `None` when the file does not end like
+/// a route this Agent wrote.
+fn with_search_hidden(content: &str, search_hidden: bool) -> Option<String> {
+    let body = content
+        .strip_suffix(SEARCH_HIDDEN_ENDING)
+        .or_else(|| content.strip_suffix(SITE_BLOCK_ENDING))?;
+    let ending = if search_hidden {
+        SEARCH_HIDDEN_ENDING
+    } else {
+        SITE_BLOCK_ENDING
+    };
+    Some(format!("{body}{ending}"))
+}
+
 pub struct CaddyFileRouteManager {
     sites_dir: PathBuf,
     reloader: Arc<dyn CaddyReloader>,
@@ -238,6 +270,68 @@ impl CaddyFileRouteManager {
         }
     }
 
+    /// The project's route file as text. `None` without a route Sakala owns.
+    async fn owned_route(&self, project_id: Uuid) -> Result<Option<Vec<u8>>, RuntimeError> {
+        match fs::read(route_path(&self.sites_dir, project_id)).await {
+            Ok(content) => Ok(route_owner(&content, project_id)
+                .is_some()
+                .then_some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// A new route's `content`, hidden from search engines when `requested`
+    /// says so, or, when it says nothing, when the route it replaces is. The
+    /// caller holds the mutation lock, so no update is lost in between.
+    async fn apply_search_hidden(
+        &self,
+        project_id: Uuid,
+        content: String,
+        requested: Option<bool>,
+    ) -> Result<String, RuntimeError> {
+        let search_hidden = match requested {
+            Some(search_hidden) => search_hidden,
+            None => self
+                .owned_route(project_id)
+                .await?
+                .is_some_and(|route| std::str::from_utf8(&route).is_ok_and(is_search_hidden)),
+        };
+        Ok(with_search_hidden(&content, search_hidden)
+            .expect("a route this Agent just built ends like one"))
+    }
+
+    /// Changes the project's route file with `change`, whichever kind of
+    /// route it is, and reloads the router when that changed anything.
+    /// `custom_domains` are the ones no other project may serve.
+    async fn update_route(
+        &self,
+        project_id: Uuid,
+        custom_domains: &[String],
+        change: impl Fn(&str) -> Option<String> + Send,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<ProjectRouteUpdate, RuntimeError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let Some(content) = self.owned_route(project_id).await? else {
+            return Ok(ProjectRouteUpdate::NoRoute);
+        };
+        let content = String::from_utf8(content).ok();
+        let Some((content, updated)) = content.and_then(|content| {
+            let updated = change(&content)?;
+            Some((content, updated))
+        }) else {
+            return Err(RuntimeError::Routing(format!(
+                "the route of project {project_id} is not in the form this Agent writes; refresh or redeploy it first"
+            )));
+        };
+        if updated == content {
+            return Ok(ProjectRouteUpdate::Unchanged);
+        }
+        ensure_unclaimed(&self.sites_dir, project_id, custom_domains).await?;
+        self.write_and_reload(project_id, updated, reporter).await?;
+        Ok(ProjectRouteUpdate::Updated)
+    }
+
     /// Writes the project's route, after making sure no other project's
     /// route serves one of its custom domains. Both happen under the mutation
     /// lock, so two projects cannot claim one host at the same time.
@@ -246,12 +340,14 @@ impl CaddyFileRouteManager {
         project_id: Uuid,
         content: String,
         custom_domains: &[String],
+        search_hidden: Option<bool>,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
         self.replace_route_with(
             project_id,
             content,
             custom_domains,
+            search_hidden,
             RouterCheck::ValidateThenReload,
             reporter,
         )
@@ -263,11 +359,15 @@ impl CaddyFileRouteManager {
         project_id: Uuid,
         content: String,
         custom_domains: &[String],
+        search_hidden: Option<bool>,
         check: RouterCheck,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
         let _mutation_guard = self.mutation_lock.lock().await;
         ensure_unclaimed(&self.sites_dir, project_id, custom_domains).await?;
+        let content = self
+            .apply_search_hidden(project_id, content, search_hidden)
+            .await?;
         self.write_and_reload_with(project_id, content, check, reporter)
             .await
     }
@@ -394,7 +494,9 @@ fn serving_route(route: &RouteSpec) -> String {
         content,
         "\t\theader_down {DELETE_HEADER_PREFIX}{SLEEPING_HEADER}"
     );
-    content.push_str("\t}\n}\n");
+    content.push_str("\t}\n");
+    content.push_str(ROUTER_ERRORS);
+    content.push_str("}\n");
     content
 }
 
@@ -427,9 +529,11 @@ fn files_route(route: &FilesRouteSpec) -> String {
         content.push_str(FILES_INDEX_FALLBACK);
     }
     content.push('\n');
-    if route.site.error_pages() {
-        content.push_str(FILES_ERROR_PAGES);
-    }
+    content.push_str(if route.site.error_pages() {
+        FILES_ERROR_PAGES
+    } else {
+        ROUTER_ERRORS
+    });
     content.push_str("}\n");
     content
 }
@@ -715,33 +819,32 @@ impl RouteManager for CaddyFileRouteManager {
         project_id: Uuid,
         custom_domains: &[String],
         reporter: &dyn RuntimeReporter,
-    ) -> Result<ProjectDomainsUpdate, RuntimeError> {
-        let _mutation_guard = self.mutation_lock.lock().await;
-        let path = route_path(&self.sites_dir, project_id);
-        let content = match fs::read(&path).await {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ProjectDomainsUpdate::NoRoute);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if route_owner(&content, project_id).is_none() {
-            return Ok(ProjectDomainsUpdate::NoRoute);
-        }
-        let unreadable = || {
-            RuntimeError::Routing(format!(
-                "the route of project {project_id} is not in the form this Agent writes; refresh or redeploy it first"
-            ))
-        };
-        let content = String::from_utf8(content).map_err(|_| unreadable())?;
-        let hosts = route_hosts(&content).ok_or_else(unreadable)?;
-        if hosts[1..] == *custom_domains {
-            return Ok(ProjectDomainsUpdate::Unchanged);
-        }
-        ensure_unclaimed(&self.sites_dir, project_id, custom_domains).await?;
-        let updated = with_custom_domains(&content, custom_domains).ok_or_else(unreadable)?;
-        self.write_and_reload(project_id, updated, reporter).await?;
-        Ok(ProjectDomainsUpdate::Updated)
+    ) -> Result<ProjectRouteUpdate, RuntimeError> {
+        self.update_route(
+            project_id,
+            custom_domains,
+            |content| with_custom_domains(content, custom_domains),
+            reporter,
+        )
+        .await
+    }
+
+    async fn update_search_hidden(
+        &self,
+        project_id: Uuid,
+        search_hidden: bool,
+        reporter: &dyn RuntimeReporter,
+    ) -> Result<ProjectRouteUpdate, RuntimeError> {
+        self.update_route(
+            project_id,
+            &[],
+            |content| {
+                route_hosts(content)?;
+                with_search_hidden(content, search_hidden)
+            },
+            reporter,
+        )
+        .await
     }
 
     async fn activate(
@@ -753,6 +856,7 @@ impl RouteManager for CaddyFileRouteManager {
             route.project_id,
             serving_route(route),
             &route.custom_domains,
+            route.search_hidden,
             reporter,
         )
         .await
@@ -770,7 +874,10 @@ impl RouteManager for CaddyFileRouteManager {
         }
         let _mutation_guard = self.mutation_lock.lock().await;
         ensure_unclaimed(&self.sites_dir, route.project_id, &route.custom_domains).await?;
-        let snapshot = write_route(&self.sites_dir, route.project_id, files_route(route)).await?;
+        let content = self
+            .apply_search_hidden(route.project_id, files_route(route), route.search_hidden)
+            .await?;
+        let snapshot = write_route(&self.sites_dir, route.project_id, content).await?;
         let applied = match self.reloader.validate_and_reload(reporter).await {
             Ok(()) => {
                 self.reloader
@@ -796,6 +903,7 @@ impl RouteManager for CaddyFileRouteManager {
             route.project_id,
             serving_route(route),
             &route.custom_domains,
+            route.search_hidden,
             RouterCheck::ReloadOnly,
             reporter,
         )
@@ -811,6 +919,7 @@ impl RouteManager for CaddyFileRouteManager {
             route.project_id,
             sleeping_route(route)?,
             &route.custom_domains,
+            route.search_hidden,
             reporter,
         )
         .await
@@ -887,6 +996,7 @@ mod tests {
     fn route(upstreams: &[&str]) -> RouteSpec {
         RouteSpec {
             custom_domains: Vec::new(),
+            search_hidden: None,
             project_id: Uuid::parse_str("ff66ed4a-6303-4be6-8ef4-63c28b112680").expect("project"),
             deployment_id: Uuid::parse_str("4f1f21ef-730d-42d5-a46d-d965353cb993")
                 .expect("deployment"),
@@ -911,6 +1021,9 @@ mod tests {
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
              \t\theader_down -Sakala-Sleeping\n\
+             \t}\n\
+             \thandle_errors {\n\
+             \t\theader X-Robots-Tag noindex\n\
              \t}\n\
              }\n"
         );
@@ -939,6 +1052,9 @@ mod tests {
              \t\theader_up X-Real-IP {client_ip}\n\
              \t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\
              \t\theader_down -Sakala-Sleeping\n\
+             \t}\n\
+             \thandle_errors {\n\
+             \t\theader X-Robots-Tag noindex\n\
              \t}\n\
              }\n"
         );
@@ -1015,6 +1131,7 @@ mod tests {
             deployment_id: serving.deployment_id,
             domain: serving.domain,
             custom_domains: Vec::new(),
+            search_hidden: None,
             root: "/srv/sakala-static/ff66ed4a-6303-4be6-8ef4-63c28b112680/4f1f21ef-730d-42d5-a46d-d965353cb993".to_owned(),
             image_id: IMAGE_ID.to_owned(),
             site,
@@ -1043,6 +1160,9 @@ mod tests {
              \t\tzstd\n\
              \t}\n\
              \ttry_files {path} {path}.html {path}/index.html /index.html\n\
+             \thandle_errors {\n\
+             \t\theader X-Robots-Tag noindex\n\
+             \t}\n\
              }\n"
         );
     }
@@ -1057,7 +1177,7 @@ mod tests {
         assert!(content.contains("\t\tContent-Security-Policy \"default-src 'self';"));
         assert!(content.contains("\ttry_files {path} {path}.html {path}/index.html\n"));
         assert!(content.ends_with(
-            "\thandle_errors {\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n}\n"
+            "\thandle_errors {\n\t\theader X-Robots-Tag noindex\n\t\trewrite * /{err.status_code}.html\n\t\tfile_server\n\t}\n}\n"
         ));
         let with_fallback = files_route(&files(crate::static_files::SiteKind::StaticFiles {
             index_fallback: true,

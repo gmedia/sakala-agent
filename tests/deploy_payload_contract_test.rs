@@ -1164,7 +1164,7 @@ fn valkey_failure_fixture_covers_every_valkey_failure_code() {
 #[test]
 fn custom_domain_examples_match_the_wire_contract() {
     use sakala_agent_protocol::{
-        CUSTOM_DOMAINS_CAPABILITY, ProjectDomainsUpdate, RequestedCustomDomains,
+        CUSTOM_DOMAINS_CAPABILITY, ProjectRouteUpdate, RequestedCustomDomains,
         UpdateProjectDomainsResult,
     };
 
@@ -1214,9 +1214,63 @@ fn custom_domain_examples_match_the_wire_contract() {
     );
     let result: UpdateProjectDomainsResult =
         serde_json::from_value(update["complete"]["result"].clone()).expect("result");
-    assert_eq!(result.status, ProjectDomainsUpdate::Updated);
+    assert_eq!(result.status, ProjectRouteUpdate::Updated);
     assert_eq!(result.custom_domains, ["contoh.com", "www.contoh.com"]);
     assert_eq!(update["event"]["event_type"], "workload.domains.updated");
+}
+
+#[test]
+fn search_hidden_examples_match_the_wire_contract() {
+    use sakala_agent_protocol::{
+        ProjectRouteUpdate, SEARCH_HIDDEN_CAPABILITY, UpdateProjectSearchHiddenResult,
+    };
+
+    assert_eq!(SEARCH_HIDDEN_CAPABILITY, "search-hidden");
+    let wake: AgentCommand = serde_json::from_str(include_str!(
+        "../examples/commands/wake-project-search-hidden.json"
+    ))
+    .expect("wake example");
+    assert_eq!(wake.command_type, CommandType::WakeProject);
+    assert_eq!(wake.search_hidden_payload().expect("payload"), Some(true));
+
+    // `DeployProject` carries the same optional field; the plain example keeps
+    // whatever the route has.
+    let mut deploy: AgentCommand =
+        serde_json::from_str(include_str!("../examples/commands/deploy-project.json"))
+            .expect("deploy example");
+    assert_eq!(
+        deploy.deploy_payload().expect("payload").search_hidden,
+        None
+    );
+    deploy.payload["search_hidden"] = serde_json::json!(true);
+    assert_eq!(
+        deploy.deploy_payload().expect("payload").search_hidden,
+        Some(true)
+    );
+    deploy.payload["search_hidden"] = serde_json::json!("yes");
+    assert!(deploy.deploy_payload().is_err());
+
+    let update: serde_json::Value = serde_json::from_str(include_str!(
+        "../examples/commands/update-project-search-hidden.json"
+    ))
+    .expect("update example");
+    let command: AgentCommand =
+        serde_json::from_value(update["command"].clone()).expect("update command");
+    assert_eq!(command.command_type, CommandType::UpdateProjectSearchHidden);
+    assert!(
+        command
+            .update_project_search_hidden_payload()
+            .expect("payload")
+            .search_hidden
+    );
+    let result: UpdateProjectSearchHiddenResult =
+        serde_json::from_value(update["complete"]["result"].clone()).expect("result");
+    assert_eq!(result.status, ProjectRouteUpdate::Updated);
+    assert!(result.search_hidden);
+    assert_eq!(
+        update["event"]["event_type"],
+        "workload.search_hidden.updated"
+    );
 }
 
 #[test]

@@ -176,6 +176,12 @@ pub struct DeployProjectPayload {
     /// name fails the deployment before anything is built.
     #[serde(default, skip_serializing_if = "RequestedCustomDomains::is_absent")]
     pub custom_domains: RequestedCustomDomains,
+    /// Whether the route tells search engines to leave the site out
+    /// (`X-Robots-Tag: noindex`). Absent keeps what the project's route on the
+    /// node has. Sent only to a node that advertises
+    /// [`crate::SEARCH_HIDDEN_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_hidden: Option<bool>,
     /// Asks the node to serve the deployment's files from its router instead
     /// of a container, when the built image is one of Railpack's static-file
     /// images. Sent only to a node that advertises

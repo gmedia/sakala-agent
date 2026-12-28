@@ -16,17 +16,19 @@ use sakala_agent_core::ports::{
     RuntimeHealthSnapshot, RuntimeImageCleanup, RuntimeNetwork, RuntimeNetworkReconciliation,
     RuntimePreflightCheck, RuntimePreflightReport, RuntimeReconciliationReport,
     RuntimeReplicaRestoration, RuntimeReporter, RuntimeReporterFactory,
-    UpdateProjectDomainsRequest, WorkloadLifecycleRequest, process_reporter,
+    UpdateProjectDomainsRequest, UpdateProjectSearchHiddenRequest, WorkloadLifecycleRequest,
+    process_reporter,
 };
 use sakala_agent_protocol::{
     AppliedRuntimeResources, CrashedWorkloadDetail, DeployProjectPayload, DeployProjectResult,
     DeploymentBuilder, DeploymentEventLevel, DeploymentLog, ImageReuseFallbackReason,
     InspectProjectPayload, JOB_FINISHED_EVENT, JOB_STARTED_EVENT, LogBounds, LogStream,
     MAX_CUSTOM_DOMAINS_PER_PROJECT, MAX_JOB_TIMEOUT_SECONDS, PROCESSES_IGNORED_EVENT,
-    ProjectDomainsUpdate, ReconcileWorkloadAction, RequestedCustomDomains, RequestedImageReuse,
+    ProjectRouteUpdate, ReconcileWorkloadAction, RequestedCustomDomains, RequestedImageReuse,
     RequestedProcesses, RunJobPayload, RunJobResult, RuntimeCleanupTarget,
     STATIC_FILES_SERVED_EVENT, STATIC_FILES_SKIPPED_EVENT, ServingMode, SleepingPage,
-    UpdateProjectDomainsResult, ValkeyAttachment, WorkloadMetrics, WorkloadProbe, WorkloadTraffic,
+    UpdateProjectDomainsResult, UpdateProjectSearchHiddenResult, ValkeyAttachment, WorkloadMetrics,
+    WorkloadProbe, WorkloadTraffic,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -85,6 +87,8 @@ use crate::{
 const IMAGES_RETAINED_EVENT: &str = "deployment.images.retained";
 /// `UpdateProjectDomains` changed the hosts the project's route serves.
 const CUSTOM_DOMAINS_UPDATED_EVENT: &str = "workload.domains.updated";
+/// `UpdateProjectSearchHidden` changed whether the route sends `noindex`.
+const SEARCH_HIDDEN_UPDATED_EVENT: &str = "workload.search_hidden.updated";
 /// `phase` of the operator log lines a wake writes, in order: the node
 /// admitted the project, one per container started, one replica answered,
 /// and the serving route replaced the sleeping page. Each line carries the
@@ -1018,6 +1022,7 @@ impl DockerRuntimeExecutor {
                     deployment_id,
                     domain: payload.domain.clone(),
                     custom_domains,
+                    search_hidden: payload.search_hidden,
                     upstreams: containers.clone(),
                     port: payload.container_port,
                 },
@@ -1251,6 +1256,7 @@ impl DockerRuntimeExecutor {
                 deployment_id,
                 domain: payload.domain.clone(),
                 custom_domains,
+                search_hidden: payload.search_hidden,
                 root: site.router_root.clone(),
                 image_id: site.image_id.clone(),
                 site: site.kind,
@@ -1967,11 +1973,12 @@ impl DockerRuntimeExecutor {
         &self,
         workloads: &[ManagedWorkload],
         custom_domains: Vec<String>,
+        search_hidden: Option<bool>,
         swap: RouteSwap,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
         self.wait_until_routable(workloads, swap).await?;
-        self.write_serving_route(workloads, custom_domains, swap, reporter)
+        self.write_serving_route(workloads, custom_domains, search_hidden, swap, reporter)
             .await
     }
 
@@ -2000,6 +2007,7 @@ impl DockerRuntimeExecutor {
         &self,
         workloads: &[ManagedWorkload],
         custom_domains: Vec<String>,
+        search_hidden: Option<bool>,
         swap: RouteSwap,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
@@ -2009,6 +2017,7 @@ impl DockerRuntimeExecutor {
             deployment_id: first.deployment_id,
             domain: first.domain.clone(),
             custom_domains,
+            search_hidden,
             upstreams: workloads
                 .iter()
                 .map(|workload| workload.name.clone())
@@ -2093,7 +2102,7 @@ impl DockerRuntimeExecutor {
             .routes
             .update_custom_domains(request.project_id, &custom_domains, reporter.as_ref())
             .await?;
-        if status == ProjectDomainsUpdate::Updated {
+        if status == ProjectRouteUpdate::Updated {
             emit_event(
                 reporter.as_ref(),
                 CUSTOM_DOMAINS_UPDATED_EVENT,
@@ -2104,11 +2113,46 @@ impl DockerRuntimeExecutor {
         }
         let result = UpdateProjectDomainsResult {
             status,
-            custom_domains: if status == ProjectDomainsUpdate::NoRoute {
+            custom_domains: if status == ProjectRouteUpdate::NoRoute {
                 Vec::new()
             } else {
                 custom_domains
             },
+        };
+        Ok(CommandOutput::with_result(
+            serde_json::to_value(result).expect("the update result always serializes"),
+        ))
+    }
+
+    async fn run_update_search_hidden(
+        &self,
+        request: UpdateProjectSearchHiddenRequest,
+        reporter: Arc<dyn RuntimeReporter>,
+    ) -> Result<CommandOutput, RuntimeError> {
+        if request.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        let search_hidden = request.search_hidden;
+        let status = self
+            .routes
+            .update_search_hidden(request.project_id, search_hidden, reporter.as_ref())
+            .await?;
+        if status == ProjectRouteUpdate::Updated {
+            emit_event(
+                reporter.as_ref(),
+                SEARCH_HIDDEN_UPDATED_EVENT,
+                if search_hidden {
+                    "The project's route now tells search engines to leave the site out."
+                } else {
+                    "The project's route no longer tells search engines to leave the site out."
+                },
+                json!({ "project_id": request.project_id, "search_hidden": search_hidden }),
+            )
+            .await?;
+        }
+        let result = UpdateProjectSearchHiddenResult {
+            status,
+            search_hidden: search_hidden && status != ProjectRouteUpdate::NoRoute,
         };
         Ok(CommandOutput::with_result(
             serde_json::to_value(result).expect("the update result always serializes"),
@@ -2242,6 +2286,7 @@ impl DockerRuntimeExecutor {
         self.activate_workload(
             &restarted,
             custom_domains,
+            request.search_hidden,
             RouteSwap::Checked,
             reporter.as_ref(),
         )
@@ -2348,6 +2393,7 @@ impl DockerRuntimeExecutor {
                 workload,
                 request.sleeping_page,
                 custom_domains,
+                request.search_hidden,
                 reporter.as_ref(),
             )
             .await?;
@@ -2443,6 +2489,7 @@ impl DockerRuntimeExecutor {
         workload: &ManagedWorkload,
         page: SleepingPage,
         custom_domains: Vec<String>,
+        search_hidden: Option<bool>,
         reporter: &dyn RuntimeReporter,
     ) -> Result<(), RuntimeError> {
         let page = match page {
@@ -2464,6 +2511,7 @@ impl DockerRuntimeExecutor {
             deployment_id: workload.deployment_id,
             domain: workload.domain.clone(),
             custom_domains,
+            search_hidden,
             page,
             console_url: self.public_console_url.clone(),
         });
@@ -2564,7 +2612,13 @@ impl DockerRuntimeExecutor {
         // Writes the serving route over the sleeping one in one rename, and puts
         // the sleeping page back when the router refuses the new route.
         if let Err(error) = self
-            .write_serving_route(&woken, custom_domains, RouteSwap::Wake, reporter.as_ref())
+            .write_serving_route(
+                &woken,
+                custom_domains,
+                request.search_hidden,
+                RouteSwap::Wake,
+                reporter.as_ref(),
+            )
             .await
         {
             self.stop_failed_wake(&started).await;
@@ -2633,6 +2687,7 @@ impl DockerRuntimeExecutor {
         self.activate_workload(
             &workloads,
             custom_domains,
+            request.search_hidden,
             RouteSwap::Checked,
             reporter.as_ref(),
         )
@@ -3375,6 +3430,7 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
                     self.activate_workload(
                         &web,
                         custom_domains,
+                        None,
                         RouteSwap::Checked,
                         reporter.as_ref(),
                     )
@@ -3557,6 +3613,17 @@ impl RuntimeExecutor for DockerRuntimeExecutor {
     ) -> Result<CommandOutput, RuntimeExecutionError> {
         let _project = self.project_locks.lock(request.project_id).await;
         self.run_update_domains(request, reporter)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn update_project_search_hidden(
+        &self,
+        request: UpdateProjectSearchHiddenRequest,
+        reporter: Arc<dyn RuntimeReporter>,
+    ) -> Result<CommandOutput, RuntimeExecutionError> {
+        let _project = self.project_locks.lock(request.project_id).await;
+        self.run_update_search_hidden(request, reporter)
             .await
             .map_err(Into::into)
     }
