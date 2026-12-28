@@ -13408,7 +13408,7 @@ async fn update_project_search_hidden_rewrites_the_route_without_touching_contai
 }
 
 #[tokio::test]
-async fn deploy_sleep_and_wake_write_search_hidden_into_the_route() {
+async fn every_command_that_writes_the_route_writes_search_hidden_into_it() {
     let hidden = |route: &std::path::Path| {
         fs::read_to_string(route)
             .expect("route")
@@ -13457,6 +13457,37 @@ async fn deploy_sleep_and_wake_write_search_hidden_into_the_route() {
         .await
         .expect("wake");
         assert_eq!(hidden(&route), expected, "{requested:?}");
+    }
+
+    // A restart, through the dispatcher so the payload is read too.
+    for requested in [true, false] {
+        let shown = serving_route_with("");
+        let before = if requested {
+            shown
+        } else {
+            format!(
+                "{}\n\theader X-Robots-Tag noindex\n}}\n",
+                shown.strip_suffix("\n}\n").expect("site block")
+            )
+        };
+        write_route(&config, PROJECT, &before);
+        assert_eq!(hidden(&route), !requested);
+        let restart = AgentCommand {
+            command_type: CommandType::RestartProject,
+            deployment_id: Some(DEPLOYMENT.parse().expect("deployment")),
+            ..update_domains_command(json!({ "search_hidden": requested }))
+        };
+        dispatch(
+            DockerRuntimeExecutor::with_runner(
+                config.clone(),
+                Arc::new(FakeRunner::new(true).with_docker_ps(RUNNING_WORKLOAD)),
+            ),
+            &restart,
+            Arc::new(RecordingReporter::default()),
+        )
+        .await
+        .expect("restart");
+        assert_eq!(hidden(&route), requested);
     }
 
     let mut command = deploy_command("auto");
