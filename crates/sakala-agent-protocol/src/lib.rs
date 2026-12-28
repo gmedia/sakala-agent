@@ -21,6 +21,7 @@ pub mod node;
 pub mod placement;
 pub mod processes;
 pub mod repositories;
+pub mod search_hidden;
 pub mod static_files;
 pub mod status;
 pub mod valkey;
@@ -38,7 +39,7 @@ pub use commands::{
 };
 pub use custom_domains::{
     CUSTOM_DOMAINS_CAPABILITY, CustomDomainsPayload, MAX_CUSTOM_DOMAINS_PER_PROJECT,
-    ProjectDomainsUpdate, RequestedCustomDomains, UpdateProjectDomainsPayload,
+    ProjectRouteUpdate, RequestedCustomDomains, UpdateProjectDomainsPayload,
     UpdateProjectDomainsResult,
 };
 pub use databases::{
@@ -86,6 +87,9 @@ pub use processes::{
     WORKER_PROCESSES_CAPABILITY, WorkerProcess, is_valid_process_name,
 };
 pub use repositories::RepositoryAccess;
+pub use search_hidden::{
+    SEARCH_HIDDEN_CAPABILITY, UpdateProjectSearchHiddenPayload, UpdateProjectSearchHiddenResult,
+};
 pub use static_files::{
     STATIC_FILES_CAPABILITY, STATIC_FILES_SERVED_EVENT, STATIC_FILES_SKIPPED_EVENT, ServingMode,
     StaticFilesFallbackReason,

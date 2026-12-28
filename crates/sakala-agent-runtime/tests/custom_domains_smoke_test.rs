@@ -344,6 +344,7 @@ async fn a_custom_domain_is_served_counted_kept_through_sleep_and_moved_without_
         remove_images: false,
         sleeping_page: SleepingPage::Waking,
         custom_domains: RequestedCustomDomains::Absent,
+        search_hidden: None,
         cancellation: CancellationToken::new(),
     };
     executor

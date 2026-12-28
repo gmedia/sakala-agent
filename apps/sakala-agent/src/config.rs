@@ -22,7 +22,8 @@ use sakala_agent_protocol::{
     CUSTOM_DOMAINS_CAPABILITY, DatabaseEndpoint, EGRESS_WATCH_CAPABILITY, IMAGE_REUSE_CAPABILITY,
     IMAGE_ROLLBACK_CAPABILITY, MANAGED_POSTGRES_CAPABILITY, MANAGED_S3_CAPABILITY,
     MANAGED_VALKEY_CAPABILITY, RUNTIME_LOG_WINDOW_CAPABILITY, Region, SCHEDULED_JOBS_CAPABILITY,
-    STATIC_FILES_CAPABILITY, WORKER_PROCESSES_CAPABILITY, WORKLOAD_PROBES_CAPABILITY,
+    SEARCH_HIDDEN_CAPABILITY, STATIC_FILES_CAPABILITY, WORKER_PROCESSES_CAPABILITY,
+    WORKLOAD_PROBES_CAPABILITY,
 };
 use sakala_agent_runtime::{
     ContainerLogLimits, DEFAULT_CONTAINER_LOG_MAX_FILES, DEFAULT_CONTAINER_LOG_MAX_SIZE_MB,
@@ -1126,6 +1127,9 @@ fn capabilities(runtime_driver: RuntimeDriver) -> Vec<String> {
             // `custom_domains` on route-writing commands, `UpdateProjectDomains`,
             // and traffic counted for custom hosts (ADR-024).
             CUSTOM_DOMAINS_CAPABILITY,
+            // `search_hidden` on the same commands, and
+            // `UpdateProjectSearchHidden`.
+            SEARCH_HIDDEN_CAPABILITY,
             // `log_bounds.runtime_max_bytes_per_day`: a reporter of its own per
             // log follower, under a guard per UTC day instead of the command's
             // lifetime budget.
@@ -1682,6 +1686,21 @@ mod tests {
                 .capabilities
                 .contains(&CUSTOM_DOMAINS_CAPABILITY.to_owned())
         );
+    }
+
+    #[test]
+    fn search_hidden_is_advertised_only_by_the_docker_runtime() {
+        let docker = HashMap::from([("SAKALA_RUNTIME_DRIVER".to_owned(), "docker".to_owned())]);
+        for (values, advertised) in [(docker, true), (HashMap::new(), false)] {
+            assert_eq!(
+                from_values(&values)
+                    .expect("config")
+                    .agent
+                    .capabilities
+                    .contains(&SEARCH_HIDDEN_CAPABILITY.to_owned()),
+                advertised
+            );
+        }
     }
 
     #[test]

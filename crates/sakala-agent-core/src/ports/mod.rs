@@ -21,5 +21,6 @@ pub use runtime::{
     RuntimeNetwork, RuntimeNetworkReconciliation, RuntimeOrphan, RuntimePreflightCheck,
     RuntimePreflightReport, RuntimeReconciliationReport, RuntimeReplicaRestoration,
     RuntimeReporter, RuntimeReporterFactory, RuntimeStaleImage, RuntimeStaleRoute, RuntimeWorkload,
-    UpdateProjectDomainsRequest, WorkloadAddress, WorkloadLifecycleRequest, process_reporter,
+    UpdateProjectDomainsRequest, UpdateProjectSearchHiddenRequest, WorkloadAddress,
+    WorkloadLifecycleRequest, process_reporter,
 };

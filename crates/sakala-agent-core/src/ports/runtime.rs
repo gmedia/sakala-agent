@@ -116,6 +116,9 @@ pub struct WorkloadLifecycleRequest {
     /// `WakeProject`, `RestartProject`, and `SleepProject` read it: the custom
     /// domains the route they write serves. Absent keeps the route's own.
     pub custom_domains: RequestedCustomDomains,
+    /// The same commands read it: whether the route they write sends
+    /// `X-Robots-Tag: noindex`. `None` keeps what the route has.
+    pub search_hidden: Option<bool>,
     pub cancellation: CancellationToken,
 }
 
@@ -128,6 +131,17 @@ pub struct UpdateProjectDomainsRequest {
     pub command_id: Uuid,
     pub project_id: Uuid,
     pub custom_domains: Vec<String>,
+    pub cancellation: CancellationToken,
+}
+
+/// `UpdateProjectSearchHidden`: whether the project's route sends
+/// `X-Robots-Tag: noindex`. Like [`UpdateProjectDomainsRequest`], it applies
+/// to the project's route whatever deployment it serves.
+#[derive(Clone, Debug)]
+pub struct UpdateProjectSearchHiddenRequest {
+    pub command_id: Uuid,
+    pub project_id: Uuid,
+    pub search_hidden: bool,
     pub cancellation: CancellationToken,
 }
 
@@ -699,6 +713,18 @@ pub trait RuntimeExecutor: Send + Sync {
     ) -> Result<CommandOutput, RuntimeExecutionError> {
         Err(RuntimeExecutionError::unsupported_command(
             "runtime does not support custom domains",
+        ))
+    }
+
+    /// Shows the project's site to search engines or hides it, serving or
+    /// sleeping, without touching its containers.
+    async fn update_project_search_hidden(
+        &self,
+        _request: UpdateProjectSearchHiddenRequest,
+        _reporter: Arc<dyn RuntimeReporter>,
+    ) -> Result<CommandOutput, RuntimeExecutionError> {
+        Err(RuntimeExecutionError::unsupported_command(
+            "runtime does not support hiding a site from search engines",
         ))
     }
 

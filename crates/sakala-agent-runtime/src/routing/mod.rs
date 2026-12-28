@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 
 use sakala_agent_core::ports::RuntimeStaleRoute;
-use sakala_agent_protocol::ProjectDomainsUpdate;
+use sakala_agent_protocol::ProjectRouteUpdate;
 use uuid::Uuid;
 
 use crate::{RuntimeError, RuntimeReporter};
@@ -49,6 +49,9 @@ pub struct RouteSpec {
     /// Further hosts the route serves, checked, sorted, and each once. No other
     /// project's route may hold one of them.
     pub custom_domains: Vec<String>,
+    /// Whether every response tells search engines to leave the site out.
+    /// `None` keeps what the project's route has now.
+    pub search_hidden: Option<bool>,
     /// The container name of every replica, in replica order. One name gives
     /// the plain proxy every earlier Agent wrote; several are balanced.
     pub upstreams: Vec<String>,
@@ -64,6 +67,8 @@ pub struct FilesRouteSpec {
     pub domain: String,
     /// As in [`RouteSpec::custom_domains`].
     pub custom_domains: Vec<String>,
+    /// As in [`RouteSpec::search_hidden`].
+    pub search_hidden: Option<bool>,
     /// The deployment's folder as the router sees it, built from the
     /// operator's router folder and the two IDs only.
     pub root: String,
@@ -131,9 +136,23 @@ pub trait RouteManager: Send + Sync {
         _project_id: Uuid,
         _custom_domains: &[String],
         _reporter: &dyn RuntimeReporter,
-    ) -> Result<ProjectDomainsUpdate, RuntimeError> {
+    ) -> Result<ProjectRouteUpdate, RuntimeError> {
         Err(RuntimeError::Routing(
             "this route manager cannot change custom domains".to_owned(),
+        ))
+    }
+
+    /// Makes the project's route, whichever kind it is, tell search engines to
+    /// leave the site out, or stop telling them. Validated, reloaded, and
+    /// restored like [`RouteManager::update_custom_domains`].
+    async fn update_search_hidden(
+        &self,
+        _project_id: Uuid,
+        _search_hidden: bool,
+        _reporter: &dyn RuntimeReporter,
+    ) -> Result<ProjectRouteUpdate, RuntimeError> {
+        Err(RuntimeError::Routing(
+            "this route manager cannot hide a site from search engines".to_owned(),
         ))
     }
 

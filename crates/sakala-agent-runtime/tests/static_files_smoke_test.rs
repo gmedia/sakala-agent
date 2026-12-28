@@ -513,6 +513,7 @@ impl Harness {
     fn request(project: Uuid, deployment: Uuid) -> WorkloadLifecycleRequest {
         WorkloadLifecycleRequest {
             custom_domains: Default::default(),
+            search_hidden: None,
             command_id: Uuid::new_v4(),
             project_id: project,
             deployment_id: deployment,

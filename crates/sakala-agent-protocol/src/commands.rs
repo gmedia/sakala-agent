@@ -8,7 +8,8 @@ use crate::{
     DatabaseTargetPayload, DeployProjectPayload, DropDatabasePayload, InspectProjectPayload,
     InstallDatabaseExtensionPayload, ResizeValkeyPayload, RotateBucketKeyPayload,
     RotateDatabasePasswordPayload, RotateValkeyPasswordPayload, RunJobPayload,
-    SetBucketQuotaPayload, UpdateProjectDomainsPayload, ValkeyPayloadError, ValkeyTargetPayload,
+    SetBucketQuotaPayload, UpdateProjectDomainsPayload, UpdateProjectSearchHiddenPayload,
+    ValkeyPayloadError, ValkeyTargetPayload,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -121,6 +122,9 @@ pub enum CommandType {
     /// Replaces the custom domains of a project's route without a redeploy,
     /// only on nodes that advertise `custom-domains`.
     UpdateProjectDomains,
+    /// Shows a project's site to search engines or hides it, without a
+    /// deployment, only on nodes that advertise `search-hidden`.
+    UpdateProjectSearchHidden,
 }
 
 /// Command record returned by the control-plane polling endpoint.
@@ -244,6 +248,21 @@ impl AgentCommand {
     pub fn update_project_domains_payload(
         &self,
     ) -> Result<UpdateProjectDomainsPayload, serde_json::Error> {
+        serde_json::from_value(self.payload.clone())
+    }
+
+    /// The `search_hidden` of a `WakeProject`, `RestartProject`, or
+    /// `SleepProject` payload. `None` (missing or `null`) keeps what the route
+    /// has, as [`Self::custom_domains_payload`] does.
+    pub fn search_hidden_payload(&self) -> Result<Option<bool>, serde_json::Error> {
+        self.payload
+            .get("search_hidden")
+            .map_or(Ok(None), |value| serde_json::from_value(value.clone()))
+    }
+
+    pub fn update_project_search_hidden_payload(
+        &self,
+    ) -> Result<UpdateProjectSearchHiddenPayload, serde_json::Error> {
         serde_json::from_value(self.payload.clone())
     }
 

@@ -7646,6 +7646,7 @@ fn inspect_command() -> AgentCommand {
 fn lifecycle_request() -> WorkloadLifecycleRequest {
     WorkloadLifecycleRequest {
         custom_domains: Default::default(),
+        search_hidden: None,
         command_id: Uuid::new_v4(),
         project_id: Uuid::parse_str("ff66ed4a-6303-4be6-8ef4-63c28b112680").expect("project UUID"),
         deployment_id: Uuid::parse_str("4f1f21ef-730d-42d5-a46d-d965353cb993")
@@ -9304,6 +9305,8 @@ fn replica_rows(count: u32, status: &str) -> String {
 /// The lines every serving route carries: the client address the router
 /// resolved, as the only forwarded address, and host-only upstream cookies.
 const ROUTE_HEADERS: &str = "\t\theader_up X-Forwarded-For {client_ip}\n\t\theader_up X-Real-IP {client_ip}\n\t\theader_down Set-Cookie \"(?i);\\s*domain\\s*=[^;]*\" \"\"\n\t\theader_down -Sakala-Sleeping\n";
+/// What every serving route answers its own errors with, kept out of search engines.
+const ROUTER_ERRORS: &str = "\thandle_errors {\n\t\theader X-Robots-Tag noindex\n\t}\n";
 
 fn balanced_route(upstreams: &[String]) -> String {
     let upstreams = upstreams
@@ -9311,7 +9314,7 @@ fn balanced_route(upstreams: &[String]) -> String {
         .map(|name| format!(" {name}:3000"))
         .collect::<String>();
     format!(
-        "# Managed by sakala-agent for project {PROJECT} deployment {DEPLOYMENT}.\nportfolio.run.sakala.localhost:80 {{\n\treverse_proxy{upstreams} {{\n\t\tlb_policy least_conn\n\t\tlb_try_duration 5s\n\t\tlb_try_interval 250ms\n\t\tfail_duration 10s\n{ROUTE_HEADERS}\t}}\n}}\n"
+        "# Managed by sakala-agent for project {PROJECT} deployment {DEPLOYMENT}.\nportfolio.run.sakala.localhost:80 {{\n\treverse_proxy{upstreams} {{\n\t\tlb_policy least_conn\n\t\tlb_try_duration 5s\n\t\tlb_try_interval 250ms\n\t\tfail_duration 10s\n{ROUTE_HEADERS}\t}}\n{ROUTER_ERRORS}}}\n"
     )
 }
 
@@ -9411,7 +9414,7 @@ async fn one_replica_keeps_the_container_name_of_earlier_agents() {
         assert_eq!(
             fs::read_to_string(route_file(&config)).expect("route"),
             format!(
-                "# Managed by sakala-agent for project {PROJECT} deployment {DEPLOYMENT}.\nportfolio.run.sakala.localhost:80 {{\n\treverse_proxy {BASE_NAME}:3000 {{\n{ROUTE_HEADERS}\t}}\n}}\n"
+                "# Managed by sakala-agent for project {PROJECT} deployment {DEPLOYMENT}.\nportfolio.run.sakala.localhost:80 {{\n\treverse_proxy {BASE_NAME}:3000 {{\n{ROUTE_HEADERS}\t}}\n{ROUTER_ERRORS}}}\n"
             )
         );
     }
@@ -10161,6 +10164,7 @@ async fn replica_restore_gives_way_to_a_command_of_the_same_project() {
                 .sleep_project(
                     WorkloadLifecycleRequest {
                         custom_domains: Default::default(),
+                        search_hidden: None,
                         command_id: Uuid::new_v4(),
                         project_id: Uuid::parse_str(RESTORE_PROJECT).expect("project UUID"),
                         deployment_id: Uuid::parse_str(RESTORE_DEPLOYMENT)
@@ -13324,6 +13328,178 @@ async fn update_project_domains_rewrites_the_route_without_touching_containers()
     .await
     .expect_err("refused");
     assert_eq!(error.code(), "invalid_runtime_command");
+}
+
+#[tokio::test]
+async fn update_project_search_hidden_rewrites_the_route_without_touching_containers() {
+    let temp = TempDir::new().expect("temp directory should be available");
+    let config = runtime_config(&temp);
+    let runner = Arc::new(FakeRunner::new(true));
+    let update = |hidden: bool| AgentCommand {
+        command_type: CommandType::UpdateProjectSearchHidden,
+        ..update_domains_command(json!({ "search_hidden": hidden }))
+    };
+    let run = async |hidden: bool| {
+        let reporter = Arc::new(RecordingReporter::default());
+        let output = dispatch(
+            DockerRuntimeExecutor::with_runner(config.clone(), runner.clone()),
+            &update(hidden),
+            Arc::clone(&reporter),
+        )
+        .await
+        .expect("update");
+        let events = reporter
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .map(|event| event.event_type.clone())
+            .collect::<Vec<_>>();
+        (output.result, events)
+    };
+
+    assert_eq!(
+        run(true).await,
+        (
+            json!({ "status": "no_route", "search_hidden": false }),
+            vec![]
+        )
+    );
+
+    let route = write_route(&config, PROJECT, &serving_route_with(""));
+    let before = fs::read_to_string(&route).expect("route");
+    let updated = vec!["workload.search_hidden.updated".to_owned()];
+    assert_eq!(
+        run(true).await,
+        (
+            json!({ "status": "updated", "search_hidden": true }),
+            updated.clone()
+        )
+    );
+    assert!(
+        fs::read_to_string(&route)
+            .expect("route")
+            .ends_with("\n\theader X-Robots-Tag noindex\n}\n")
+    );
+    assert_eq!(
+        run(true).await,
+        (
+            json!({ "status": "unchanged", "search_hidden": true }),
+            vec![]
+        )
+    );
+    assert_eq!(
+        run(false).await,
+        (
+            json!({ "status": "updated", "search_hidden": false }),
+            updated
+        )
+    );
+    assert_eq!(fs::read_to_string(&route).expect("route"), before);
+    assert!(
+        runner
+            .commands
+            .lock()
+            .expect("command lock")
+            .iter()
+            .all(|command| command.args.iter().any(|arg| arg == "caddy")),
+        "only the router was validated and reloaded"
+    );
+}
+
+#[tokio::test]
+async fn every_command_that_writes_the_route_writes_search_hidden_into_it() {
+    let hidden = |route: &std::path::Path| {
+        fs::read_to_string(route)
+            .expect("route")
+            .ends_with("\n\theader X-Robots-Tag noindex\n}\n")
+    };
+    let temp = TempDir::new().expect("temp directory should be available");
+    let config = runtime_config(&temp);
+    let route = write_route(&config, PROJECT, &serving_route_with(""));
+    let sleeper = DockerRuntimeExecutor::with_runner(
+        config.clone(),
+        Arc::new(FakeRunner::new(true).with_docker_ps(RUNNING_WORKLOAD)),
+    );
+    RuntimeExecutor::sleep_project(
+        &sleeper,
+        WorkloadLifecycleRequest {
+            search_hidden: Some(true),
+            ..lifecycle_request()
+        },
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("sleep");
+    assert!(hidden(&route));
+
+    // A wake that says nothing keeps it; one that does changes it.
+    for (requested, expected) in [(None, true), (Some(false), false)] {
+        write_route(&config, PROJECT, &{
+            let sleeping = sleeping_route(PROJECT, DEPLOYMENT);
+            format!(
+                "{}\n\theader X-Robots-Tag noindex\n}}\n",
+                sleeping.strip_suffix("\n}\n").expect("site block")
+            )
+        });
+        let waker = DockerRuntimeExecutor::with_runner(
+            config.clone(),
+            Arc::new(FakeRunner::new(true).with_docker_ps(EXITED_WORKLOAD)),
+        );
+        RuntimeExecutor::wake_project(
+            &waker,
+            WorkloadLifecycleRequest {
+                search_hidden: requested,
+                ..lifecycle_request()
+            },
+            Arc::new(RecordingReporter::default()),
+        )
+        .await
+        .expect("wake");
+        assert_eq!(hidden(&route), expected, "{requested:?}");
+    }
+
+    // A restart, through the dispatcher so the payload is read too.
+    for requested in [true, false] {
+        let shown = serving_route_with("");
+        let before = if requested {
+            shown
+        } else {
+            format!(
+                "{}\n\theader X-Robots-Tag noindex\n}}\n",
+                shown.strip_suffix("\n}\n").expect("site block")
+            )
+        };
+        write_route(&config, PROJECT, &before);
+        assert_eq!(hidden(&route), !requested);
+        let restart = AgentCommand {
+            command_type: CommandType::RestartProject,
+            deployment_id: Some(DEPLOYMENT.parse().expect("deployment")),
+            ..update_domains_command(json!({ "search_hidden": requested }))
+        };
+        dispatch(
+            DockerRuntimeExecutor::with_runner(
+                config.clone(),
+                Arc::new(FakeRunner::new(true).with_docker_ps(RUNNING_WORKLOAD)),
+            ),
+            &restart,
+            Arc::new(RecordingReporter::default()),
+        )
+        .await
+        .expect("restart");
+        assert_eq!(hidden(&route), requested);
+    }
+
+    let mut command = deploy_command("auto");
+    command.payload["search_hidden"] = json!(true);
+    dispatch(
+        DockerRuntimeExecutor::with_runner(config, Arc::new(FakeRunner::new(true))),
+        &command,
+        Arc::new(RecordingReporter::default()),
+    )
+    .await
+    .expect("deploy");
+    assert!(hidden(&route));
 }
 
 #[tokio::test]

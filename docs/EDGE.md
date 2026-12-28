@@ -150,12 +150,16 @@ TLS, listener, dan jawaban untuk host yang tidak dikenal tetap di konfigurasi st
 	}
 	import /var/lib/sakala-edge/routes.caddy
 	handle {
+		header X-Robots-Tag noindex
 		respond "Not found" 404
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }
 ```
 
-Blok `handle` tanpa matcher selalu diurutkan Caddy paling akhir, jadi host yang tidak ada di tabel mendapat 404. File yang sama boleh diimport di beberapa site wildcard, misalnya `*.sakala.app` dan `*.staging.sakala.app`; matcher host yang tidak cocok dengan site itu tidak pernah terpicu.
+Blok `handle` tanpa matcher selalu diurutkan Caddy paling akhir, jadi host yang tidak ada di tabel mendapat 404. `X-Robots-Tag: noindex` di sana dan di `handle_errors` menjaga 404 itu, dan 502 dari node yang tidak menjawab, tidak masuk mesin pencari. File yang sama boleh diimport di beberapa site wildcard, misalnya `*.sakala.app` dan `*.staging.sakala.app`; matcher host yang tidak cocok dengan site itu tidak pernah terpicu.
 
 Buat `routes.caddy` kosong saat instalasi (`install -m 0644 /dev/null /var/lib/sakala-edge/routes.caddy`), karena Caddy menolak `import` ke file yang belum ada dan Caddy bisa start sebelum Edge. Bila Caddy berjalan di container, mount direktorinya, bukan filenya, supaya rename terlihat di dalam container.
 
@@ -337,7 +341,9 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 `caddy/sakala.custom-domains.<env>.Caddyfile`:
 
 - `sakala_custom_domain_tls`: Let's Encrypt saja, lewat HTTP-01 atau TLS-ALPN-01,
-  dengan akun ACME tanpa alamat email (alasannya ada di bawah contoh).
+  dengan akun ACME tanpa alamat email (alasannya ada di bawah contoh). Karena setiap site
+  custom domain mengimportnya, blok `handle_errors` di sini juga memberi `noindex` pada
+  error Caddy host sendiri, misalnya 502 saat node tidak menjawab.
 - `sakala_not_found`: satu blok `handle` yang memasang header halaman (HTML, `no-store`,
   `noindex`, CSP) dan menjawab halaman "Belum ada aplikasi di alamat ini" dengan 404,
   halaman yang sama dengan site wildcard untuk project yang tidak dikenal.
@@ -350,6 +356,9 @@ tingkat atas, bukan di dalam site wildcard. Di `sakala-deployment` keduanya ada 
 		issuer acme {
 			dir https://acme-v02.api.letsencrypt.org/directory
 		}
+	}
+	handle_errors {
+		header X-Robots-Tag noindex
 	}
 }
 

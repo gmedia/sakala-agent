@@ -84,24 +84,25 @@ pub struct UpdateProjectDomainsPayload {
     pub custom_domains: Vec<String>,
 }
 
-/// What `UpdateProjectDomains` did.
+/// What a command that only changes a project's route did:
+/// `UpdateProjectDomains` and `UpdateProjectSearchHidden`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProjectDomainsUpdate {
-    /// The route now serves exactly the requested custom domains; the router
-    /// validated and reloaded it.
+pub enum ProjectRouteUpdate {
+    /// The route now serves what was requested; the router validated and
+    /// reloaded it.
     Updated,
-    /// The route already served exactly these; nothing was written.
+    /// The route already served exactly that; nothing was written.
     Unchanged,
     /// The project has no route on this node, so there was nothing to
-    /// change. The next command that writes its route carries the list.
+    /// change. The next command that writes its route carries the setting.
     NoRoute,
 }
 
 /// Result of `UpdateProjectDomains`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UpdateProjectDomainsResult {
-    pub status: ProjectDomainsUpdate,
+    pub status: ProjectRouteUpdate,
     /// The custom domains the route serves now, sorted, each once. Empty with
     /// `no_route`.
     pub custom_domains: Vec<String>,
@@ -184,7 +185,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(UpdateProjectDomainsResult {
-                status: ProjectDomainsUpdate::NoRoute,
+                status: ProjectRouteUpdate::NoRoute,
                 custom_domains: Vec::new(),
             })
             .expect("serialize"),

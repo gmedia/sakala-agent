@@ -19,6 +19,9 @@
 			dir https://acme-v02.api.letsencrypt.org/directory
 		}
 	}
+	handle_errors {
+		header X-Robots-Tag noindex
+	}
 }
 
 # The page a custom domain without a workload answers, with its status and

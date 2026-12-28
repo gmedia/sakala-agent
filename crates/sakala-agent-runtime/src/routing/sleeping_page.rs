@@ -48,6 +48,9 @@ pub struct SleepingRouteSpec {
     /// page wakes the project by its slug, taken from `domain`, so a visit
     /// through a custom domain wakes it too.
     pub custom_domains: Vec<String>,
+    /// As in [`super::RouteSpec::search_hidden`]. The page itself always sends
+    /// `noindex`; the route keeps the setting for the wake.
+    pub search_hidden: Option<bool>,
     pub page: SleepingRoutePage,
     /// Where the project's owner manages it (`SAKALA_PUBLIC_CONSOLE_URL`). The
     /// page names the Console without a link when this is unknown.
@@ -568,6 +571,7 @@ mod tests {
     fn route(domain: &str, page: SleepingRoutePage) -> SleepingRouteSpec {
         SleepingRouteSpec {
             custom_domains: Vec::new(),
+            search_hidden: None,
             project_id: Uuid::nil(),
             deployment_id: Uuid::nil(),
             domain: domain.to_owned(),
