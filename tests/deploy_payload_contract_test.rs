@@ -1269,3 +1269,43 @@ fn custom_domain_failure_examples_hold_every_code_with_the_agents_own_messages()
         assert!(codes.contains(code), "{code} is missing from the fixture");
     }
 }
+
+#[test]
+fn every_export_failure_code_has_an_example_body() {
+    use sakala_agent_protocol::{databases::error_codes, export_error_codes as export};
+
+    let examples: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../examples/failures/database-export-failures.json"
+    ))
+    .expect("export failure fixture");
+    let mut codes: Vec<_> = examples
+        .iter()
+        .map(|example| {
+            assert_eq!(example["type"], "ExportDatabase");
+            assert!(example["body"]["error_message"].is_string());
+            example["body"]["error_code"].as_str().expect("code")
+        })
+        .collect();
+    let mut expected = vec![
+        export::UPLOAD_URL_INVALID,
+        export::DATABASE_TOO_LARGE,
+        export::FILE_TOO_LARGE,
+        export::ROW_TOO_LARGE,
+        export::REFUSED,
+        export::TIMEOUT,
+        export::LOCK_TIMEOUT,
+        export::DISK_FULL,
+        export::STORAGE_FULL,
+        export::UPLOAD_FAILED,
+        export::BUSY,
+        export::CANCELLED,
+        export::FAILED,
+        error_codes::DATABASE_ADMIN_UNAVAILABLE,
+        error_codes::DATABASE_NOT_FOUND,
+        error_codes::DATABASE_CONFLICT,
+        "unsupported_runtime_command",
+    ];
+    codes.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(codes, expected);
+}
