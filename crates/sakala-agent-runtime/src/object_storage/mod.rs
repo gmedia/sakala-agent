@@ -6,6 +6,7 @@ mod rustfs;
 
 use std::net::IpAddr;
 
+pub(crate) use rustfs::RC_SCRIPT;
 pub use rustfs::{
     BUCKET_POLICY_ENV, BUCKET_SECRET_ENV, RC_ALIAS, RcObjectStorageAdmin, RustfsAdminConfig,
 };

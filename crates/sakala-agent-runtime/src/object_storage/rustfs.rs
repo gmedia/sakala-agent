@@ -51,7 +51,7 @@ pub const BUCKET_POLICY_ENV: &str = "SAKALA_BUCKET_POLICY";
 /// from the mounted root key files, as in `rc()` of sakala-deployment's
 /// `scripts/object-storage.sh`, so the root key is in no argument list and
 /// never leaves the container.
-const RC_SCRIPT: &str = r#"limit=$1; shift; RC_HOST_sakala="http://$(cat /run/secrets/rustfs-access-key):$(cat /run/secrets/rustfs-secret-key)@$RUSTFS_ADDRESS" exec timeout "$limit" rc --no-color --no-progress "$@""#;
+pub(crate) const RC_SCRIPT: &str = r#"limit=$1; shift; RC_HOST_sakala="http://$(cat /run/secrets/rustfs-access-key):$(cat /run/secrets/rustfs-secret-key)@$RUSTFS_ADDRESS" exec timeout "$limit" rc --no-color --no-progress "$@""#;
 
 /// [`RC_SCRIPT`] with the policy document from [`BUCKET_POLICY_ENV`] on stdin,
 /// for `rc admin policy create ... /dev/stdin`.

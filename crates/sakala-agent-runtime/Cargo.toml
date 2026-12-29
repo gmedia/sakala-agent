@@ -33,6 +33,7 @@ ipnet = { version = "2.12.2", features = ["serde"] }
 httparse = "1.10.1"
 tempfile.workspace = true
 tar = { version = "0.4.46", default-features = false }
+reqwest = { workspace = true, features = ["stream"] }
 
 [lints]
 workspace = true
@@ -40,3 +41,4 @@ workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
