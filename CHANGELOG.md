@@ -4,6 +4,12 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-29
+
+### Security
+
+- Koneksi admin Agent ke database tenant kini memakai setelan session yang tetap (`search_path`, `role`, dan batas waktu) dan membaca katalog PostgreSQL dengan skema lengkap. Setelan yang dipasang pemilik database tidak lagi berlaku untuk koneksi itu. Node yang menjalankan database terkelola sebaiknya segera memakai versi ini.
+
 ## [0.24.0] - 2026-12-23
 
 ### Added
@@ -480,7 +486,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/gmedia/sakala-agent/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/gmedia/sakala-agent/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...v0.22.0

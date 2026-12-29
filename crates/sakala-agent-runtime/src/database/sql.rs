@@ -75,10 +75,11 @@ SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity \
 WHERE usename = $1 AND pid <> pg_backend_pid()";
 
 /// One row when the extension is installed in the current database. `$1` name.
-pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_extension WHERE extname = $1";
+pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = $1";
 
 /// One row when the host has the extension's files. `$1` name.
-pub const EXTENSION_AVAILABLE: &str = "SELECT 1 FROM pg_available_extensions WHERE name = $1";
+pub const EXTENSION_AVAILABLE: &str =
+    "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = $1";
 
 /// Whether the connected user is a superuser, and the server's version number.
 pub const ADMIN_IDENTITY: &str = "\
