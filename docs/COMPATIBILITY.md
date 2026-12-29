@@ -655,7 +655,7 @@ Agent first.
 New configuration: `SAKALA_DATABASE_EXPORTS_ENABLED`, `SAKALA_DATABASE_CONTAINER`.
 
 Turning exports off on the node needs no manual step: the Agent removes leftover export
-roles and containers once at its start. Rolling the Agent back: stop new exports in the API and let the queue empty first. An
+roles and containers once after its start, when PostgreSQL answers. Rolling the Agent back: stop new exports in the API and let the queue empty first. An
 older Agent does not clean up; check that `SELECT rolname FROM pg_roles WHERE rolname ~
 '^x_[0-9a-f]{32}$'` and `docker ps -a --filter label=dev.sakala.database-export` are empty.
 

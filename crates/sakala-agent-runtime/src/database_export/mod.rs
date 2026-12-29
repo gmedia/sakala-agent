@@ -56,6 +56,10 @@ const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
 /// other cleanup nor the node's readiness.
 const ROLE_SWEEP_LIMIT: Duration = Duration::from_secs(60);
 
+/// How often [`remove_export_leftovers`] tries a PostgreSQL that does not
+/// answer yet.
+const LEFTOVERS_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug)]
 pub struct DatabaseExportConfig {
     pub admin: PostgresAdminConfig,
@@ -217,8 +221,9 @@ impl Inner {
     }
 }
 
-/// Removes the containers and roles of exports that were interrupted.
-async fn remove_leftovers(roles: &ExportRoles, is_running: impl Fn(&str) -> bool) {
+/// Removes the containers and roles of exports that were interrupted. False
+/// when the roles could not even be listed, as while PostgreSQL starts.
+async fn remove_leftovers(roles: &ExportRoles, is_running: impl Fn(&str) -> bool) -> bool {
     match dump::leftovers().await {
         Ok(containers) => {
             for container in containers.iter().filter(|name| !is_running(name)) {
@@ -232,7 +237,7 @@ async fn remove_leftovers(roles: &ExportRoles, is_running: impl Fn(&str) -> bool
         Ok(leftovers) => leftovers,
         Err(error) => {
             warn!(%error, "leftover export roles could not be listed");
-            return;
+            return false;
         }
     };
     // Every role is made harmless before any time goes into dropping one.
@@ -261,12 +266,17 @@ async fn remove_leftovers(roles: &ExportRoles, is_running: impl Fn(&str) -> bool
             "removing leftover export roles took too long; the next sweep goes on"
         );
     }
+    true
 }
 
 /// Removes once what an interrupted export left on a node whose exports were
-/// turned off since. Changes nothing on a node that never had one.
+/// turned off since, as soon as PostgreSQL answers. Changes nothing on a node
+/// that never had one.
 pub async fn remove_export_leftovers(admin: PostgresAdminConfig) {
-    remove_leftovers(&ExportRoles::new(admin), |_| false).await;
+    let roles = ExportRoles::new(admin);
+    while !remove_leftovers(&roles, |_| false).await {
+        tokio::time::sleep(LEFTOVERS_RETRY_INTERVAL).await;
+    }
 }
 
 fn cancelled() -> RuntimeExecutionError {

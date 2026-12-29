@@ -162,6 +162,8 @@ menahan lock, sudah tidak bisa dipakai. Agent menulis `WARN` yang menyebut naman
 mencoba lagi di putaran berikutnya. Kalau ekspor dimatikan
 (`SAKALA_DATABASE_EXPORTS_ENABLED=false`), Agent tetap membersihkan role dan container
 sisa satu kali saat start. Nama `x_` diikuti 32 karakter hex dipakai khusus oleh Agent.
+Jalankan satu Agent per instance PostgreSQL: Agent kedua menganggap ekspor milik Agent
+pertama sebagai sisa dan menghentikannya.
 
 ```bash
 cargo test -p sakala-agent-runtime --test database_export_smoke_test -- --ignored --nocapture
