@@ -125,8 +125,9 @@ Karena itu restore selalu login sebagai role tanpa hak istimewa: role milik tena
 
 Heartbeat membaca `pg_database_size()` untuk setiap database yang namanya cocok
 dengan `^p_[a-z0-9]{16,40}$`, paling sering sekali per 60 detik, dan mengirim
-hasilnya sekali di heartbeat berikutnya sebagai `metadata.databases`. Database lain,
-termasuk `postgres` dan template, tidak pernah dilaporkan. Kontraknya ada di
+hasilnya sekali di heartbeat berikutnya sebagai `metadata.databases`. Setelan yang
+dipasang pemilik di database-nya, seperti `IS_TEMPLATE`, tidak mengubah ini. Database lain,
+termasuk `postgres`, `template0`, dan `template1`, tidak pernah dilaporkan. Kontraknya ada di
 [Sakala Agent API](AGENT_API.md#database-host).
 
 ## Uji dengan PostgreSQL sungguhan
@@ -143,4 +144,5 @@ yang diberi `CONNECT` tetap tidak bisa `CREATE` di `public`; default role berlak
 dan `statement_timeout` membatalkan query; `temp_file_limit` dan batas koneksi role
 tidak bisa dinaikkan tenant; sesi keenam ditolak; lock mengakhiri sesi dan menolak
 login baru sementara superuser tetap bisa masuk; rotasi password; allow-list
-extension; drop membersihkan database dan role; dan log server tanpa password tenant.
+extension; ukuran dan drop tetap jalan untuk database yang ditandai template oleh
+pemiliknya; drop membersihkan database dan role; dan log server tanpa password tenant.

@@ -75,20 +75,24 @@ SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity \
 WHERE usename = $1 AND pid <> pg_backend_pid()";
 
 /// One row when the extension is installed in the current database. `$1` name.
-pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_extension WHERE extname = $1";
+pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = $1";
 
 /// One row when the host has the extension's files. `$1` name.
-pub const EXTENSION_AVAILABLE: &str = "SELECT 1 FROM pg_available_extensions WHERE name = $1";
+pub const EXTENSION_AVAILABLE: &str =
+    "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = $1";
 
 /// Whether the connected user is a superuser, and the server's version number.
 pub const ADMIN_IDENTITY: &str = "\
 SELECT rolsuper, current_setting('server_version_num')::int FROM pg_roles \
 WHERE rolname = current_user";
 
-/// Every managed database and its size, by name. `$1` the managed name pattern.
+/// Every managed database and its size, by name. `$1` the managed name pattern,
+/// which `template0` and `template1` cannot match. `datistemplate` is not
+/// looked at: an owner can set it on its own database, which would hide that
+/// database from its quota.
 pub const DATABASE_SIZES: &str = "\
 SELECT datname::text, pg_database_size(oid) FROM pg_database \
-WHERE datname ~ $1 AND NOT datistemplate ORDER BY datname";
+WHERE datname ~ $1 ORDER BY datname";
 
 /// What the instance holds for one tenant before a create or a drop.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -186,8 +190,9 @@ pub fn plan_create(
 }
 
 /// Plans a drop that converges: the role's login goes first so nothing
-/// reconnects, the database is dropped with its sessions, then the role.
-/// Whatever is already gone is skipped.
+/// reconnects, then its sessions and those of the database, so none of them
+/// can mark the database as a template again, then that mark, the database,
+/// and the role. Whatever is already gone is skipped.
 ///
 /// # Errors
 ///
@@ -203,8 +208,10 @@ pub fn plan_drop(
     let mut statements = Vec::new();
     if observed.role_exists {
         statements.push(login(role, false));
+        statements.push(end_sessions(role, database));
     }
     if observed.database_owner.is_some() {
+        statements.push(clear_template(database));
         statements.push(format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             identifier(database)
@@ -250,6 +257,28 @@ fn check_ownership(
 pub fn login(role: &ManagedName, allowed: bool) -> String {
     let attribute = if allowed { "LOGIN" } else { "NOLOGIN" };
     format!("ALTER ROLE {} WITH {attribute}", identifier(role))
+}
+
+/// Ends every session of a role and of a database, where another role may have
+/// been let in, and waits up to five seconds for each to be gone.
+fn end_sessions(role: &ManagedName, database: &ManagedName) -> String {
+    format!(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = {} OR datname = {}",
+        escape_literal(role.as_str()),
+        escape_literal(database.as_str())
+    )
+}
+
+/// PostgreSQL refuses to drop a template database, and an owner can make its
+/// database one. Looks at the flag when it runs, because `ALTER DATABASE`
+/// fails on a database that is gone or that an interrupted drop left invalid.
+fn clear_template(database: &ManagedName) -> String {
+    format!(
+        "DO $$ BEGIN IF EXISTS (SELECT FROM pg_database WHERE datname = {} AND datistemplate) \
+         THEN ALTER DATABASE {} WITH IS_TEMPLATE false; END IF; END $$",
+        escape_literal(database.as_str()),
+        identifier(database)
+    )
 }
 
 /// Rotation: the role's password becomes a SCRAM-SHA-256 verifier computed by
@@ -419,6 +448,8 @@ mod tests {
             plan.statements,
             [
                 "ALTER ROLE \"p_fedcba9876543210\" WITH NOLOGIN",
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'p_fedcba9876543210' OR datname = 'p_0123456789abcdef'",
+                "DO $$ BEGIN IF EXISTS (SELECT FROM pg_database WHERE datname = 'p_0123456789abcdef' AND datistemplate) THEN ALTER DATABASE \"p_0123456789abcdef\" WITH IS_TEMPLATE false; END IF; END $$",
                 "DROP DATABASE IF EXISTS \"p_0123456789abcdef\" WITH (FORCE)",
                 "DROP ROLE IF EXISTS \"p_fedcba9876543210\"",
             ]
@@ -430,12 +461,20 @@ mod tests {
             ..ObservedTenant::default()
         };
         let plan = plan_drop(&database(), &role(), &role_only).expect("plan");
-        assert_eq!(plan.statements.len(), 2);
-        assert!(plan.statements[1].starts_with("DROP ROLE"));
+        assert_eq!(plan.statements.len(), 3);
+        assert!(plan.statements[2].starts_with("DROP ROLE"));
 
         let gone = plan_drop(&database(), &role(), &ObservedTenant::default()).expect("plan");
         assert!(gone.statements.is_empty());
         assert!(!gone.drops_anything);
+    }
+
+    #[test]
+    fn sizes_cover_every_managed_name_whatever_the_owner_set() {
+        assert!(!DATABASE_SIZES.contains("datistemplate"));
+        for template in ["template0", "template1"] {
+            assert!(ManagedName::parse(template).is_err(), "{template}");
+        }
     }
 
     #[test]

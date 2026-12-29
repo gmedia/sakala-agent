@@ -9,6 +9,16 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 - Binary baru `sakala-egress-watch`, service opsional di runtime node yang menghitung koneksi keluar baru per container untuk 1 dan 10 menit terakhir dari event conntrack, tanpa menulis alamat tujuannya. Berjalan tanpa root dengan satu capability (`CAP_NET_ADMIN`); contoh unit ada di `examples/egress-watch/`, dan binary-nya ikut di GitHub Release. Butuh paket `conntrack` dan Docker rootful. Lihat [Pemantau koneksi keluar](docs/EGRESS_WATCH.md).
 - Heartbeat bisa memuat `metadata.workloads.egress`, yaitu project yang membuka paling sedikit 60 koneksi baru atau menghubungi 20 alamat berbeda dalam semenit, dengan total node. Mati sampai `SAKALA_EGRESS_SUMMARY_FILE` diisi; capability `egress-watch` diiklankan hanya saat itu. Pemilik yang tidak pasti dikirim sebagai `null`, dan ringkasan yang hilang atau rusak tidak menggagalkan heartbeat. Revisi protokol tetap 4. Lihat [Agent API](docs/AGENT_API.md#koneksi-keluar) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-outbound-connections).
 
+### Fixed
+
+- Ukuran di heartbeat dan `DropDatabase` kini berlaku untuk setiap database terkelola, termasuk yang ditandai `IS_TEMPLATE` oleh pemiliknya. Drop mengakhiri sesi role tenant dan sesi di database itu sebelum menghapus database.
+
+## [0.24.1] - 2026-12-29
+
+### Security
+
+- Koneksi admin Agent ke database tenant kini memakai setelan session yang tetap (`search_path`, `role`, dan batas waktu) dan membaca katalog PostgreSQL dengan skema lengkap. Setelan yang dipasang pemilik database tidak lagi berlaku untuk koneksi itu. Node yang menjalankan database terkelola sebaiknya segera memakai versi ini.
+
 ## [0.24.0] - 2026-12-23
 
 ### Added
@@ -485,7 +495,8 @@ Deploy `sakala-api` lebih dulu; lihat [Compatibility](docs/COMPATIBILITY.md). Co
 - Tutup race concurrent container admission dengan authoritative pre-run check, lindungi route deployment baru dari lifecycle command lama, dan terima output decimal Docker image prune tanpa mengubah cleanup sukses menjadi gagal.
 - Checkout Git mengambil commit sebelum checkout, redeploy menghentikan container lama yang masih running, serta semantik missing workload untuk Stop/Sleep dibedakan.
 
-[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/gmedia/sakala-agent/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/gmedia/sakala-agent/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/gmedia/sakala-agent/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/gmedia/sakala-agent/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gmedia/sakala-agent/compare/v0.21.0...v0.22.0

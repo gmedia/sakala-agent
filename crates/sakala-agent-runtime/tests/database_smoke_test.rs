@@ -564,6 +564,52 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
         missing.code()
     );
 
+    // The owner marks its database as a template: it still counts, and it can
+    // still be dropped, also while sessions keep setting the mark: its own, and
+    // one of another tenant through a function that runs as the owner.
+    let mark = format!("ALTER DATABASE {DATABASE_A} WITH IS_TEMPLATE true");
+    tenant
+        .batch_execute(&mark)
+        .await
+        .expect("the owner may set the flag");
+    tenant
+        .batch_execute(&format!(
+            "CREATE FUNCTION mark() RETURNS void LANGUAGE plpgsql SECURITY DEFINER \
+             AS $$ BEGIN {mark}; END $$; \
+             GRANT CONNECT ON DATABASE {DATABASE_A} TO {ROLE_B}; \
+             GRANT USAGE ON SCHEMA public TO {ROLE_B};"
+        ))
+        .await
+        .expect("the owner lets B set the flag");
+    let guest = connect(port, DATABASE_A, ROLE_B, PASSWORD_B.as_str())
+        .await
+        .expect("B connects to A");
+    guest
+        .batch_execute("SELECT mark()")
+        .await
+        .expect("B sets the flag");
+    let names: Vec<_> = admin
+        .database_sizes()
+        .await
+        .expect("sizes")
+        .into_iter()
+        .map(|size| size.name)
+        .collect();
+    assert_eq!(names, [DATABASE_A, DATABASE_B]);
+    // Two sessions that update the same row can refuse each other's statement,
+    // so only a closed connection ends the loops.
+    let marking = tokio::spawn(async move {
+        while !tenant.is_closed() {
+            let _ = tenant.batch_execute(&mark).await;
+        }
+    });
+    let guest_marking = tokio::spawn(async move {
+        while !guest.is_closed() {
+            let _ = guest.batch_execute("SELECT mark()").await;
+        }
+    });
+    println!("template flag set by the owner: sizes still list {names:?}");
+
     // Drop with a session open, then drop again.
     let drop_a = json!({ "database": DATABASE_A, "role": ROLE_A });
     let dropped = dispatch(&dispatcher, CommandType::DropDatabase, drop_a.clone())
@@ -572,6 +618,10 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
     let dropped_again = dispatch(&dispatcher, CommandType::DropDatabase, drop_a)
         .await
         .expect("drop A again");
+    marking.await.expect("the drop ended the tenant's session");
+    guest_marking
+        .await
+        .expect("the drop ended B's session in A");
     assert_eq!(dropped["dropped"], true);
     assert_eq!(dropped_again["dropped"], false);
     let leftovers: i64 = connect(port, "postgres", "postgres", ADMIN_PASSWORD.as_str())
@@ -594,7 +644,29 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
     let remaining = admin.database_sizes().await.expect("sizes");
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].name, DATABASE_B);
-    println!("drop: {dropped}, repeated {dropped_again}; database and role gone, B untouched");
+
+    // A database that an interrupted drop left invalid: only DROP works on it.
+    connect(port, "postgres", "postgres", ADMIN_PASSWORD.as_str())
+        .await
+        .expect("admin")
+        .execute(
+            "UPDATE pg_database SET datconnlimit = -2 WHERE datname = $1",
+            &[&DATABASE_B],
+        )
+        .await
+        .expect("mark B invalid");
+    let dropped_b = dispatch(
+        &dispatcher,
+        CommandType::DropDatabase,
+        json!({ "database": DATABASE_B, "role": ROLE_B }),
+    )
+    .await
+    .expect("drop the invalid B");
+    assert_eq!(dropped_b["dropped"], true);
+    assert!(admin.database_sizes().await.expect("sizes").is_empty());
+    println!(
+        "drop: {dropped}, repeated {dropped_again}; database and role gone, B untouched until its own drop, which also works on an invalid database"
+    );
 
     // With log_statement=all, the server log holds the verifier, never a password.
     let log = Command::new("docker")
