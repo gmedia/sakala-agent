@@ -6,8 +6,8 @@ use sakala_agent_core::{
     api::ApiClient,
     heartbeat,
     ports::{
-        DatabaseAdmin, ObjectStorageAdmin, RuntimeExecutor, RuntimePreflightReport,
-        RuntimeReconciliationReport, RuntimeReporterFactory, ValkeyAdmin,
+        DatabaseAdmin, DatabaseExporter, ObjectStorageAdmin, RuntimeExecutor,
+        RuntimePreflightReport, RuntimeReconciliationReport, RuntimeReporterFactory, ValkeyAdmin,
     },
     reporting::ApiRuntimeReporterFactory,
     scheduler,
@@ -15,7 +15,7 @@ use sakala_agent_core::{
 use sakala_agent_protocol::STATIC_FILES_CAPABILITY;
 use sakala_agent_runtime::{
     DockerRuntimeExecutor, NoopRuntimeExecutor, database::PostgresDatabaseAdmin,
-    object_storage::RcObjectStorageAdmin,
+    database_export::PgDumpExporter, object_storage::RcObjectStorageAdmin,
     static_files::PREFLIGHT_CHECK as STATIC_FILES_PREFLIGHT_CHECK, valkey::DockerValkeyAdmin,
 };
 use tokio::sync::watch;
@@ -245,6 +245,18 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
                 shutdown_rx.clone(),
             ))
         });
+    let database_exporter = config.database_exports.map(|exports| {
+        let exporter: Arc<dyn DatabaseExporter> = Arc::new(PgDumpExporter::new(exports));
+        let readiness = Arc::new(sakala_agent_core::database_exports::ExportReadiness::default());
+        (exporter, readiness)
+    });
+    let export_task = database_exporter.as_ref().map(|(exporter, readiness)| {
+        tokio::spawn(sakala_agent_core::database_exports::worker::run(
+            Arc::clone(exporter),
+            Arc::clone(readiness),
+            shutdown_rx.clone(),
+        ))
+    });
     let heartbeat_task = tokio::spawn(heartbeat::worker::run(
         config.agent.clone(),
         client.clone(),
@@ -279,6 +291,9 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
             valkey: valkey.as_ref().map(|(admin, capacity_mb)| {
                 heartbeat::valkey::ValkeyHeartbeat::new(Arc::clone(admin), *capacity_mb)
             }),
+            database_exports: database_exporter
+                .as_ref()
+                .map(|(_, readiness)| Arc::clone(readiness)),
         },
         shutdown_rx.clone(),
     ));
@@ -292,6 +307,7 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
             database: database.map(|(admin, _)| admin),
             object_storage: object_storage.map(|(admin, _)| admin),
             valkey: valkey.map(|(admin, _)| admin),
+            database_exporter: database_exporter.map(|(exporter, _)| exporter),
         },
         shutdown_rx,
     ));
@@ -319,6 +335,11 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
         probe_task
             .await
             .context("uptime probe worker task failed")?;
+    }
+    if let Some(export_task) = export_task {
+        export_task
+            .await
+            .context("database export worker task failed")?;
     }
     runtime
         .shutdown()

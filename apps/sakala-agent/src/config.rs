@@ -1,4 +1,10 @@
-use std::{collections::HashMap, env, fmt, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    collections::HashMap,
+    env, fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use clap::Parser;
 use sakala_agent_core::{
@@ -32,6 +38,10 @@ use sakala_agent_runtime::{
     MIN_CONTAINER_LOG_MAX_FILES, MIN_CONTAINER_LOG_MAX_SIZE_MB, ProjectDomainSuffixes,
     ResourceSafetyConfig, TimeoutSafetyConfig,
     database::{DATABASE_ADMIN_DSN_ENV, PostgresAdminConfig},
+    database_export::{
+        DATABASE_CONTAINER_ENV, DATABASE_EXPORTS_ENABLED_ENV, DEFAULT_DATABASE_CONTAINER,
+        DatabaseExportConfig,
+    },
     object_storage::{
         DEFAULT_OBJECT_STORAGE_CONTAINER, DEFAULT_OBJECT_STORAGE_DATA_DIR,
         DEFAULT_OBJECT_STORAGE_MIN_FREE_MB, DEFAULT_OBJECT_STORAGE_REGION, RustfsAdminConfig,
@@ -263,6 +273,8 @@ pub struct AppConfig {
     pub database: Option<DatabaseHostConfig>,
     /// `None` unless the node is an object storage host.
     pub object_storage: Option<ObjectStorageHostConfig>,
+    /// `None` unless `SAKALA_DATABASE_EXPORTS_ENABLED=true`.
+    pub database_exports: Option<DatabaseExportConfig>,
     /// `None` unless the node runs managed Valkey stores.
     pub valkey: Option<ValkeyAdminConfig>,
     pub log_level: String,
@@ -446,6 +458,12 @@ struct Cli {
 
     // SAKALA_DATABASE_ADMIN_DSN has no flag on purpose: it holds the superuser
     // password, which must not appear in the process arguments.
+    #[arg(long, env = DATABASE_EXPORTS_ENABLED_ENV)]
+    database_exports_enabled: Option<String>,
+
+    #[arg(long, env = DATABASE_CONTAINER_ENV)]
+    database_container: Option<String>,
+
     #[arg(long, env = OBJECT_STORAGE_DRIVER_ENV)]
     object_storage_driver: Option<String>,
 
@@ -710,6 +728,8 @@ pub fn load() -> Result<AppConfig, CoreError> {
         cli.database_public_port,
     );
     for (key, value) in [
+        (DATABASE_EXPORTS_ENABLED_ENV, cli.database_exports_enabled),
+        (DATABASE_CONTAINER_ENV, cli.database_container),
         (OBJECT_STORAGE_DRIVER_ENV, cli.object_storage_driver),
         (OBJECT_STORAGE_CONTAINER_ENV, cli.object_storage_container),
         (
@@ -833,6 +853,19 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         )));
     }
 
+    let workspace_root = PathBuf::from(get(
+        values,
+        "SAKALA_RUNTIME_WORKSPACE",
+        "/var/lib/sakala/builds",
+    ));
+    let database_exports = database_exports(
+        values,
+        database.as_ref(),
+        object_storage.as_ref(),
+        &workspace_root,
+        min_workspace_free_bytes,
+    )?;
+
     let ignored_settings = if values.contains_key(IMAGE_GC_MAX_AGE_ENV) {
         // Checked as before, so a value that stopped an older Agent still
         // stops this one, but not used any more. The default is never read.
@@ -845,8 +878,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         ignored_settings,
         docker_runtime: DockerRuntimeConfig {
             agent_id: agent.agent_id.clone(),
-            workspace_root: get(values, "SAKALA_RUNTIME_WORKSPACE", "/var/lib/sakala/builds")
-                .into(),
+            workspace_root,
             workspace_gc_max_age: std::time::Duration::from_secs(positive_u64(
                 values,
                 "SAKALA_WORKSPACE_GC_MAX_AGE_SECONDS",
@@ -906,6 +938,7 @@ fn from_values(values: &HashMap<String, String>) -> Result<AppConfig, CoreError>
         egress_summary_file,
         database,
         object_storage,
+        database_exports,
         valkey,
         agent,
         runtime_driver,
@@ -1262,6 +1295,52 @@ fn object_storage_host(
             region,
             capacity_mb: total_quota_mb,
         },
+    }))
+}
+
+/// Reads whether this node exports managed databases. It needs both host
+/// roles, because the dump is made next to the instance and uploaded to the
+/// bucket on the same node.
+fn database_exports(
+    values: &HashMap<String, String>,
+    database: Option<&DatabaseHostConfig>,
+    object_storage: Option<&ObjectStorageHostConfig>,
+    spool_dir: &Path,
+    min_free_bytes: u64,
+) -> Result<Option<DatabaseExportConfig>, CoreError> {
+    let invalid =
+        |key: &str, reason: &str| CoreError::InvalidConfiguration(format!("{key} {reason}"));
+    let enabled = match get(values, DATABASE_EXPORTS_ENABLED_ENV, "false").trim() {
+        "true" => true,
+        "" | "false" => false,
+        _ => {
+            return Err(invalid(
+                DATABASE_EXPORTS_ENABLED_ENV,
+                "must be true or false",
+            ));
+        }
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    let (Some(database), Some(object_storage)) = (database, object_storage) else {
+        return Err(CoreError::InvalidConfiguration(format!(
+            "{DATABASE_EXPORTS_ENABLED_ENV}=true needs {DATABASE_DRIVER_ENV}=postgres and {OBJECT_STORAGE_DRIVER_ENV}=rustfs on the same node"
+        )));
+    };
+    let container = values
+        .get(DATABASE_CONTAINER_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_DATABASE_CONTAINER);
+    check_container_name(container).map_err(|reason| invalid(DATABASE_CONTAINER_ENV, reason))?;
+    Ok(Some(DatabaseExportConfig {
+        admin: database.admin.clone(),
+        database_container: container.to_owned(),
+        object_storage_container: object_storage.admin.container.clone(),
+        public_endpoint: object_storage.identity.endpoint.clone(),
+        spool_dir: spool_dir.to_owned(),
+        min_free_bytes,
     }))
 }
 
@@ -2648,6 +2727,56 @@ mod tests {
             values.insert((*key).to_owned(), (*value).to_owned());
         }
         values
+    }
+
+    #[test]
+    fn exports_are_off_by_default_and_need_both_hosts() {
+        let both = |extra: &[(&str, &str)]| {
+            let mut values = object_storage_values(extra);
+            values.extend(
+                [
+                    (DATABASE_DRIVER_ENV, "postgres"),
+                    (DATABASE_ADMIN_DSN_ENV, "host=127.0.0.1 user=postgres"),
+                    (DATABASE_PUBLIC_HOST_ENV, "10.0.47.10"),
+                ]
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+            );
+            from_values(&values)
+        };
+        let on = (DATABASE_EXPORTS_ENABLED_ENV, "true");
+        assert!(both(&[]).expect("config").database_exports.is_none());
+
+        let config = both(&[on]).expect("config");
+        // Advertised by the heartbeat only once the worker found the node ready.
+        assert!(
+            !config
+                .agent
+                .capabilities
+                .iter()
+                .any(|capability| capability == "database-exports")
+        );
+        let exports = config.database_exports.expect("exports");
+        assert_eq!(exports.database_container, DEFAULT_DATABASE_CONTAINER);
+        assert_eq!(exports.public_endpoint, "https://s3.sakala.app");
+        assert_eq!(exports.spool_dir, PathBuf::from("/var/lib/sakala/builds"));
+
+        for (values, key) in [
+            (
+                from_values(&object_storage_values(&[on])),
+                DATABASE_DRIVER_ENV,
+            ),
+            (
+                both(&[(DATABASE_EXPORTS_ENABLED_ENV, "yes")]),
+                DATABASE_EXPORTS_ENABLED_ENV,
+            ),
+            (
+                both(&[on, (DATABASE_CONTAINER_ENV, "--privileged")]),
+                DATABASE_CONTAINER_ENV,
+            ),
+        ] {
+            let error = values.expect_err("refused").to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]
