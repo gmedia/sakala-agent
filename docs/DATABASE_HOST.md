@@ -144,8 +144,8 @@ Selama salah satunya belum ada, Agent menulis alasannya di log dan tidak mengikl
 Untuk setiap ekspor, Agent membuat role sementara `x_<32 hex>` yang menjadi anggota role
 tenant (`INHERIT TRUE, SET FALSE`), dengan `BYPASSRLS`, satu koneksi, transaksi hanya-baca,
 dan masa berlaku. Role ini bukan superuser dan bukan anggota `pg_read_all_data`, jadi
-hanya bisa membaca database tenant itu. Password-nya dibuat Agent dan hanya ada di memori
-Agent dan environment container.
+hanya bisa membaca database tenant itu. Password-nya dibuat Agent dan masuk ke
+container lewat stdin, jadi tidak ada di argumen perintah maupun `docker inspect`.
 
 `pg_dump` berjalan di container sekali pakai: jaringan host, memori 512 MB, 0,5 core, root
 hanya-baca, tanpa capability, dan `--log-driver=none`. Pengaturan terakhir ini wajib,
@@ -159,7 +159,8 @@ itu, karena tenant lain bisa memberi `GRANT` ke role mana pun; lalu `DROP ROLE`.
 dan setiap 10 menit, Agent menghapus role dan container sisa ekspor yang terputus, dan
 berkas yang sudah lewat waktu. Role yang tidak bisa dihapus, misalnya karena tenant
 menahan lock, sudah tidak bisa dipakai. Agent menulis `WARN` yang menyebut namanya dan
-mencoba lagi di putaran berikutnya. Kalau ekspor dimatikan
+mencoba lagi di putaran berikutnya. Setelan yang dipasang tenant di database-nya, seperti
+batas waktu sesi atau `local_preload_libraries`, tidak berlaku untuk koneksi Agent. Kalau ekspor dimatikan
 (`SAKALA_DATABASE_EXPORTS_ENABLED=false`), Agent tetap membersihkan role dan container
 sisa satu kali saat start. Nama `x_` diikuti 32 karakter hex dipakai khusus oleh Agent.
 Jalankan satu Agent per instance PostgreSQL: Agent kedua menganggap ekspor milik Agent

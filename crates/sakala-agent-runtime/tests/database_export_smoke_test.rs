@@ -340,6 +340,15 @@ fn export_containers() -> Vec<String> {
         .collect()
 }
 
+/// The environment `docker inspect` shows to anyone who may ask Docker.
+fn container_environment(name: &str) -> String {
+    text(run(
+        "docker inspect",
+        Command::new("docker").args(["inspect", "--format", "{{json .Config.Env}}", name]),
+        b"",
+    ))
+}
+
 struct Lab {
     port: u16,
     dispatcher: Arc<CommandDispatcher>,
@@ -700,10 +709,34 @@ ALTER DATABASE {DATABASE_B} SET role = '{ROLE_B}';
 ALTER DATABASE {DATABASE_B} SET default_transaction_read_only = on;"#
         ),
     );
+    // Each of these alone ends or refuses every session that accepts it.
+    let settings = [
+        ("local_preload_libraries", "tidak_ada"),
+        ("transaction_timeout", "1ms"),
+        ("idle_session_timeout", "1ms"),
+        ("idle_in_transaction_session_timeout", "1ms"),
+        ("statement_timeout", "1ms"),
+        ("lock_timeout", "1ms"),
+    ];
+    for (name, value) in settings {
+        lab.sql(
+            "postgres",
+            &format!("SET ROLE {ROLE_B}; ALTER DATABASE {DATABASE_B} SET {name} = '{value}'"),
+        );
+    }
+    // The password is not in what Docker shows about the container.
+    let environment = container_environment(&export_containers()[0]);
+    assert!(!environment.contains("PASSWORD"), "{environment}");
     drop(holder);
     running.await.expect("task").expect("export");
     lab.assert_nothing_left();
-    println!("a foreign tenant's grants did not keep the role");
+    for (name, _) in settings {
+        lab.sql(
+            "postgres",
+            &format!("ALTER DATABASE {DATABASE_B} RESET {name}"),
+        );
+    }
+    println!("a foreign tenant's grants and settings did not keep the role");
 
     // 3b. A foreign tenant holds a lock the cleanup needs, and closes its
     // database: the role stays, harmless, until a later sweep.

@@ -60,6 +60,11 @@ pub struct DumpRunner {
     min_free_bytes: u64,
 }
 
+/// Constant: `pg_dump` gets its arguments as they are, and the password from
+/// the first line of stdin.
+const START_PG_DUMP: &str =
+    r#"IFS= read -r PGPASSWORD && export PGPASSWORD && exec pg_dump "$@" </dev/null"#;
+
 pub fn container(id: Uuid) -> String {
     format!("{CONTAINER_PREFIX}{}", id.simple())
 }
@@ -165,17 +170,24 @@ impl DumpRunner {
                 name.to_str()
                     .is_some_and(|name| inherited_by_children(name, true))
             }))
-            .env("PGPASSWORD", login.password.expose())
             .args(arguments(&name, image, login, payload))
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| failed(format!("docker could not start: {error}")))?;
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(failed("docker output could not be read".to_owned()));
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(failed("docker could not be read or written".to_owned()));
         };
+        // Fits the pipe, so it does not wait for the container. When docker
+        // is gone already, its exit code and message say why.
+        let _ = stdin
+            .write_all(format!("{}\n", login.password.expose()).as_bytes())
+            .await;
+        drop(stdin);
         let messages = tokio::spawn(tail(stderr));
         let mut spool = tokio::fs::File::from_std(spool);
         let outcome = {
@@ -257,8 +269,8 @@ async fn docker(
 }
 
 /// Every value is a validated name, a port, or an image ID, and each is its
-/// own argument. The password is named only; its value is in the environment
-/// of the docker client.
+/// own argument. The password is not among them: it goes through stdin, so
+/// that `docker inspect` does not show it either.
 fn arguments(
     name: &str,
     image: &str,
@@ -269,6 +281,7 @@ fn arguments(
     let mut arguments = [
         "run",
         "--rm",
+        "--interactive",
         "--pull=never",
         "--network=host",
         // The dump goes through stdout; Docker's log would keep a copy.
@@ -280,9 +293,8 @@ fn arguments(
         "--security-opt=no-new-privileges",
         "--cpus=0.5",
         "--pids-limit=32",
-        "--env=PGPASSWORD",
         "--env=LC_ALL=C",
-        "--entrypoint=pg_dump",
+        "--entrypoint=sh",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -294,6 +306,9 @@ fn arguments(
         // Wins over a `SET role` the tenant put on its database.
         format!("--env=PGOPTIONS=-c role={role}"),
         image.to_owned(),
+        "-c".to_owned(),
+        START_PG_DUMP.to_owned(),
+        "pg_dump".to_owned(),
         "--format=custom".to_owned(),
         "--no-password".to_owned(),
         "--lock-wait-timeout=30s".to_owned(),
@@ -449,7 +464,6 @@ mod tests {
             "--memory=512m",
             "--memory-swap=512m",
             "--pull=never",
-            "--env=PGPASSWORD",
             "--env=PGOPTIONS=-c role=x_00000000000000000000000000000000",
             "--port=5433",
             "--dbname=p_0123456789abcdef",
@@ -463,7 +477,11 @@ mod tests {
             .iter()
             .position(|argument| argument == "sha256:abc")
             .expect("image");
-        assert_eq!(arguments[image + 1], "--format=custom");
+        assert_eq!(
+            arguments[image + 1..image + 5],
+            ["-c", START_PG_DUMP, "pg_dump", "--format=custom"]
+        );
+        assert!(!line.contains("--env=PGPASSWORD"), "{line}");
     }
 
     #[test]
