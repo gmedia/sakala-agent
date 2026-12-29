@@ -1,10 +1,12 @@
 mod database;
+mod database_export;
 mod object_storage;
 mod repository;
 mod runtime;
 mod valkey;
 
 pub use database::DatabaseAdmin;
+pub use database_export::DatabaseExporter;
 pub use object_storage::{BUCKET_USAGE_BUSY, ObjectStorageAdmin};
 pub use repository::{
     RepositoryCredential, RepositoryCredentialProvider, SecretString,

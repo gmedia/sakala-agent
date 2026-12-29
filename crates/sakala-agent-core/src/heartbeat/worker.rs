@@ -5,8 +5,9 @@ use std::{
 };
 
 use sakala_agent_protocol::{
-    CrashedWorkloadDetail, HeartbeatPayload, MAX_WORKLOAD_PROBES, NodeInfo, NodePlacement,
-    NodeStatus, PROTOCOL_VERSION, WorkloadProbe, WorkloadReplicas, WorkloadTraffic,
+    CrashedWorkloadDetail, DATABASE_EXPORTS_CAPABILITY, HeartbeatPayload, MAX_WORKLOAD_PROBES,
+    NodeInfo, NodePlacement, NodeStatus, PROTOCOL_VERSION, WorkloadProbe, WorkloadReplicas,
+    WorkloadTraffic,
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -24,6 +25,7 @@ use super::{
 use crate::{
     AgentConfig, NodeLifecycle, NodeLifecycleState,
     api::ApiClient,
+    database_exports::ExportReadiness,
     ports::{NodeTelemetry, RuntimeExecutor, RuntimeReconciliationReport},
     probes::ProbeRounds,
     scheduler::metrics::SchedulerMetrics,
@@ -73,6 +75,9 @@ pub struct HeartbeatRuntimeContext {
     /// `metadata.valkey` and `metadata.valkeys` on a Valkey host, `None` on a
     /// node without `SAKALA_VALKEY_DRIVER`.
     pub valkey: Option<ValkeyHeartbeat>,
+    /// Adds the `database-exports` capability while the node can export,
+    /// `None` without `SAKALA_DATABASE_EXPORTS_ENABLED`.
+    pub database_exports: Option<Arc<ExportReadiness>>,
 }
 
 pub async fn run(
@@ -291,11 +296,21 @@ async fn payload(config: &AgentConfig, context: &HeartbeatRuntimeContext) -> Hea
                 .clone()
                 .unwrap_or_else(|| "unknown-host".to_owned()),
             runtime_network: config.runtime_network.clone(),
-            capabilities: config.capabilities.clone(),
+            capabilities: capabilities(config, context.database_exports.as_deref()),
         },
         metadata,
         sent_at: OffsetDateTime::now_utc(),
     }
+}
+
+/// The configured capabilities, and `database-exports` while its worker found
+/// everything an export needs. An older control plane ignores the name.
+fn capabilities(config: &AgentConfig, exports: Option<&ExportReadiness>) -> Vec<String> {
+    let mut capabilities = config.capabilities.clone();
+    if exports.is_some_and(ExportReadiness::is_ready) {
+        capabilities.push(DATABASE_EXPORTS_CAPABILITY.to_owned());
+    }
+    capabilities
 }
 
 /// Adds the crash report only when it is known. An absent list means "unknown"
@@ -578,9 +593,24 @@ mod tests {
     };
 
     use super::{
-        HeartbeatRuntimeContext, MAX_WORKLOAD_PROBES, ProbeRounds, WorkloadMetricsSampler,
-        disk_pressure_state, payload,
+        DATABASE_EXPORTS_CAPABILITY, ExportReadiness, HeartbeatRuntimeContext, MAX_WORKLOAD_PROBES,
+        ProbeRounds, WorkloadMetricsSampler, capabilities, disk_pressure_state, payload,
     };
+
+    #[test]
+    fn the_export_capability_follows_the_readiness() {
+        let config = AgentConfig::from_values(&HashMap::new()).expect("config");
+        let readiness = ExportReadiness::default();
+        let advertised = |exports: Option<&ExportReadiness>| {
+            capabilities(&config, exports)
+                .iter()
+                .any(|capability| capability == DATABASE_EXPORTS_CAPABILITY)
+        };
+        assert!(!advertised(None));
+        assert!(!advertised(Some(&readiness)));
+        readiness.set(true);
+        assert!(advertised(Some(&readiness)));
+    }
 
     struct EmptyRuntime;
 
@@ -706,6 +736,7 @@ mod tests {
             database: None,
             object_storage: None,
             valkey: None,
+            database_exports: None,
         }
     }
 
@@ -736,6 +767,7 @@ mod tests {
             database: None,
             object_storage: None,
             valkey: None,
+            database_exports: None,
         };
         let heartbeat = payload(&config, &context).await;
 
@@ -2091,6 +2123,7 @@ mod tests {
             database: None,
             object_storage: None,
             valkey: None,
+            database_exports: None,
         };
 
         assert_eq!(

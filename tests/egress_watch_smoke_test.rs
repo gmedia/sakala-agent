@@ -61,6 +61,7 @@ async fn reported() -> WorkloadEgressReport {
         database: None,
         object_storage: None,
         valkey: None,
+        database_exports: None,
     };
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(run(

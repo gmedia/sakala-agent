@@ -14,7 +14,7 @@ use crate::{
     AgentConfig, NodeLifecycle, NodeLifecycleState,
     api::ApiClient,
     commands::CommandProcessor,
-    ports::{DatabaseAdmin, ObjectStorageAdmin, RuntimeExecutor, ValkeyAdmin},
+    ports::{DatabaseAdmin, DatabaseExporter, ObjectStorageAdmin, RuntimeExecutor, ValkeyAdmin},
     scheduler::metrics::SchedulerMetrics,
 };
 
@@ -27,6 +27,8 @@ pub struct ResourceAdmins {
     pub object_storage: Option<Arc<dyn ObjectStorageAdmin>>,
     /// Managed Valkey stores (`SAKALA_VALKEY_DRIVER`).
     pub valkey: Option<Arc<dyn ValkeyAdmin>>,
+    /// Exports of managed databases (`SAKALA_DATABASE_EXPORTS_ENABLED`).
+    pub database_exporter: Option<Arc<dyn DatabaseExporter>>,
 }
 
 pub async fn run(
@@ -53,6 +55,9 @@ pub async fn run(
         }
         if let Some(valkey_admin) = admins.valkey {
             processor = processor.with_valkey_admin(valkey_admin);
+        }
+        if let Some(exporter) = admins.database_exporter {
+            processor = processor.with_database_exporter(exporter);
         }
         Arc::new(processor)
     });
@@ -178,6 +183,9 @@ struct CommandExecutions {
     active_lightweight: usize,
     active_jobs: usize,
     active_wakes: usize,
+    active_exports: usize,
+    /// Running `DeployProject` commands, which build images.
+    active_builds: usize,
     active_projects: HashSet<Uuid>,
     metrics: Arc<SchedulerMetrics>,
     task_metadata: HashMap<tokio::task::Id, TaskMetadata>,
@@ -197,12 +205,18 @@ enum Pool {
     /// `SAKALA_RESERVED_WAKE_SLOTS`. A visitor waits on a wake, so it must not
     /// queue behind builds.
     Wake,
+    /// `ExportDatabase`: one per node, outside the heavy slots so it takes none
+    /// from builds, and started only while no build runs, because both need
+    /// memory. A build that arrives later is not held back.
+    Export,
 }
 
 impl Pool {
     fn of(command_type: CommandType) -> Self {
         if command_type == CommandType::RunJob {
             Self::Job
+        } else if command_type == CommandType::ExportDatabase {
+            Self::Export
         } else if is_lightweight(command_type) {
             Self::Lightweight
         } else {
@@ -217,6 +231,7 @@ struct TaskMetadata {
     project_id: Option<Uuid>,
     cancellation: CancellationToken,
     pool: Pool,
+    builds: bool,
 }
 
 impl CommandExecutions {
@@ -230,6 +245,8 @@ impl CommandExecutions {
             active_lightweight: 0,
             active_jobs: 0,
             active_wakes: 0,
+            active_exports: 0,
+            active_builds: 0,
             active_projects: HashSet::new(),
             metrics,
             task_metadata: HashMap::new(),
@@ -249,6 +266,7 @@ impl CommandExecutions {
             Pool::Lightweight => &mut self.active_lightweight,
             Pool::Job => &mut self.active_jobs,
             Pool::Wake => &mut self.active_wakes,
+            Pool::Export => &mut self.active_exports,
         }
     }
 
@@ -258,6 +276,7 @@ impl CommandExecutions {
             Pool::Lightweight => self.lightweight_limit,
             Pool::Job => self.job_limit,
             Pool::Wake => self.wake_limit,
+            Pool::Export => 1,
         }
     }
 
@@ -290,6 +309,7 @@ impl CommandExecutions {
     {
         let command_id = command.id;
         let pool = self.pool_for(command.command_type);
+        let builds = command.command_type == CommandType::DeployProject;
         // A job runs next to the project's own commands, so it holds no project.
         let project_id = command.project_id.filter(|_| pool != Pool::Job);
         let limit = self.limit_of(pool);
@@ -301,6 +321,7 @@ impl CommandExecutions {
             .any(|task| task.command_id == command_id);
         if already_running
             || *self.active_in(pool) >= limit
+            || (pool == Pool::Export && self.active_builds > 0)
             || project_id.is_some_and(|project_id| self.active_projects.contains(&project_id))
         {
             return false;
@@ -310,6 +331,7 @@ impl CommandExecutions {
             self.active_projects.insert(project_id);
         }
         *self.active_in(pool) += 1;
+        self.active_builds += usize::from(builds);
         self.metrics.command_started();
         let task = self.tasks.spawn(async move {
             work.await;
@@ -322,6 +344,7 @@ impl CommandExecutions {
                 project_id,
                 cancellation,
                 pool,
+                builds,
             },
         );
         true
@@ -380,6 +403,7 @@ impl CommandExecutions {
         }
         let active = self.active_in(task.pool);
         *active = active.saturating_sub(1);
+        self.active_builds = self.active_builds.saturating_sub(usize::from(task.builds));
         self.metrics.command_finished();
     }
 
@@ -496,6 +520,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         executions.reap_completed();
         assert_eq!(executions.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_export_waits_for_builds_takes_no_heavy_slot_and_runs_alone() {
+        let mut executions = CommandExecutions::new(1, 1, Arc::new(SchedulerMetrics::default()));
+        let export = || command_with_type(None, CommandType::ExportDatabase);
+        let (release_build, wait_build) = oneshot::channel::<()>();
+        assert!(executions.try_start(
+            command(Some(Uuid::new_v4())),
+            CancellationToken::new(),
+            async move {
+                let _ = wait_build.await;
+            }
+        ));
+        assert!(!executions.try_start(export(), CancellationToken::new(), async {}));
+
+        release_build.send(()).expect("build should still run");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        executions.reap_completed();
+        let (_release_export, wait_export) = oneshot::channel::<()>();
+        assert!(
+            executions.try_start(export(), CancellationToken::new(), async move {
+                let _ = wait_export.await;
+            })
+        );
+        assert!(!executions.try_start(export(), CancellationToken::new(), async {}));
+        // The only heavy slot is still free for a build.
+        assert!(executions.try_start(
+            command(Some(Uuid::new_v4())),
+            CancellationToken::new(),
+            async {}
+        ));
     }
 
     #[tokio::test]
