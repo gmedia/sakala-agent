@@ -77,6 +77,13 @@ Sesi user lain, misalnya backup yang berjalan sebagai superuser, tidak diakhiri.
 `CreateDatabase` yang diulang tidak membuka lock, karena role yang sudah ada tidak
 disentuh atribut `LOGIN`-nya. `UnlockDatabase` mengembalikan `LOGIN`.
 
+Tenant bisa menahan lock PostgreSQL pada role atau database, juga milik tenant lain,
+misalnya dengan transaksi `ALTER ROLE` yang dibiarkan terbuka. Karena itu lock, unlock,
+rotasi password, dan drop mengakhiri sesi tenant yang menahannya setelah menunggu
+250 milidetik, dan mengulang statement yang kalah cepat. Sesi superuser ditunggu, tidak
+diakhiri. Satu command dibatasi 120 detik. Drop yang terputus meninggalkan database milik
+superuser dengan role tanpa login, dan drop berikutnya melanjutkannya.
+
 ## Extension
 
 Allow-list: `pgcrypto`, `citext`, `pg_trgm`, `unaccent`, `hstore`, dan `vector`
@@ -145,4 +152,5 @@ dan `statement_timeout` membatalkan query; `temp_file_limit` dan batas koneksi r
 tidak bisa dinaikkan tenant; sesi keenam ditolak; lock mengakhiri sesi dan menolak
 login baru sementara superuser tetap bisa masuk; rotasi password; allow-list
 extension; ukuran dan drop tetap jalan untuk database yang ditandai template oleh
-pemiliknya; drop membersihkan database dan role; dan log server tanpa password tenant.
+pemiliknya; lock, rotasi, dan drop selesai walau tenant menahan role atau database-nya;
+drop membersihkan database dan role; dan log server tanpa password tenant.

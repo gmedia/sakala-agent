@@ -7,7 +7,7 @@
 //! short-lived second connection is opened to a tenant database when a
 //! statement must run inside it. Operations run one at a time.
 
-use std::{net::IpAddr, str::FromStr, time::Duration};
+use std::{net::IpAddr, pin::pin, str::FromStr, time::Duration};
 
 use async_trait::async_trait;
 use postgres_protocol::password::scram_sha_256;
@@ -21,9 +21,9 @@ use sakala_agent_protocol::{
         InstallDatabaseExtensionResult, RotateDatabasePasswordResult, error_codes,
     },
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 use tokio_postgres::{Client, Config, NoTls, config::Host, error::SqlState};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::sql::{self, ObservedTenant};
 
@@ -41,6 +41,13 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds every admin statement, so a statement stuck on a lock fails the
 /// command instead of holding every other database command behind it.
 const ADMIN_STATEMENT_TIMEOUT: &str = "120s";
+
+/// Bounds a whole command that changes a role or a database while tenants may
+/// hold it, retries included.
+const CONTENDED_COMMAND_LIMIT: Duration = Duration::from_secs(120);
+/// How long a statement may wait for a tenant's session before it is ended.
+const BLOCKED_GRACE: Duration = Duration::from_millis(250);
+const CONTENTION_PAUSE: Duration = Duration::from_millis(20);
 
 const LOOPBACK_HOST_NAME: &str = "localhost";
 
@@ -110,6 +117,71 @@ const TENANT_DATABASE_OPTIONS: &str = "-c role=none -c search_path=pg_catalog \
 
 /// The same for a setting PostgreSQL has since 17, and older servers refuse.
 const TRANSACTION_TIMEOUT_OPTION: &str = "-c transaction_timeout=0";
+
+/// Runs the statements of one command on a connection of their own, while the
+/// kept connection ends the tenant sessions they wait for. Any tenant can hold
+/// a lock on another one's role or database, for example with an open `ALTER
+/// ROLE ... IN DATABASE`.
+struct ContendedCommand<'a> {
+    admin: &'a Client,
+    worker: Client,
+    worker_pid: i32,
+    deadline: Instant,
+    /// Tenant sessions ended so far.
+    ended: u64,
+}
+
+impl ContendedCommand<'_> {
+    /// Runs a statement that may be repeated, until it succeeds, fails for
+    /// another reason than contention, or the command's time is up.
+    async fn run(&mut self, statement: &str) -> Result<(), tokio_postgres::Error> {
+        loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            // Zero would turn the timeout off.
+            let left_ms = left.as_millis().max(1);
+            self.worker
+                .batch_execute(&format!("SET statement_timeout = {left_ms}"))
+                .await?;
+            match self.attempt(statement).await {
+                Err(error) if error.code().is_some_and(is_contention) && !left.is_zero() => {
+                    tokio::time::sleep(CONTENTION_PAUSE).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn attempt(&mut self, statement: &str) -> Result<(), tokio_postgres::Error> {
+        let mut running = pin!(self.worker.batch_execute(statement));
+        loop {
+            tokio::select! {
+                result = &mut running => return result,
+                () = tokio::time::sleep(BLOCKED_GRACE) => {
+                    let row = self
+                        .admin
+                        .query_one(
+                            sql::END_BLOCKING_SESSIONS,
+                            &[&self.worker_pid, &MANAGED_NAME_PATTERN],
+                        )
+                        .await?;
+                    self.ended += u64::try_from(row.get::<_, i64>(0)).unwrap_or_default();
+                }
+            }
+        }
+    }
+}
+
+/// Two sessions changed the same role or database at once, or a session came
+/// back between two steps. The first has no code of its own: PostgreSQL
+/// reports "tuple concurrently updated" as an internal error.
+fn is_contention(code: &SqlState) -> bool {
+    [
+        SqlState::INTERNAL_ERROR,
+        SqlState::T_R_DEADLOCK_DETECTED,
+        SqlState::OBJECT_IN_USE,
+    ]
+    .contains(code)
+}
 
 pub struct PostgresDatabaseAdmin {
     config: Config,
@@ -201,6 +273,25 @@ impl PostgresDatabaseAdmin {
             .ok_or_else(|| unavailable("the admin connection closed".to_owned()))
     }
 
+    async fn contended<'a>(
+        &self,
+        admin: &'a Client,
+    ) -> Result<ContendedCommand<'a>, RuntimeExecutionError> {
+        let worker = self.connect(None).await?;
+        let worker_pid = worker
+            .query_one(sql::BACKEND_PID, &[])
+            .await
+            .map_err(postgres_error)?
+            .get(0);
+        Ok(ContendedCommand {
+            admin,
+            worker,
+            worker_pid,
+            deadline: Instant::now() + CONTENDED_COMMAND_LIMIT,
+            ended: 0,
+        })
+    }
+
     async fn observe(
         client: &Client,
         database: &ManagedName,
@@ -214,6 +305,7 @@ impl PostgresDatabaseAdmin {
             role_exists: row.get(0),
             database_owner: row.get(1),
             other_databases: row.get(2),
+            drop_started: row.get(3),
         })
     }
 
@@ -243,8 +335,9 @@ impl PostgresDatabaseAdmin {
         let mut slot = self.admin.lock().await;
         let client = self.admin(&mut slot).await?;
         let role = Self::owner(client, &payload.database).await?;
-        client
-            .batch_execute(&sql::login(&role, !locked))
+        let mut command = self.contended(client).await?;
+        command
+            .run(&sql::login(&role, !locked))
             .await
             .map_err(postgres_error)?;
         let terminated_connections = if locked {
@@ -252,7 +345,7 @@ impl PostgresDatabaseAdmin {
                 .query_one(sql::TERMINATE_ROLE_SESSIONS, &[&role.as_str()])
                 .await
                 .map_err(postgres_error)?;
-            u64::try_from(row.get::<_, i64>(0)).unwrap_or_default()
+            command.ended + u64::try_from(row.get::<_, i64>(0)).unwrap_or_default()
         } else {
             0
         };
@@ -317,17 +410,20 @@ impl DatabaseAdmin for PostgresDatabaseAdmin {
         let client = self.admin(&mut slot).await?;
         let observed = Self::observe(client, &payload.database, &payload.role).await?;
         let plan = sql::plan_drop(&payload.database, &payload.role, &observed)?;
+        let mut command = self.contended(client).await?;
         for statement in &plan.statements {
-            client
-                .batch_execute(statement)
-                .await
-                .map_err(|error| match error.code() {
-                    Some(&SqlState::DEPENDENT_OBJECTS_STILL_EXIST) => sql::conflict(format!(
-                        "role {} still owns objects outside its database",
-                        payload.role
-                    )),
-                    _ => postgres_error(error),
-                })?;
+            match command.run(statement).await {
+                // Another tenant granted the role something, or let it create
+                // objects, in a database of its own. The role can no longer
+                // log in, and its name is never used again.
+                Err(error) if error.code() == Some(&SqlState::DEPENDENT_OBJECTS_STILL_EXIST) => {
+                    warn!(
+                        role = %payload.role,
+                        "a dropped database's role stays, without login, because other databases refer to it"
+                    );
+                }
+                result => result.map_err(postgres_error)?,
+            }
         }
         Ok(DropDatabaseResult {
             database: payload.database.clone(),
@@ -348,8 +444,9 @@ impl DatabaseAdmin for PostgresDatabaseAdmin {
             .map_err(postgres_error)?
             .ok_or_else(|| not_found(format!("role {} does not exist", payload.role)))?;
         let verifier = scram_sha_256(payload.password.expose().as_bytes());
-        client
-            .batch_execute(&sql::set_scram_verifier(&payload.role, &verifier))
+        self.contended(client)
+            .await?
+            .run(&sql::set_scram_verifier(&payload.role, &verifier))
             .await
             .map_err(postgres_error)?;
         Ok(RotateDatabasePasswordResult {

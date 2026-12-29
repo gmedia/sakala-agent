@@ -11,7 +11,9 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 ### Fixed
 
-- Ukuran di heartbeat dan `DropDatabase` kini berlaku untuk setiap database terkelola, termasuk yang ditandai `IS_TEMPLATE` oleh pemiliknya. Drop mengakhiri sesi role tenant dan sesi di database itu sebelum menghapus database.
+- Ukuran di heartbeat dan `DropDatabase` kini berlaku untuk setiap database terkelola, termasuk yang ditandai `IS_TEMPLATE` oleh pemiliknya. Drop mengakhiri sesi role tenant dan sesi di database itu, dan mengambil alih kepemilikannya, sebelum menghapus database.
+- `LockDatabase`, `UnlockDatabase`, `RotateDatabasePassword`, dan `DropDatabase` tidak lagi menunggu transaksi tenant yang dibiarkan terbuka: sesi yang menahannya diakhiri setelah 250 milidetik, dan satu command dibatasi 120 detik.
+- `DropDatabase` tetap berhasil bila database tenant lain masih merujuk role-nya. Role itu dibiarkan tanpa login.
 
 ## [0.24.1] - 2026-12-29
 
