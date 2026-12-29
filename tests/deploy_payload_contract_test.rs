@@ -1295,6 +1295,7 @@ fn every_export_failure_code_has_an_example_body() {
         export::TIMEOUT,
         export::LOCK_TIMEOUT,
         export::DISK_FULL,
+        export::STORAGE_UNAVAILABLE,
         export::STORAGE_FULL,
         export::UPLOAD_FAILED,
         export::BUSY,
@@ -1303,6 +1304,7 @@ fn every_export_failure_code_has_an_example_body() {
         error_codes::DATABASE_ADMIN_UNAVAILABLE,
         error_codes::DATABASE_NOT_FOUND,
         error_codes::DATABASE_CONFLICT,
+        error_codes::DATABASE_OPERATION_FAILED,
         "unsupported_runtime_command",
     ];
     codes.sort_unstable();
