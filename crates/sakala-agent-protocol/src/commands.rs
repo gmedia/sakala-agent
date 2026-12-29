@@ -5,10 +5,11 @@ use uuid::Uuid;
 use crate::{
     BucketKeyPayload, BucketPayloadError, CommandStatus, CreateBucketPayload,
     CreateDatabasePayload, CreateValkeyPayload, CustomDomainsPayload, DatabasePayloadError,
-    DatabaseTargetPayload, DeployProjectPayload, DropDatabasePayload, InspectProjectPayload,
-    InstallDatabaseExtensionPayload, ResizeValkeyPayload, RotateBucketKeyPayload,
-    RotateDatabasePasswordPayload, RotateValkeyPasswordPayload, RunJobPayload,
-    SetBucketQuotaPayload, UpdateProjectDomainsPayload, ValkeyPayloadError, ValkeyTargetPayload,
+    DatabaseTargetPayload, DeployProjectPayload, DropDatabasePayload, ExportDatabasePayload,
+    ExportPayloadError, InspectProjectPayload, InstallDatabaseExtensionPayload,
+    ResizeValkeyPayload, RotateBucketKeyPayload, RotateDatabasePasswordPayload,
+    RotateValkeyPasswordPayload, RunJobPayload, SetBucketQuotaPayload, UpdateProjectDomainsPayload,
+    ValkeyPayloadError, ValkeyTargetPayload,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,6 +102,9 @@ pub enum CommandType {
     LockDatabase,
     UnlockDatabase,
     InstallDatabaseExtension,
+    /// One dump of a managed database, only on nodes that advertise
+    /// `database-exports`.
+    ExportDatabase,
     /// Managed object storage, only on nodes that advertise `managed-s3`.
     CreateBucket,
     DeleteBucket,
@@ -190,6 +194,10 @@ impl AgentCommand {
         &self,
     ) -> Result<InstallDatabaseExtensionPayload, DatabasePayloadError> {
         InstallDatabaseExtensionPayload::from_value(&self.payload)
+    }
+
+    pub fn export_database_payload(&self) -> Result<ExportDatabasePayload, ExportPayloadError> {
+        ExportDatabasePayload::from_value(&self.payload)
     }
 
     pub fn create_bucket_payload(&self) -> Result<CreateBucketPayload, BucketPayloadError> {

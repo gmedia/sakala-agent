@@ -9,6 +9,7 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub mod buckets;
 pub mod commands;
 pub mod custom_domains;
+pub mod database_exports;
 pub mod databases;
 pub mod deployments;
 pub mod egress;
@@ -40,6 +41,11 @@ pub use custom_domains::{
     CUSTOM_DOMAINS_CAPABILITY, CustomDomainsPayload, MAX_CUSTOM_DOMAINS_PER_PROJECT,
     ProjectDomainsUpdate, RequestedCustomDomains, UpdateProjectDomainsPayload,
     UpdateProjectDomainsResult,
+};
+pub use database_exports::{
+    DATABASE_EXPORTS_BUCKET, DATABASE_EXPORTS_CAPABILITY, ExportDatabasePayload,
+    ExportDatabaseResult, ExportLimits, ExportObjectKey, ExportPayloadError, ExportUploadUrl,
+    export_error_codes,
 };
 pub use databases::{
     CreateDatabasePayload, DatabaseEndpoint, DatabaseExtension, DatabasePassword,

@@ -16,8 +16,8 @@ use crate::{
     commands::CommandDispatcher,
     logs::redactor::ValueRedactor,
     ports::{
-        CommandOutput, DatabaseAdmin, JOB_END_BUDGET, JOB_START_BUDGET, ObjectStorageAdmin,
-        RuntimeExecutor, RuntimeReporter, ValkeyAdmin,
+        CommandOutput, DatabaseAdmin, DatabaseExporter, JOB_END_BUDGET, JOB_START_BUDGET,
+        ObjectStorageAdmin, RuntimeExecutor, RuntimeReporter, ValkeyAdmin,
     },
     reporting::{
         ApiRuntimeReporter, ApiRuntimeReporterFactory, EventDelivery, EventDeliveryPolicy,
@@ -53,6 +53,10 @@ const BUCKET_SECRET_FIELD: &str = "secret_access_key";
 
 /// Payload field of `CreateValkey` and `RotateValkeyPassword`.
 const VALKEY_PASSWORD_FIELD: &str = "password";
+
+/// Payload field of `ExportDatabase`: a presigned URL, as good as a password
+/// for the one object it names.
+const EXPORT_UPLOAD_URL_FIELD: &str = "upload_url";
 
 pub struct CommandProcessor {
     client: ApiClient,
@@ -150,6 +154,13 @@ impl CommandProcessor {
     #[must_use]
     pub fn with_valkey_admin(mut self, valkey_admin: Arc<dyn ValkeyAdmin>) -> Self {
         self.dispatcher = self.dispatcher.with_valkey_admin(valkey_admin);
+        self
+    }
+
+    /// Lets the processor export managed databases.
+    #[must_use]
+    pub fn with_database_exporter(mut self, exporter: Arc<dyn DatabaseExporter>) -> Self {
+        self.dispatcher = self.dispatcher.with_database_exporter(exporter);
         self
     }
 
@@ -422,6 +433,7 @@ fn command_secret(command: &AgentCommand) -> Option<String> {
         }
         CommandType::CreateBucket | CommandType::RotateBucketKey => BUCKET_SECRET_FIELD,
         CommandType::CreateValkey | CommandType::RotateValkeyPassword => VALKEY_PASSWORD_FIELD,
+        CommandType::ExportDatabase => EXPORT_UPLOAD_URL_FIELD,
         _ => return None,
     };
     command.payload.get(field)?.as_str().map(str::to_owned)

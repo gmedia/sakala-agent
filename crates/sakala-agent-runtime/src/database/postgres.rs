@@ -100,8 +100,56 @@ impl std::fmt::Debug for PostgresAdminConfig {
     }
 }
 
+/// Session settings of an admin connection into a tenant's database, fixed so
+/// defaults the owner put on it with `ALTER DATABASE ... SET` do not apply to
+/// the admin. Options sent by the client win. Every setting an ordinary owner
+/// may put there that can redirect the session, make it fail, or end it.
+const TENANT_DATABASE_OPTIONS: &str = "-c role=none -c search_path=pg_catalog \
+-c default_transaction_read_only=off -c local_preload_libraries= -c statement_timeout=0 \
+-c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0 \
+-c tcp_user_timeout=0";
+
+/// The same for a setting PostgreSQL has since 17, and older servers refuse.
+const TRANSACTION_TIMEOUT_OPTION: &str = "-c transaction_timeout=0";
+
+/// Opens a superuser connection, to the maintenance database or to a tenant's.
+pub(crate) async fn connect(
+    admin: &PostgresAdminConfig,
+    database: Option<&ManagedName>,
+) -> Result<Client, RuntimeExecutionError> {
+    let mut config = admin.config.clone();
+    let mut without_newer = None;
+    if let Some(database) = database {
+        config.dbname(database.as_str());
+        let own = admin.config.get_options().unwrap_or_default();
+        let options = format!("{own} {TENANT_DATABASE_OPTIONS}");
+        config.options(format!("{options} {TRANSACTION_TIMEOUT_OPTION}"));
+        without_newer = Some(options);
+    }
+    let connected = match (config.connect(NoTls).await, without_newer) {
+        (Err(error), Some(options)) if error.code() == Some(&SqlState::UNDEFINED_OBJECT) => {
+            config.options(options);
+            config.connect(NoTls).await
+        }
+        (connected, _) => connected,
+    };
+    let (client, connection) = connected.map_err(postgres_error)?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            debug!(%error, "PostgreSQL admin connection closed with an error");
+        }
+    });
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = '{ADMIN_STATEMENT_TIMEOUT}'"
+        ))
+        .await
+        .map_err(postgres_error)?;
+    Ok(client)
+}
+
 pub struct PostgresDatabaseAdmin {
-    config: Config,
+    config: PostgresAdminConfig,
     /// The maintenance connection, `None` until the first operation or after
     /// it closed. The lock also serializes every operation on the instance.
     admin: Mutex<Option<Client>>,
@@ -111,7 +159,7 @@ impl PostgresDatabaseAdmin {
     #[must_use]
     pub fn new(config: PostgresAdminConfig) -> Self {
         Self {
-            config: config.config,
+            config,
             admin: Mutex::new(None),
         }
     }
@@ -120,23 +168,7 @@ impl PostgresDatabaseAdmin {
         &self,
         database: Option<&ManagedName>,
     ) -> Result<Client, RuntimeExecutionError> {
-        let mut config = self.config.clone();
-        if let Some(database) = database {
-            config.dbname(database.as_str());
-        }
-        let (client, connection) = config.connect(NoTls).await.map_err(postgres_error)?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                debug!(%error, "PostgreSQL admin connection closed with an error");
-            }
-        });
-        client
-            .batch_execute(&format!(
-                "SET statement_timeout = '{ADMIN_STATEMENT_TIMEOUT}'"
-            ))
-            .await
-            .map_err(postgres_error)?;
-        Ok(client)
+        connect(&self.config, database).await
     }
 
     /// Returns the open maintenance connection, or opens one, checks that it
@@ -404,7 +436,7 @@ impl DatabaseAdmin for PostgresDatabaseAdmin {
 /// and server errors that mean the instance cannot serve right now, are
 /// `database_admin_unavailable`; the message is the server's own, which never
 /// holds a statement or a password.
-fn postgres_error(error: tokio_postgres::Error) -> RuntimeExecutionError {
+pub(crate) fn postgres_error(error: tokio_postgres::Error) -> RuntimeExecutionError {
     let Some(database_error) = error.as_db_error() else {
         return unavailable(format!(
             "the PostgreSQL instance cannot be reached: {error}"

@@ -8,6 +8,12 @@ Semua perubahan penting pada project ini akan dicatat di sini. Format mengikuti 
 
 - Binary baru `sakala-egress-watch`, service opsional di runtime node yang menghitung koneksi keluar baru per container untuk 1 dan 10 menit terakhir dari event conntrack, tanpa menulis alamat tujuannya. Berjalan tanpa root dengan satu capability (`CAP_NET_ADMIN`); contoh unit ada di `examples/egress-watch/`, dan binary-nya ikut di GitHub Release. Butuh paket `conntrack` dan Docker rootful. Lihat [Pemantau koneksi keluar](docs/EGRESS_WATCH.md).
 - Heartbeat bisa memuat `metadata.workloads.egress`, yaitu project yang membuka paling sedikit 60 koneksi baru atau menghubungi 20 alamat berbeda dalam semenit, dengan total node. Mati sampai `SAKALA_EGRESS_SUMMARY_FILE` diisi; capability `egress-watch` diiklankan hanya saat itu. Pemilik yang tidak pasti dikirim sebagai `null`, dan ringkasan yang hilang atau rusak tidak menggagalkan heartbeat. Revisi protokol tetap 4. Lihat [Agent API](docs/AGENT_API.md#koneksi-keluar) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-outbound-connections).
+- Command `ExportDatabase` membuat berkas `pg_dump` dari satu database terkelola dan mengunggahnya ke bucket `x-database-exports` lewat URL bertanda tangan dari API. Mati secara default; nyalakan dengan `SAKALA_DATABASE_EXPORTS_ENABLED=true` di node yang memegang PostgreSQL dan RustFS. Capability `database-exports` diiklankan hanya selama syaratnya terpenuhi. Dump memakai role sementara yang bukan superuser, dan sisa ekspor yang terputus dibersihkan setiap 10 menit. `SAKALA_DATABASE_CONTAINER` menamai container PostgreSQL. Revisi protokol tetap 4. Lihat [Database Host](docs/DATABASE_HOST.md#ekspor-database) dan [Compatibility](docs/COMPATIBILITY.md#revision-4-additions-for-database-exports).
+
+### Changed
+
+- `CONNECTION LIMIT` database terkelola naik dari 5 ke 7, supaya ekspor tidak ditolak saat aplikasi memakai semua koneksinya. Batas role tenant tetap 5.
+- Koneksi admin Agent ke database tenant memakai pengaturan sesi tetap, sehingga default yang dipasang pemilik database tidak berlaku untuk Agent.
 
 ## [0.24.0] - 2026-12-23
 

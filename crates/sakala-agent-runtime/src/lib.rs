@@ -5,6 +5,7 @@ pub mod builders;
 pub mod config;
 pub mod containers;
 pub mod database;
+pub mod database_export;
 mod docker_json;
 pub mod domains;
 pub mod error;

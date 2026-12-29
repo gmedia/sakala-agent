@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     NodeLifecycle, NodeLifecycleState,
-    commands::handlers::{bucket, database, deploy_project, inspect_project, run_job, valkey},
+    commands::handlers::{
+        bucket, database, database_export, deploy_project, inspect_project, run_job, valkey,
+    },
     ports::{
-        CleanupRuntimeRequest, CommandOutput, DatabaseAdmin, ObjectStorageAdmin,
+        CleanupRuntimeRequest, CommandOutput, DatabaseAdmin, DatabaseExporter, ObjectStorageAdmin,
         ReconcileWorkloadRequest, RepositoryCredentialProvider, RuntimeExecutionError,
         RuntimeExecutor, RuntimeReporter, RuntimeReporterFactory,
         UnavailableRepositoryCredentialProvider, UpdateProjectDomainsRequest, ValkeyAdmin,
@@ -28,6 +30,7 @@ pub struct CommandDispatcher {
     database_admin: Option<Arc<dyn DatabaseAdmin>>,
     object_storage_admin: Option<Arc<dyn ObjectStorageAdmin>>,
     valkey_admin: Option<Arc<dyn ValkeyAdmin>>,
+    database_exporter: Option<Arc<dyn DatabaseExporter>>,
 }
 
 impl CommandDispatcher {
@@ -41,6 +44,7 @@ impl CommandDispatcher {
             database_admin: None,
             object_storage_admin: None,
             valkey_admin: None,
+            database_exporter: None,
         }
     }
 
@@ -57,6 +61,7 @@ impl CommandDispatcher {
             database_admin: None,
             object_storage_admin: None,
             valkey_admin: None,
+            database_exporter: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl CommandDispatcher {
             database_admin: None,
             object_storage_admin: None,
             valkey_admin: None,
+            database_exporter: None,
         }
     }
 
@@ -113,6 +119,15 @@ impl CommandDispatcher {
     #[must_use]
     pub fn with_valkey_admin(mut self, valkey_admin: Arc<dyn ValkeyAdmin>) -> Self {
         self.valkey_admin = Some(valkey_admin);
+        self
+    }
+
+    /// Handles `ExportDatabase` on a node that hosts both the databases and the
+    /// export bucket. Without it the command fails with
+    /// `unsupported_runtime_command`.
+    #[must_use]
+    pub fn with_database_exporter(mut self, exporter: Arc<dyn DatabaseExporter>) -> Self {
+        self.database_exporter = Some(exporter);
         self
     }
 
@@ -305,6 +320,10 @@ impl CommandDispatcher {
             | CommandType::UnlockDatabase
             | CommandType::InstallDatabaseExtension => {
                 database::handle(command, self.database_admin.as_deref()).await
+            }
+            CommandType::ExportDatabase => {
+                database_export::handle(command, self.database_exporter.as_deref(), cancellation)
+                    .await
             }
             CommandType::CreateBucket
             | CommandType::DeleteBucket

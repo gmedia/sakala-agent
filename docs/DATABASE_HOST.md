@@ -52,7 +52,7 @@ terhubung ke `postgres` dan dari sana mengubah database miliknya sendiri.
 - role `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 5`, dengan password yang disimpan sebagai verifier SCRAM-SHA-256;
 - default role `statement_timeout = 60s`, `idle_in_transaction_session_timeout = 60s`, dan `idle_session_timeout = 30min`, yang boleh di-override tenant dengan `SET`;
 - `temp_file_limit = 1GB` per sesi, yang hanya bisa diubah superuser;
-- database dengan owner role itu dan `CONNECTION LIMIT 5`, lalu `REVOKE ALL ON DATABASE ... FROM PUBLIC`;
+- database dengan owner role itu dan `CONNECTION LIMIT 7`, lalu `REVOKE ALL ON DATABASE ... FROM PUBLIC`;
 - di dalam database: `REVOKE CREATE ON SCHEMA public FROM PUBLIC` dan `GRANT ALL ON SCHEMA public TO <role>`.
 
 Agent menghitung verifier SCRAM sendiri dari password di payload. Password plaintext
@@ -62,8 +62,8 @@ walaupun `log_statement=all`. Smoke test memeriksa hal ini.
 Batas koneksi berlaku dua kali dengan cara yang berbeda. Tenant tidak bisa mengubah
 batas di role-nya, tetapi sebagai owner ia bisa menaikkan batas di database-nya.
 Batas role tetap menahan tenant di 5 sesi. Batas database menghitung **semua** sesi
-di database itu, termasuk sesi superuser seperti `pg_dump` saat backup, jadi backup
-yang berjalan memakai satu dari lima slot tenant.
+di database itu, termasuk sesi role ekspor. Karena itu batasnya 7: lima untuk tenant,
+satu untuk ekspor, dan satu cadangan.
 
 ## Lock
 
@@ -120,6 +120,60 @@ Hal berikut bukan dikerjakan Agent, tetapi wajib di host database (repo deployme
 Dump milik tenant tidak pernah di-restore sebagai superuser. Saat restore, fungsi yang dibuat tenant ikut berjalan, misalnya di CHECK constraint atau expression index, dan fungsi itu berjalan dengan hak sesi yang me-restore. `pg_restore --role` tidak cukup, karena selama user sesinya superuser, fungsi tenant bisa memanggil `RESET ROLE` lalu membuat role superuser baru. Hal ini terbukti di uji lokal sebelum pilot production.
 
 Karena itu restore selalu login sebagai role tanpa hak istimewa: role milik tenant itu sendiri untuk restore sungguhan, atau role `drill_` sekali pakai untuk uji restore (`scripts/restore-database.sh` di repo deployment). Fungsi tenant tetap berjalan, tetapi tidak bisa menaikkan hak. Keputusan ini juga dicatat di ADR-020.
+
+## Ekspor database
+
+Dengan `SAKALA_DATABASE_EXPORTS_ENABLED=true`, Agent bisa membuat berkas `pg_dump` dari
+satu database dan mengunggahnya ke bucket `x-database-exports` di RustFS pada node yang
+sama. Payload dan kode kegagalannya ada di
+[Sakala Agent API](AGENT_API.md#ekspor-database-exportdatabase).
+
+Yang harus disiapkan operator:
+
+- PostgreSQL 16 atau lebih baru, dan image `SAKALA_DATABASE_CONTAINER` punya `pg_dump` serta user `postgres`.
+- Bucket `x-database-exports` dengan kuota dan aturan kedaluwarsa satu hari.
+- Satu baris di `pg_hba.conf`, sebelum baris yang menolak loopback:
+
+  ```conf
+  host  /^p_[a-z0-9]+$  /^x_[a-z0-9]+$  127.0.0.1/32  scram-sha-256
+  ```
+
+Selama salah satunya belum ada, Agent menulis alasannya di log dan tidak mengiklankan
+`database-exports`.
+
+Untuk setiap ekspor, Agent membuat role sementara `x_<32 hex>` yang menjadi anggota role
+tenant (`INHERIT TRUE, SET FALSE`), dengan `BYPASSRLS`, satu koneksi, transaksi hanya-baca,
+dan masa berlaku. Role ini bukan superuser dan bukan anggota `pg_read_all_data`, jadi
+hanya bisa membaca database tenant itu. Password-nya dibuat Agent dan masuk ke
+container lewat stdin, jadi tidak ada di argumen perintah maupun `docker inspect`.
+
+`pg_dump` berjalan di container sekali pakai: jaringan host, memori 512 MB, 0,5 core, root
+hanya-baca, tanpa capability, dan `--log-driver=none`. Pengaturan terakhir ini wajib,
+karena isi database keluar lewat stdout dan akan disimpan Docker sebagai log. Agent
+menulis hasilnya ke berkas tanpa nama di `SAKALA_RUNTIME_WORKSPACE`, lalu mengunggahnya
+langsung ke `RUSTFS_ADDRESS` dengan header `Host` publik.
+
+Role dihapus sebelum unggahan dimulai. Urutannya: cabut login, `BYPASSRLS`, password, dan
+keanggotaan; akhiri sesinya; jalankan `DROP OWNED BY` di setiap database yang merujuk role
+itu, karena tenant lain bisa memberi `GRANT` ke role mana pun; lalu `DROP ROLE`. Saat start
+dan setiap 10 menit, Agent menghapus role dan container sisa ekspor yang terputus, dan
+berkas yang sudah lewat waktu. Role yang tidak bisa dihapus, misalnya karena tenant
+menahan lock, sudah tidak bisa dipakai. Agent menulis `WARN` yang menyebut namanya dan
+mencoba lagi di putaran berikutnya. Setelan yang dipasang tenant di database-nya, seperti
+batas waktu sesi atau `local_preload_libraries`, tidak berlaku untuk koneksi Agent. Kalau ekspor dimatikan
+(`SAKALA_DATABASE_EXPORTS_ENABLED=false`), Agent tetap membersihkan role dan container
+sisa satu kali saat start. Nama `x_` diikuti 32 karakter hex dipakai khusus oleh Agent.
+Jalankan satu Agent per instance PostgreSQL: Agent kedua menganggap ekspor milik Agent
+pertama sebagai sisa dan menghentikannya.
+
+```bash
+cargo test -p sakala-agent-runtime --test database_export_smoke_test -- --ignored --nocapture
+```
+
+Test ini berjalan di CI dengan PostgreSQL dan RustFS versi production. Ia mengekspor
+database yang terkunci dan memulihkannya di server lain sebagai role biasa, lalu
+membandingkan isinya. Ia juga menguji `GRANT` dari tenant lain, pembatalan, Agent yang
+mati di tengah, tabel terkunci, batas ukuran, dan penghapusan berkas kedaluwarsa.
 
 ## Ukuran database di heartbeat
 

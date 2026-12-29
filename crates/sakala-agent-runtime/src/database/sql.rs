@@ -12,10 +12,14 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sakala_agent_core::ports::RuntimeExecutionError;
 use sakala_agent_protocol::{DatabaseExtension, ManagedName, databases::error_codes};
 
-/// `CONNECTION LIMIT` of every tenant role and database (ADR-020). Shared by
-/// every replica of every project the database is attached to. A tenant can
-/// raise its database's limit as owner, but not its role's.
+/// `CONNECTION LIMIT` of every tenant role (ADR-020). Shared by every replica
+/// of every project the database is attached to. The tenant cannot raise it.
 pub const TENANT_CONNECTION_LIMIT: u32 = 5;
+
+/// `CONNECTION LIMIT` of every tenant database: the role's five, plus one for
+/// an export and one to spare. The tenant can change it as owner, so an
+/// export sets it again before it starts.
+pub const TENANT_DATABASE_CONNECTION_LIMIT: u32 = 7;
 
 /// Role defaults a tenant may override with `SET`, for runaway queries and
 /// forgotten transactions.
@@ -165,11 +169,11 @@ pub fn plan_create(
     let database_statements = vec![
         if creates_database {
             format!(
-                "CREATE DATABASE {database_name} WITH OWNER {role_name} CONNECTION LIMIT {TENANT_CONNECTION_LIMIT}"
+                "CREATE DATABASE {database_name} WITH OWNER {role_name} CONNECTION LIMIT {TENANT_DATABASE_CONNECTION_LIMIT}"
             )
         } else {
             format!(
-                "ALTER DATABASE {database_name} WITH CONNECTION LIMIT {TENANT_CONNECTION_LIMIT}"
+                "ALTER DATABASE {database_name} WITH CONNECTION LIMIT {TENANT_DATABASE_CONNECTION_LIMIT}"
             )
         },
         format!("REVOKE ALL ON DATABASE {database_name} FROM PUBLIC"),
@@ -334,7 +338,7 @@ mod tests {
         assert_eq!(
             plan.database,
             [
-                "CREATE DATABASE \"p_0123456789abcdef\" WITH OWNER \"p_fedcba9876543210\" CONNECTION LIMIT 5",
+                "CREATE DATABASE \"p_0123456789abcdef\" WITH OWNER \"p_fedcba9876543210\" CONNECTION LIMIT 7",
                 "REVOKE ALL ON DATABASE \"p_0123456789abcdef\" FROM PUBLIC",
             ]
         );
@@ -363,7 +367,7 @@ mod tests {
         assert!(plan.role[0].contains("CONNECTION LIMIT 5"));
         assert_eq!(
             plan.database[0],
-            "ALTER DATABASE \"p_0123456789abcdef\" WITH CONNECTION LIMIT 5"
+            "ALTER DATABASE \"p_0123456789abcdef\" WITH CONNECTION LIMIT 7"
         );
         let every = [plan.role, plan.database, plan.inside_database].concat();
         assert!(

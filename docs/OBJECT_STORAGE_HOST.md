@@ -120,6 +120,10 @@ Berlaku untuk `CreateBucket` dan kenaikan kuota di `SetBucketQuota`:
 - Wajib `committed_after ≤ SAKALA_OBJECT_STORAGE_TOTAL_QUOTA_MB`.
 - Wajib `ruang bebas DATA_DIR − (committed_after − terpakai) ≥ SAKALA_OBJECT_STORAGE_MIN_FREE_MB`, yaitu ruang yang tersisa bila semua bucket terisi penuh.
 
+Bucket ekspor `x-database-exports` ikut dihitung dengan kuotanya sendiri, jadi
+`SAKALA_OBJECT_STORAGE_TOTAL_QUOTA_MB` harus dinaikkan sebesar kuota itu sebelum bucket
+dibuat. Lihat [Ekspor database](DATABASE_HOST.md#ekspor-database).
+
 Penurunan kuota tidak diperiksa dan selalu diterima, juga di bawah pemakaian saat
 ini; upload baru ditolak sampai pemakaian turun.
 

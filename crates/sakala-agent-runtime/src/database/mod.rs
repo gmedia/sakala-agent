@@ -7,3 +7,4 @@ pub mod sql;
 pub use postgres::{
     DATABASE_ADMIN_DSN_ENV, MIN_SERVER_VERSION_NUM, PostgresAdminConfig, PostgresDatabaseAdmin,
 };
+pub(crate) use postgres::{connect, postgres_error};

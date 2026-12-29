@@ -2040,6 +2040,74 @@ untuk heartbeat.
 | `database_operation_failed` | PostgreSQL menolak statement karena alasan lain. Pesan berisi pesan server dan SQLSTATE-nya. | Periksa manual. |
 | `unsupported_runtime_command` | Node tidak punya peran database. | Bug penempatan di API. |
 
+### Ekspor database (`ExportDatabase`)
+
+Command ini membuat satu berkas `pg_dump` dari satu database dan mengunggahnya ke
+bucket platform `x-database-exports` lewat URL yang ditandatangani API. API hanya boleh
+mengirimnya ke node yang **sedang** mengiklankan capability `database-exports`, dan hanya
+ke node yang memegang database itu. Capability ini bisa hilang di heartbeat mana pun,
+misalnya saat bucket ekspor tidak terbaca. `project_id` dan `deployment_id` bernilai
+`null`. Contohnya ada di `examples/commands/export-database.json`,
+`examples/results/export-database.json`, dan
+`examples/failures/database-export-failures.json`.
+
+| Field payload | Tipe | Aturan |
+| --- | --- | --- |
+| `database`, `role` | string | Nama terkelola, sama seperti command database lain. `role` adalah pemilik database. |
+| `upload_url` | string | Presigned `PUT` dengan path-style: `<endpoint>/x-database-exports/<object>?...&X-Amz-Signature=...`. `<endpoint>` harus sama persis dengan `object_storage.endpoint` di heartbeat node. Header yang ditandatangani hanya `host`. Paling panjang 4096 byte. |
+| `limits.database_bytes` | integer | Ukuran database terbesar yang diekspor, di atas 0. |
+| `limits.file_bytes` | integer | Ukuran berkas terbesar, di atas 0. |
+| `limits.timeout_seconds` | integer | Batas waktu `pg_dump`, di atas 0. Agent memakai paling lama 600. |
+
+Nama objek wajib cocok dengan `^e[0-9]{10}-[0-9a-f]{32}\.dump$`. Sepuluh angka itu adalah
+waktu kedaluwarsa berkas dalam detik Unix, sehingga Agent bisa menghapus berkas yang sudah
+lewat waktu tanpa bertanya ke API.
+
+`upload_url` adalah kredensial. API menyimpannya terenkripsi, dan Agent meredaksinya dari
+pesan `fail`. Agent tidak menulis URL, password role sementara, atau output `pg_dump` ke
+log, event, maupun result.
+
+| Field result | Tipe | Arti |
+| --- | --- | --- |
+| `database` | string | Database yang diekspor. |
+| `object_key` | string | Nama objek dari `upload_url`. |
+| `size_bytes` | integer | Ukuran berkas. |
+| `sha256` | string | SHA-256 berkas, 64 karakter hex huruf kecil. |
+
+`complete` hanya dikirim setelah RustFS menerima seluruh berkas. Command ini tidak
+idempotent: setiap pengiriman membuat dump baru. Saat diulang, API membuat URL dan nama
+objek baru.
+
+Node menjalankan satu ekspor pada satu waktu, di slot sendiri yang tidak memakai slot
+build. Agent tidak meng-claim ekspor selama ada `DeployProject` yang berjalan, jadi command
+tetap `Pending` dan lease-nya belum mulai. API perlu membatasi umur command yang belum
+di-claim supaya `upload_url` masih berlaku saat dipakai.
+
+Pembatalan lewat `cancel_requested` menghentikan `pg_dump` atau unggahan dan melapor
+`runtime_cancelled`. Role dan container sementara dihapus lebih dulu.
+
+| `error_code` | Arti | `pg_dump` sempat berjalan |
+| --- | --- | --- |
+| `invalid_runtime_command`, `database_name_invalid`, `database_export_url_invalid` | Payload tidak sesuai aturan, endpoint berbeda, atau berkasnya sudah kedaluwarsa. Bug di API. | Tidak |
+| `unsupported_runtime_command` | `SAKALA_DATABASE_EXPORTS_ENABLED` tidak menyala di node. | Tidak |
+| `database_export_busy` | Ekspor lain sedang berjalan. | Tidak |
+| `database_export_disk_full` | Ruang disk node kurang dari dua kali `file_bytes` ditambah `SAKALA_MIN_WORKSPACE_FREE_MB`. | Tidak |
+| `database_export_storage_unavailable` | RustFS di node tidak bisa dihubungi. | Tidak |
+| `database_not_found`, `database_conflict`, `database_admin_unavailable`, `database_operation_failed` | Sama seperti command database lain. | Tidak |
+| `database_export_database_too_large` | Database melebihi `database_bytes`. | Tidak |
+| `database_export_file_too_large` | Berkas melewati `file_bytes` dan dihentikan. | Ya |
+| `database_export_row_too_large` | `pg_dump` kehabisan memori, biasanya karena satu baris berisi data sangat besar. | Ya |
+| `database_export_refused` | PostgreSQL menolak koneksi atau pembacaan. | Ya |
+| `database_export_lock_timeout` | Tabel terkunci lebih dari 30 detik, misalnya oleh migration. | Ya |
+| `database_export_timeout` | `pg_dump` melewati batas waktu. | Ya |
+| `database_export_storage_full` | Bucket ekspor menolak berkas karena kuotanya, setelah dicoba ulang. | Ya |
+| `database_export_upload_failed` | Unggahan gagal karena alasan lain. | Ya |
+| `runtime_cancelled` | Dibatalkan. | Mungkin |
+| `database_export_failed` | Gagal karena alasan lain. | Mungkin |
+
+`runtime_timeout` tetap bisa muncul bila seluruh command melewati
+`SAKALA_COMMAND_TIMEOUT_SECONDS`.
+
 ### Heartbeat database host
 
 Node dengan peran database menambahkan dua key di `metadata`. Contoh lengkapnya ada

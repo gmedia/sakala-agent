@@ -635,6 +635,30 @@ from the same release.
 Rolling the Agent back: an older Agent ignores the variable and the file. The watcher can
 keep running or be disabled.
 
+## Revision 4 additions for database exports
+
+Still revision 4, but this release adds one command type, `ExportDatabase`. An older
+Agent fails to deserialize a poll response that holds it, so the API must only assign it
+to a node that advertises `database-exports`, and must not raise
+`SAKALA_AGENT_SUPPORTED_PROTOCOL_VERSIONS` for it. A new Agent with
+`SAKALA_DATABASE_EXPORTS_ENABLED=false` (the default) changes nothing on the wire. A new
+Agent with it on against an older API adds a capability name that API ignores. Deploy the
+Agent first.
+
+| Capability | Agent decision | Notes |
+| --- | --- | --- |
+| Node capability `database-exports` | Advertised last, and only while the node can export. | Needs both host roles, the `pg_hba.conf` rule, and the bucket `x-database-exports` with a quota. Checked again every 10 minutes, or every minute while something is missing, so it can appear and disappear without a restart. |
+| Command type `ExportDatabase` | Handled in a slot of its own, appended to `CommandType` after `InstallDatabaseExtension`. | Payload `{ database, role, upload_url, limits }`, result `{ database, object_key, size_bytes, sha256 }`. Not claimed while a `DeployProject` runs. See [Sakala Agent API](AGENT_API.md#ekspor-database-exportdatabase). |
+| `error_code` values starting with `database_export_` | Sent on `fail` of `ExportDatabase`. | Additive. Example bodies in `examples/failures/database-export-failures.json`. |
+| `CONNECTION LIMIT` of a managed database | 7 instead of 5 on `CreateDatabase`, and set again before each export. | The tenant role stays at 5, so a tenant gets no more connections than before. |
+
+New configuration: `SAKALA_DATABASE_EXPORTS_ENABLED`, `SAKALA_DATABASE_CONTAINER`.
+
+Turning exports off on the node needs no manual step: the Agent removes leftover export
+roles and containers once after its start, when PostgreSQL answers. Rolling the Agent back: stop new exports in the API and let the queue empty first. An
+older Agent does not clean up; check that `SELECT rolname FROM pg_roles WHERE rolname ~
+'^x_[0-9a-f]{32}$'` and `docker ps -a --filter label=dev.sakala.database-export` are empty.
+
 ## Upgrade procedure
 
 1. Check the release notes for protocol and configuration changes.
