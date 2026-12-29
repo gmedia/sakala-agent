@@ -88,28 +88,20 @@ impl DumpRunner {
         }
     }
 
-    async fn docker(&self, args: &[&str]) -> Result<ProcessOutput, RuntimeExecutionError> {
-        let spec = args
-            .iter()
-            .fold(CommandSpec::new("docker"), |spec, arg| spec.arg(*arg));
-        self.runner
-            .run(&spec, &NullOutputSink)
-            .await
-            .map_err(|error| failed(format!("docker could not run: {error}")))
-    }
-
     /// The image PostgreSQL runs, by ID, so `pg_dump` is never older than the
     /// server and nothing is pulled.
     pub async fn image(&self) -> Result<String, RuntimeExecutionError> {
-        let output = self
-            .docker(&[
+        let output = docker(
+            &self.runner,
+            &[
                 "container",
                 "inspect",
                 "--format",
                 "{{.Image}}",
                 &self.database_container,
-            ])
-            .await?;
+            ],
+        )
+        .await?;
         let image = output.stdout.trim();
         if output.success && image.starts_with("sha256:") {
             Ok(image.to_owned())
@@ -201,7 +193,7 @@ impl DumpRunner {
         let ((size_bytes, sha256), status) = match outcome {
             Ok(finished) => finished,
             Err(stop) => {
-                self.remove(&name).await;
+                remove(&name).await;
                 let _ = child.kill().await;
                 return Err(stopped(stop, payload, time_limit));
             }
@@ -221,28 +213,47 @@ impl DumpRunner {
             sha256,
         })
     }
+}
 
-    /// The containers of every export, running or left behind.
-    pub async fn leftovers(&self) -> Result<Vec<String>, RuntimeExecutionError> {
-        let filter = format!("label={EXPORT_CONTAINER_LABEL}");
-        let output = self
-            .docker(&["ps", "-a", "--filter", &filter, "--format", "{{.Names}}"])
-            .await?;
-        if !output.success {
-            return Err(failed("docker ps failed".to_owned()));
-        }
-        Ok(output
-            .stdout
-            .lines()
-            .filter(|name| name.starts_with(CONTAINER_PREFIX))
-            .map(str::to_owned)
-            .collect())
+/// The containers of every export, running or left behind.
+pub async fn leftovers() -> Result<Vec<String>, RuntimeExecutionError> {
+    let filter = format!("label={EXPORT_CONTAINER_LABEL}");
+    let output = docker(
+        &TokioProcessRunner::new(DOCKER_TIMEOUT),
+        &["ps", "-a", "--filter", &filter, "--format", "{{.Names}}"],
+    )
+    .await?;
+    if !output.success {
+        return Err(failed("docker ps failed".to_owned()));
     }
+    Ok(output
+        .stdout
+        .lines()
+        .filter(|name| name.starts_with(CONTAINER_PREFIX))
+        .map(str::to_owned)
+        .collect())
+}
 
-    /// Stops and removes a container. A failure is left to the next sweep.
-    pub async fn remove(&self, name: &str) {
-        let _ = self.docker(&["rm", "-f", name]).await;
-    }
+/// Stops and removes a container. A failure is left to the next sweep.
+pub async fn remove(name: &str) {
+    let _ = docker(
+        &TokioProcessRunner::new(DOCKER_TIMEOUT),
+        &["rm", "-f", name],
+    )
+    .await;
+}
+
+async fn docker(
+    runner: &TokioProcessRunner,
+    args: &[&str],
+) -> Result<ProcessOutput, RuntimeExecutionError> {
+    let spec = args
+        .iter()
+        .fold(CommandSpec::new("docker"), |spec, arg| spec.arg(*arg));
+    runner
+        .run(&spec, &NullOutputSink)
+        .await
+        .map_err(|error| failed(format!("docker could not run: {error}")))
 }
 
 /// Every value is a validated name, a port, or an image ID, and each is its

@@ -14,9 +14,12 @@ use sakala_agent_core::{
 };
 use sakala_agent_protocol::STATIC_FILES_CAPABILITY;
 use sakala_agent_runtime::{
-    DockerRuntimeExecutor, NoopRuntimeExecutor, database::PostgresDatabaseAdmin,
-    database_export::PgDumpExporter, object_storage::RcObjectStorageAdmin,
-    static_files::PREFLIGHT_CHECK as STATIC_FILES_PREFLIGHT_CHECK, valkey::DockerValkeyAdmin,
+    DockerRuntimeExecutor, NoopRuntimeExecutor,
+    database::PostgresDatabaseAdmin,
+    database_export::{PgDumpExporter, remove_export_leftovers},
+    object_storage::RcObjectStorageAdmin,
+    static_files::PREFLIGHT_CHECK as STATIC_FILES_PREFLIGHT_CHECK,
+    valkey::DockerValkeyAdmin,
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -91,6 +94,12 @@ pub async fn run(mut config: AppConfig) -> anyhow::Result<()> {
                 "static files are configured but the router cannot read them; every site runs as a container"
             );
         }
+    }
+    if config.database_exports.is_none()
+        && let Some(database) = &config.database
+    {
+        // In the background: the instance may still be starting.
+        tokio::spawn(remove_export_leftovers(database.admin.clone()));
     }
     let database = config.database.map(|database| {
         let admin: Arc<dyn DatabaseAdmin> = Arc::new(PostgresDatabaseAdmin::new(database.admin));

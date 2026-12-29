@@ -40,7 +40,9 @@ use sakala_agent_protocol::{
 use sakala_agent_runtime::{
     NoopRuntimeExecutor,
     database::{PostgresAdminConfig, PostgresDatabaseAdmin},
-    database_export::{DatabaseExportConfig, EXPORT_CONTAINER_LABEL, PgDumpExporter},
+    database_export::{
+        DatabaseExportConfig, EXPORT_CONTAINER_LABEL, PgDumpExporter, remove_export_leftovers,
+    },
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -404,12 +406,37 @@ impl Lab {
         result
     }
 
+    /// Exports database A in the background.
+    fn spawn_export(
+        &self,
+    ) -> tokio::task::JoinHandle<Result<CommandOutput, RuntimeExecutionError>> {
+        let dispatcher = Arc::clone(&self.dispatcher);
+        let command = AgentCommand {
+            id: Uuid::new_v4(),
+            command_type: CommandType::ExportDatabase,
+            status: CommandStatus::Claimed,
+            project_id: None,
+            deployment_id: None,
+            payload: export_payload(&object(FAR_FUTURE), FILE_LIMIT),
+        };
+        tokio::spawn(async move {
+            dispatcher
+                .dispatch(&command, Arc::new(SilentReporter), CancellationToken::new())
+                .await
+        })
+    }
+
     /// Holds a lock in database A that `pg_dump` waits for, until dropped.
     fn hold_a_table(&self) -> Holder {
+        self.hold(DATABASE_A, "public.items", "ACCESS EXCLUSIVE")
+    }
+
+    /// Holds a lock on a table until dropped.
+    fn hold(&self, database: &str, table: &str, mode: &str) -> Holder {
         let mut holder = Holder(
             Command::new("docker")
                 .args(["exec", "-i", "-u", "postgres", SOURCE, "psql", "-X", "-q"])
-                .args(["-p", &self.port.to_string(), "-d", DATABASE_A])
+                .args(["-p", &self.port.to_string(), "-d", database])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -421,11 +448,16 @@ impl Lab {
             .stdin
             .as_mut()
             .expect("stdin")
-            .write_all(b"BEGIN; LOCK TABLE public.items IN ACCESS EXCLUSIVE MODE;\n")
+            .write_all(format!("BEGIN; LOCK TABLE {table} IN {mode} MODE;\n").as_bytes())
             .expect("lock");
-        let held = "SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND granted AND relation = 'public.items'::regclass";
+        let held = format!(
+            "SELECT count(*) FROM pg_locks WHERE mode = '{}Lock' AND granted AND relation = '{table}'::regclass",
+            mode.split(' ')
+                .map(|word| format!("{}{}", &word[..1], word[1..].to_lowercase()))
+                .collect::<String>()
+        );
         for _ in 0..READY_ATTEMPTS {
-            if self.sql(DATABASE_A, held) == "1" {
+            if self.sql(database, &held) == "1" {
                 return holder;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -643,26 +675,7 @@ pg_restore --no-owner --no-acl --exit-on-error -L isi.list -d "$TUJUAN" toko.dum
     // 3. A foreign tenant grants to the export role in every way it can, and
     // puts defaults on its database that would stop a superuser's cleanup.
     let holder = lab.hold_a_table();
-    let running = {
-        let lab_dispatcher = Arc::clone(&lab.dispatcher);
-        let payload = export_payload(&object(FAR_FUTURE), FILE_LIMIT);
-        tokio::spawn(async move {
-            lab_dispatcher
-                .dispatch(
-                    &AgentCommand {
-                        id: Uuid::new_v4(),
-                        command_type: CommandType::ExportDatabase,
-                        status: CommandStatus::Claimed,
-                        project_id: None,
-                        deployment_id: None,
-                        payload,
-                    },
-                    Arc::new(SilentReporter),
-                    CancellationToken::new(),
-                )
-                .await
-        })
-    };
+    let running = lab.spawn_export();
     let role = lab.waiting_role().await;
     // A sweep in the middle leaves the running export alone.
     lab.exporter.sweep().await;
@@ -691,6 +704,35 @@ ALTER DATABASE {DATABASE_B} SET default_transaction_read_only = on;"#
     running.await.expect("task").expect("export");
     lab.assert_nothing_left();
     println!("a foreign tenant's grants did not keep the role");
+
+    // 3b. A foreign tenant holds a lock the cleanup needs, and closes its
+    // database: the role stays, harmless, until a later sweep.
+    let holder = lab.hold_a_table();
+    let running = lab.spawn_export();
+    let role = lab.waiting_role().await;
+    lab.sql(
+        DATABASE_B,
+        &format!(
+            "SET default_transaction_read_only = off; CREATE POLICY tahan ON public.umpan TO {role} USING (true);"
+        ),
+    );
+    let foreign = lab.hold(DATABASE_B, "public.umpan", "ACCESS SHARE");
+    lab.sql(
+        "postgres",
+        &format!("ALTER DATABASE {DATABASE_B} ALLOW_CONNECTIONS false"),
+    );
+    drop(holder);
+    running.await.expect("task").expect("export");
+    let state = format!(
+        "SELECT rolcanlogin OR rolbypassrls OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid) FROM pg_roles WHERE rolname = '{role}'"
+    );
+    assert_eq!(lab.sql("postgres", &state), "f", "the held role is armed");
+    lab.exporter.sweep().await;
+    assert_eq!(lab.export_roles(), role, "the lock was not held");
+    drop(foreign);
+    lab.exporter.sweep().await;
+    lab.assert_nothing_left();
+    println!("a held lock and a closed database only delayed the cleanup");
 
     // 4. Cancelled in the middle.
     let holder = lab.hold_a_table();
@@ -727,7 +769,8 @@ ALTER DATABASE {DATABASE_B} SET default_transaction_read_only = on;"#
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(lab.export_roles(), role, "the crash left its role");
     assert_eq!(export_containers().len(), 1, "the crash left its container");
-    new_exporter().sweep().await;
+    // Exports were turned off meanwhile: one cleanup at the start is enough.
+    remove_export_leftovers(admin.clone()).await;
     lab.assert_nothing_left();
     println!("the next agent removed what a killed one left");
 

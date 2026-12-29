@@ -10,14 +10,17 @@ use uuid::Uuid;
 
 use crate::database::sql::{TENANT_DATABASE_CONNECTION_LIMIT, TENANT_TEMP_FILE_LIMIT, identifier};
 
-/// Every export role, for the sweep. Also the pattern `pg_hba.conf` admits.
-pub const EXPORT_ROLE_PATTERN: &str = "^x_[a-z0-9]+$";
+/// Every name [`ExportRoleName`] makes, for the sweep. Narrower than what
+/// `pg_hba.conf` admits, so an operator's own `x_...` role is left alone.
+pub const EXPORT_ROLE_PATTERN: &str = "^x_[0-9a-f]{32}$";
 
 /// First server version whose memberships take `INHERIT` and `SET` options.
 pub const MIN_EXPORT_SERVER_VERSION_NUM: i32 = 160_000;
 
-/// Export roles on the instance. `$1` [`EXPORT_ROLE_PATTERN`].
-pub const EXPORT_ROLES: &str = "SELECT rolname::text FROM pg_roles WHERE rolname ~ $1 ORDER BY 1";
+/// Export roles on the instance, in random order: a sweep that runs out of
+/// time starts with other roles the next time. `$1` [`EXPORT_ROLE_PATTERN`].
+pub const EXPORT_ROLES: &str =
+    "SELECT rolname::text FROM pg_roles WHERE rolname ~ $1 ORDER BY random()";
 
 /// The tenant roles an export role is a member of. `$1` role.
 pub const MEMBERSHIPS: &str = "\
@@ -101,7 +104,7 @@ pub fn create(
             identifier(owner)
         ),
         format!(
-            "ALTER DATABASE {} WITH CONNECTION LIMIT {TENANT_DATABASE_CONNECTION_LIMIT}",
+            "ALTER DATABASE {} WITH ALLOW_CONNECTIONS true CONNECTION LIMIT {TENANT_DATABASE_CONNECTION_LIMIT}",
             identifier(database)
         ),
     ]
@@ -122,6 +125,16 @@ pub fn revoke_membership(tenant_role: &str, role: &str) -> String {
         "REVOKE {} FROM {}",
         escape_identifier(tenant_role),
         escape_identifier(role)
+    )
+}
+
+/// Lets the cleanup connect to a database whose owner closed it, which a
+/// tenant can do from another database it may connect to.
+#[must_use]
+pub fn allow_connections(database: &ManagedName) -> String {
+    format!(
+        "ALTER DATABASE {} WITH ALLOW_CONNECTIONS true",
+        identifier(database)
     )
 }
 
@@ -162,7 +175,7 @@ mod tests {
                 "ALTER ROLE \"x_00000000000000000000000000000000\" SET default_transaction_read_only = 'on'",
                 "ALTER ROLE \"x_00000000000000000000000000000000\" SET temp_file_limit = '1GB'",
                 "GRANT \"p_fedcba9876543210\" TO \"x_00000000000000000000000000000000\" WITH INHERIT TRUE, SET FALSE, ADMIN FALSE",
-                "ALTER DATABASE \"p_0123456789abcdef\" WITH CONNECTION LIMIT 7",
+                "ALTER DATABASE \"p_0123456789abcdef\" WITH ALLOW_CONNECTIONS true CONNECTION LIMIT 7",
             ]
         );
     }

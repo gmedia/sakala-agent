@@ -139,30 +139,21 @@ impl ExportRoles {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
+    /// Leaves a role that can neither log in nor read anything. Needs no lock
+    /// a tenant can hold. False when the role is already gone.
+    pub async fn disarm(&self, role: &str) -> Result<bool, RuntimeExecutionError> {
+        let client = connect(&self.admin, None).await?;
+        disarm(&client, role).await
+    }
+
     /// Disarms the role first, so it is harmless even when the rest fails,
     /// then removes what any tenant granted to it, then the role. Succeeds
     /// when the role is already gone.
     pub async fn remove(&self, role: &str) -> Result<(), RuntimeExecutionError> {
         let client = connect(&self.admin, None).await?;
-        match client.batch_execute(&sql::disarm(role)).await {
-            Ok(()) => {}
-            Err(error) if error.code() == Some(&SqlState::UNDEFINED_OBJECT) => return Ok(()),
-            Err(error) => return Err(postgres_error(error)),
+        if !disarm(&client, role).await? {
+            return Ok(());
         }
-        for row in client
-            .query(sql::MEMBERSHIPS, &[&role])
-            .await
-            .map_err(postgres_error)?
-        {
-            client
-                .batch_execute(&sql::revoke_membership(row.get(0), role))
-                .await
-                .map_err(postgres_error)?;
-        }
-        client
-            .query_one(sql::END_SESSIONS, &[&role])
-            .await
-            .map_err(postgres_error)?;
         for row in client
             .query(sql::DEPENDENT_DATABASES, &[&role])
             .await
@@ -173,6 +164,10 @@ impl ExportRoles {
                 warn!(database = %name, "an export role is referred to outside managed databases");
                 continue;
             };
+            client
+                .batch_execute(&sql::allow_connections(&database))
+                .await
+                .map_err(postgres_error)?;
             self.drop_owned(&database, role).await?;
         }
         // Privileges on databases themselves are shared objects, removed from
@@ -203,6 +198,32 @@ impl ExportRoles {
             .await
             .map_err(postgres_error)
     }
+}
+
+async fn disarm(
+    client: &tokio_postgres::Client,
+    role: &str,
+) -> Result<bool, RuntimeExecutionError> {
+    match client.batch_execute(&sql::disarm(role)).await {
+        Ok(()) => {}
+        Err(error) if error.code() == Some(&SqlState::UNDEFINED_OBJECT) => return Ok(false),
+        Err(error) => return Err(postgres_error(error)),
+    }
+    for row in client
+        .query(sql::MEMBERSHIPS, &[&role])
+        .await
+        .map_err(postgres_error)?
+    {
+        client
+            .batch_execute(&sql::revoke_membership(row.get(0), role))
+            .await
+            .map_err(postgres_error)?;
+    }
+    client
+        .query_one(sql::END_SESSIONS, &[&role])
+        .await
+        .map_err(postgres_error)?;
+    Ok(true)
 }
 
 fn failed(message: &str) -> RuntimeExecutionError {

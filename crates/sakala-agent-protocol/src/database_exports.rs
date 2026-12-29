@@ -58,6 +58,9 @@ pub mod export_error_codes {
     pub const DISK_FULL: &str = "database_export_disk_full";
     /// The export bucket refused the file because of its quota.
     pub const STORAGE_FULL: &str = "database_export_storage_full";
+    /// The object storage on the node cannot be reached; `pg_dump` never
+    /// started.
+    pub const STORAGE_UNAVAILABLE: &str = "database_export_storage_unavailable";
     /// The file could not be uploaded.
     pub const UPLOAD_FAILED: &str = "database_export_upload_failed";
     /// Another export runs on the node; `pg_dump` never started.

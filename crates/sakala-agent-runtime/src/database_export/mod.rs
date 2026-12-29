@@ -51,6 +51,11 @@ pub const DEFAULT_DATABASE_CONTAINER: &str = "sakala-databases-postgres-1";
 /// is disarmed already and goes with the next sweep.
 const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
 
+/// Longest one sweep spends on removing roles. A tenant can hold a lock that
+/// keeps a disarmed role from being dropped, and that must delay neither the
+/// other cleanup nor the node's readiness.
+const ROLE_SWEEP_LIMIT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug)]
 pub struct DatabaseExportConfig {
     pub admin: PostgresAdminConfig,
@@ -151,6 +156,10 @@ impl Inner {
         }
         let id = Uuid::new_v4();
         let _slot = self.take_slot(id)?;
+        // Before the dump, so a stopped object storage costs no work.
+        let address = self.bucket.address().await.map_err(|error| {
+            RuntimeExecutionError::new(export_error_codes::STORAGE_UNAVAILABLE, error.to_string())
+        })?;
         let role = ExportRoleName::new(id);
         let spool = self.dump.spool(payload.limits.file_bytes).await?;
         let image = self.dump.image().await?;
@@ -182,7 +191,6 @@ impl Inner {
         }
         let file = dumped?;
 
-        let address = self.bucket.address().await?;
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(cancelled()),
@@ -202,33 +210,63 @@ impl Inner {
     }
 
     async fn sweep(&self) {
-        match self.dump.leftovers().await {
-            Ok(containers) => {
-                for container in containers.iter().filter(|name| !self.is_running(name)) {
-                    info!(%container, "removing the container of an interrupted export");
-                    self.dump.remove(container).await;
-                }
-            }
-            Err(error) => warn!(%error, "leftover export containers could not be listed"),
-        }
-        match self.roles.leftovers().await {
-            Ok(roles) => {
-                for role in roles.iter().filter(|name| !self.is_running(name)) {
-                    match self.roles.remove(role).await {
-                        Ok(()) => info!(%role, "removed the role of an interrupted export"),
-                        Err(error) => warn!(
-                            %role, %error,
-                            "a leftover export role is disarmed but could not be removed"
-                        ),
-                    }
-                }
-            }
-            Err(error) => warn!(%error, "leftover export roles could not be listed"),
-        }
         if let Err(error) = self.bucket.delete_expired(OffsetDateTime::now_utc()).await {
             warn!(%error, "expired export files could not be deleted");
         }
+        remove_leftovers(&self.roles, |name| self.is_running(name)).await;
     }
+}
+
+/// Removes the containers and roles of exports that were interrupted.
+async fn remove_leftovers(roles: &ExportRoles, is_running: impl Fn(&str) -> bool) {
+    match dump::leftovers().await {
+        Ok(containers) => {
+            for container in containers.iter().filter(|name| !is_running(name)) {
+                info!(%container, "removing the container of an interrupted export");
+                dump::remove(container).await;
+            }
+        }
+        Err(error) => warn!(%error, "leftover export containers could not be listed"),
+    }
+    let leftovers = match roles.leftovers().await {
+        Ok(leftovers) => leftovers,
+        Err(error) => {
+            warn!(%error, "leftover export roles could not be listed");
+            return;
+        }
+    };
+    // Every role is made harmless before any time goes into dropping one.
+    for role in leftovers.iter().filter(|name| !is_running(name)) {
+        if let Err(error) = roles.disarm(role).await {
+            warn!(%role, %error, "a leftover export role could not be disarmed");
+        }
+    }
+    let removed = async {
+        for role in leftovers.iter().filter(|name| !is_running(name)) {
+            match roles.remove(role).await {
+                Ok(()) => info!(%role, "removed the role of an interrupted export"),
+                Err(error) => warn!(
+                    %role, %error,
+                    "a leftover export role is disarmed but could not be removed"
+                ),
+            }
+        }
+    };
+    if tokio::time::timeout(ROLE_SWEEP_LIMIT, removed)
+        .await
+        .is_err()
+    {
+        warn!(
+            roles = leftovers.len(),
+            "removing leftover export roles took too long; the next sweep goes on"
+        );
+    }
+}
+
+/// Removes once what an interrupted export left on a node whose exports were
+/// turned off since. Changes nothing on a node that never had one.
+pub async fn remove_export_leftovers(admin: PostgresAdminConfig) {
+    remove_leftovers(&ExportRoles::new(admin), |_| false).await;
 }
 
 fn cancelled() -> RuntimeExecutionError {

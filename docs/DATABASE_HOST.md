@@ -157,8 +157,11 @@ Role dihapus sebelum unggahan dimulai. Urutannya: cabut login, `BYPASSRLS`, pass
 keanggotaan; akhiri sesinya; jalankan `DROP OWNED BY` di setiap database yang merujuk role
 itu, karena tenant lain bisa memberi `GRANT` ke role mana pun; lalu `DROP ROLE`. Saat start
 dan setiap 10 menit, Agent menghapus role dan container sisa ekspor yang terputus, dan
-berkas yang sudah lewat waktu. Role yang tidak bisa dihapus sudah tidak bisa dipakai, dan
-Agent menulis `WARN` yang menyebut namanya.
+berkas yang sudah lewat waktu. Role yang tidak bisa dihapus, misalnya karena tenant
+menahan lock, sudah tidak bisa dipakai. Agent menulis `WARN` yang menyebut namanya dan
+mencoba lagi di putaran berikutnya. Kalau ekspor dimatikan
+(`SAKALA_DATABASE_EXPORTS_ENABLED=false`), Agent tetap membersihkan role dan container
+sisa satu kali saat start. Nama `x_` diikuti 32 karakter hex dipakai khusus oleh Agent.
 
 ```bash
 cargo test -p sakala-agent-runtime --test database_export_smoke_test -- --ignored --nocapture

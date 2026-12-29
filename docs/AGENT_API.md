@@ -2092,7 +2092,8 @@ Pembatalan lewat `cancel_requested` menghentikan `pg_dump` atau unggahan dan mel
 | `unsupported_runtime_command` | `SAKALA_DATABASE_EXPORTS_ENABLED` tidak menyala di node. | Tidak |
 | `database_export_busy` | Ekspor lain sedang berjalan. | Tidak |
 | `database_export_disk_full` | Ruang disk node kurang dari dua kali `file_bytes` ditambah `SAKALA_MIN_WORKSPACE_FREE_MB`. | Tidak |
-| `database_not_found`, `database_conflict`, `database_admin_unavailable` | Sama seperti command database lain. | Tidak |
+| `database_export_storage_unavailable` | RustFS di node tidak bisa dihubungi. | Tidak |
+| `database_not_found`, `database_conflict`, `database_admin_unavailable`, `database_operation_failed` | Sama seperti command database lain. | Tidak |
 | `database_export_database_too_large` | Database melebihi `database_bytes`. | Tidak |
 | `database_export_file_too_large` | Berkas melewati `file_bytes` dan dihentikan. | Ya |
 | `database_export_row_too_large` | `pg_dump` kehabisan memori, biasanya karena satu baris berisi data sangat besar. | Ya |
