@@ -119,7 +119,7 @@ const TENANT_DATABASE_OPTIONS: &str = "-c role=none -c search_path=pg_catalog \
 const TRANSACTION_TIMEOUT_OPTION: &str = "-c transaction_timeout=0";
 
 /// Runs the statements of one command on a connection of their own, while the
-/// kept connection ends the tenant sessions they wait for. Any tenant can hold
+/// kept connection ends the sessions of tenants they wait for. Any tenant can hold
 /// a lock on another one's role or database, for example with an open `ALTER
 /// ROLE ... IN DATABASE`.
 struct ContendedCommand<'a> {
@@ -159,10 +159,7 @@ impl ContendedCommand<'_> {
                 () = tokio::time::sleep(BLOCKED_GRACE) => {
                     let row = self
                         .admin
-                        .query_one(
-                            sql::END_BLOCKING_SESSIONS,
-                            &[&self.worker_pid, &MANAGED_NAME_PATTERN],
-                        )
+                        .query_one(sql::END_BLOCKING_SESSIONS, &[&self.worker_pid])
                         .await?;
                     self.ended += u64::try_from(row.get::<_, i64>(0)).unwrap_or_default();
                 }
@@ -337,7 +334,7 @@ impl PostgresDatabaseAdmin {
         let role = Self::owner(client, &payload.database).await?;
         let mut command = self.contended(client).await?;
         command
-            .run(&sql::login(&role, !locked))
+            .run(&sql::queued(&sql::login(&role, !locked)))
             .await
             .map_err(postgres_error)?;
         let terminated_connections = if locked {
@@ -446,7 +443,10 @@ impl DatabaseAdmin for PostgresDatabaseAdmin {
         let verifier = scram_sha_256(payload.password.expose().as_bytes());
         self.contended(client)
             .await?
-            .run(&sql::set_scram_verifier(&payload.role, &verifier))
+            .run(&sql::queued(&sql::set_scram_verifier(
+                &payload.role,
+                &verifier,
+            )))
             .await
             .map_err(postgres_error)?;
         Ok(RotateDatabasePasswordResult {

@@ -36,6 +36,7 @@ use sakala_agent_runtime::{
     database::{PostgresAdminConfig, PostgresDatabaseAdmin},
 };
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls, error::SqlState};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -247,6 +248,36 @@ async fn hold(port: u16, database: &str, role: &str, password: &str, statements:
     client
 }
 
+/// Repeats a tenant's statements from as many sessions as it gets, which come back when they
+/// are ended, until the returned set is dropped. The statements hold their
+/// locks for less time than the agent waits before it ends a session.
+fn keep_changing(
+    port: u16,
+    database: &'static str,
+    role: &'static str,
+    password: &str,
+    statement: &str,
+) -> JoinSet<()> {
+    let mut sessions = JoinSet::new();
+    let statements = format!("BEGIN; {statement}; SELECT pg_sleep(0.1); COMMIT");
+    for _ in 0..5 {
+        let (password, statements) = (password.to_owned(), statements.clone());
+        sessions.spawn(async move {
+            loop {
+                if let Ok(client) = connect(port, database, role, &password).await {
+                    while !client.is_closed() {
+                        if client.batch_execute(&statements).await.is_err() {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    sessions
+}
+
 /// Tenants hold or keep changing what lock, rotation, and drop have to change:
 /// the tenant itself, and B from its own database, where no command on another
 /// tenant ends its sessions.
@@ -319,6 +350,21 @@ async fn tenants_cannot_hold_up_commands(dispatcher: &CommandDispatcher, port: u
     )
     .await;
 
+    // C keeps changing its own role.
+    let change = format!("ALTER ROLE {ROLE_C} PASSWORD '{password}'");
+    let changing = keep_changing(port, DATABASE_C, ROLE_C, &password, &change);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    dispatch_held(
+        dispatcher,
+        CommandType::RotateDatabasePassword,
+        json!({ "role": ROLE_C, "password": password }),
+    )
+    .await;
+    for command in [CommandType::LockDatabase, CommandType::UnlockDatabase] {
+        dispatch_held(dispatcher, command, json!({ "database": DATABASE_C })).await;
+    }
+    drop(changing);
+
     // A session of the admin user is waited for, not ended.
     superuser
         .batch_execute(&format!(
@@ -358,9 +404,9 @@ async fn tenants_cannot_hold_up_commands(dispatcher: &CommandDispatcher, port: u
     assert_eq!(dropped["dropped"], true);
     drop(held_by_b);
 
-    // For D, B calls the function in a loop from four sessions.
+    // For D, B calls the function in loops, with and without a pause.
     let mut loops = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let client = connect(port, DATABASE_B, ROLE_B, PASSWORD_B.as_str())
             .await
             .expect("B connects");
@@ -372,6 +418,9 @@ async fn tenants_cannot_hold_up_commands(dispatcher: &CommandDispatcher, port: u
             }
         }));
     }
+    let mark_d = format!("SELECT {ROLE_D}.mark()");
+    let marking = keep_changing(port, DATABASE_B, ROLE_B, &PASSWORD_B, &mark_d);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let drop_d = json!({ "database": DATABASE_D, "role": ROLE_D });
     for _ in 0..2 {
         dispatch_held(dispatcher, CommandType::DropDatabase, drop_d.clone()).await;
@@ -379,6 +428,7 @@ async fn tenants_cannot_hold_up_commands(dispatcher: &CommandDispatcher, port: u
     for running in loops {
         running.abort();
     }
+    drop(marking);
 
     // An interrupted drop took E over. Only a role without login shows that.
     superuser

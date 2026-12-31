@@ -77,11 +77,14 @@ Sesi user lain, misalnya backup yang berjalan sebagai superuser, tidak diakhiri.
 `CreateDatabase` yang diulang tidak membuka lock, karena role yang sudah ada tidak
 disentuh atribut `LOGIN`-nya. `UnlockDatabase` mengembalikan `LOGIN`.
 
+Lock hanya menghentikan role owner. Role tenant lain yang sudah diberi `CONNECT` dan hak
+tulis oleh owner masih bisa masuk dan menambah data.
+
 Tenant bisa menahan lock PostgreSQL pada role atau database, juga milik tenant lain,
 misalnya dengan transaksi `ALTER ROLE` yang dibiarkan terbuka. Karena itu lock, unlock,
-rotasi password, dan drop mengakhiri sesi tenant yang menahannya setelah menunggu
-250 milidetik, dan mengulang statement yang kalah cepat. Sesi superuser ditunggu, tidak
-diakhiri. Satu command dibatasi 120 detik. Drop yang terputus meninggalkan database milik
+rotasi password, dan drop mengantre untuk lock di `pg_authid` atau `pg_database`, supaya
+perubahan yang datang belakangan menunggu, dan mengakhiri sesi yang menahannya setelah
+250 milidetik. Sesi superuser yang menahannya ditunggu, tidak diakhiri. Satu command dibatasi 120 detik. Drop yang terputus meninggalkan database milik
 superuser dengan role tanpa login, dan drop berikutnya melanjutkannya.
 
 ## Extension

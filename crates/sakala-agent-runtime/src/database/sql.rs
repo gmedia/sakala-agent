@@ -81,12 +81,12 @@ WHERE usename = $1 AND pid <> pg_backend_pid()";
 /// The backend of the current connection.
 pub const BACKEND_PID: &str = "SELECT pg_backend_pid()";
 
-/// Ends the tenant sessions a backend is waiting for and counts them. `$1` the
-/// backend, `$2` the managed name pattern. Sessions of other users, such as a
-/// backup or an operator, are waited for.
+/// Ends the sessions a backend is waiting for and counts them. `$1` the
+/// backend. Sessions of a superuser, such as a backup or an operator, are
+/// waited for. Any other one can run a tenant's code, a restore drill too.
 pub const END_BLOCKING_SESSIONS: &str = "\
 SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 1000)) FROM pg_stat_activity \
-WHERE pid = ANY(pg_blocking_pids($1)) AND usename ~ $2";
+JOIN pg_roles r ON r.oid = usesysid WHERE pid = ANY(pg_blocking_pids($1)) AND NOT rolsuper";
 
 /// One row when the extension is installed in the current database. `$1` name.
 pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = $1";
@@ -227,7 +227,7 @@ pub fn plan_drop(
     let role_name = identifier(role);
     let mut statements = Vec::new();
     if observed.role_exists {
-        statements.push(login(role, false));
+        statements.push(queued(&login(role, false)));
         statements.push(end_sessions(role, database));
     }
     if observed.database_owner.is_some() {
@@ -238,7 +238,7 @@ pub fn plan_drop(
         ));
     }
     if observed.role_exists {
-        statements.push(format!("DROP ROLE IF EXISTS {role_name}"));
+        statements.push(queued(&format!("DROP ROLE IF EXISTS {role_name}")));
     }
     Ok(DropPlan {
         drops_anything: !statements.is_empty(),
@@ -276,6 +276,15 @@ fn check_other_databases(
     Ok(())
 }
 
+/// A change of a role, in one transaction with a lock on the catalog of roles.
+/// A change waits for whoever holds the role, but fails when that one commits,
+/// so a tenant that keeps changing its own role would win every time. For the
+/// lock the agent stands in a queue, ahead of every later change.
+#[must_use]
+pub fn queued(role_change: &str) -> String {
+    format!("LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; {role_change}")
+}
+
 /// `LOGIN` on unlock, `NOLOGIN` on lock and before a drop. A lock turns off
 /// the role's login rather than the database's `ALLOW_CONNECTIONS`: the
 /// tenant cannot turn it back on without `CREATEROLE`, and the admin user can
@@ -301,10 +310,11 @@ fn end_sessions(role: &ManagedName, database: &ManagedName) -> String {
 /// that runs as the owner can be called from another tenant's database, so the
 /// ownership goes too. `ALTER DATABASE` fails on a database that is gone or
 /// that an interrupted drop left invalid (`datconnlimit` -2), so both are
-/// skipped.
+/// skipped. The lock is there for the same reason as in [`queued`].
 fn take_over(database: &ManagedName) -> String {
     format!(
-        "DO $$ BEGIN IF EXISTS (SELECT FROM pg_database WHERE datname = {} AND datconnlimit <> -2) \
+        "DO $$ BEGIN LOCK TABLE pg_database IN SHARE ROW EXCLUSIVE MODE; \
+         IF EXISTS (SELECT FROM pg_database WHERE datname = {} AND datconnlimit <> -2) \
          THEN ALTER DATABASE {name} OWNER TO CURRENT_USER; \
          ALTER DATABASE {name} WITH IS_TEMPLATE false; END IF; END $$",
         escape_literal(database.as_str()),
@@ -482,11 +492,11 @@ mod tests {
         assert_eq!(
             plan.statements,
             [
-                "ALTER ROLE \"p_fedcba9876543210\" WITH NOLOGIN",
+                "LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; ALTER ROLE \"p_fedcba9876543210\" WITH NOLOGIN",
                 "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'p_fedcba9876543210' OR datname = 'p_0123456789abcdef'",
-                "DO $$ BEGIN IF EXISTS (SELECT FROM pg_database WHERE datname = 'p_0123456789abcdef' AND datconnlimit <> -2) THEN ALTER DATABASE \"p_0123456789abcdef\" OWNER TO CURRENT_USER; ALTER DATABASE \"p_0123456789abcdef\" WITH IS_TEMPLATE false; END IF; END $$",
+                "DO $$ BEGIN LOCK TABLE pg_database IN SHARE ROW EXCLUSIVE MODE; IF EXISTS (SELECT FROM pg_database WHERE datname = 'p_0123456789abcdef' AND datconnlimit <> -2) THEN ALTER DATABASE \"p_0123456789abcdef\" OWNER TO CURRENT_USER; ALTER DATABASE \"p_0123456789abcdef\" WITH IS_TEMPLATE false; END IF; END $$",
                 "DROP DATABASE IF EXISTS \"p_0123456789abcdef\" WITH (FORCE)",
-                "DROP ROLE IF EXISTS \"p_fedcba9876543210\"",
+                "LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; DROP ROLE IF EXISTS \"p_fedcba9876543210\"",
             ]
         );
         assert!(plan.drops_anything);
@@ -497,7 +507,7 @@ mod tests {
         };
         let plan = plan_drop(&database(), &role(), &role_only).expect("plan");
         assert_eq!(plan.statements.len(), 3);
-        assert!(plan.statements[2].starts_with("DROP ROLE"));
+        assert!(plan.statements[2].contains("DROP ROLE"));
 
         let gone = plan_drop(&database(), &role(), &ObservedTenant::default()).expect("plan");
         assert!(gone.statements.is_empty());
