@@ -77,6 +77,16 @@ Sesi user lain, misalnya backup yang berjalan sebagai superuser, tidak diakhiri.
 `CreateDatabase` yang diulang tidak membuka lock, karena role yang sudah ada tidak
 disentuh atribut `LOGIN`-nya. `UnlockDatabase` mengembalikan `LOGIN`.
 
+Lock hanya menghentikan role owner. Role tenant lain yang sudah diberi `CONNECT` dan hak
+tulis oleh owner masih bisa masuk dan menambah data.
+
+Tenant bisa menahan lock PostgreSQL pada role atau database, juga milik tenant lain,
+misalnya dengan transaksi `ALTER ROLE` yang dibiarkan terbuka. Karena itu lock, unlock,
+rotasi password, dan drop mengantre untuk lock di `pg_authid` atau `pg_database`, supaya
+perubahan yang datang belakangan menunggu, dan mengakhiri sesi yang menahannya setelah
+250 milidetik. Sesi superuser yang menahannya ditunggu, tidak diakhiri. Satu command dibatasi 120 detik. Drop yang terputus meninggalkan database milik
+superuser dengan role tanpa login, dan drop berikutnya melanjutkannya.
+
 ## Extension
 
 Allow-list: `pgcrypto`, `citext`, `pg_trgm`, `unaccent`, `hstore`, dan `vector`
@@ -125,8 +135,9 @@ Karena itu restore selalu login sebagai role tanpa hak istimewa: role milik tena
 
 Heartbeat membaca `pg_database_size()` untuk setiap database yang namanya cocok
 dengan `^p_[a-z0-9]{16,40}$`, paling sering sekali per 60 detik, dan mengirim
-hasilnya sekali di heartbeat berikutnya sebagai `metadata.databases`. Database lain,
-termasuk `postgres` dan template, tidak pernah dilaporkan. Kontraknya ada di
+hasilnya sekali di heartbeat berikutnya sebagai `metadata.databases`. Setelan yang
+dipasang pemilik di database-nya, seperti `IS_TEMPLATE`, tidak mengubah ini. Database lain,
+termasuk `postgres`, `template0`, dan `template1`, tidak pernah dilaporkan. Kontraknya ada di
 [Sakala Agent API](AGENT_API.md#database-host).
 
 ## Uji dengan PostgreSQL sungguhan
@@ -143,4 +154,6 @@ yang diberi `CONNECT` tetap tidak bisa `CREATE` di `public`; default role berlak
 dan `statement_timeout` membatalkan query; `temp_file_limit` dan batas koneksi role
 tidak bisa dinaikkan tenant; sesi keenam ditolak; lock mengakhiri sesi dan menolak
 login baru sementara superuser tetap bisa masuk; rotasi password; allow-list
-extension; drop membersihkan database dan role; dan log server tanpa password tenant.
+extension; ukuran dan drop tetap jalan untuk database yang ditandai template oleh
+pemiliknya; lock, rotasi, dan drop selesai walau tenant menahan role atau database-nya;
+drop membersihkan database dan role; dan log server tanpa password tenant.

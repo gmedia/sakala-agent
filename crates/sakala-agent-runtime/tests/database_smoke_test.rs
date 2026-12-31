@@ -36,6 +36,7 @@ use sakala_agent_runtime::{
     database::{PostgresAdminConfig, PostgresDatabaseAdmin},
 };
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls, error::SqlState};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -52,6 +53,14 @@ const DATABASE_A: &str = "p_smokeaaaaaaaaaaaa";
 const ROLE_A: &str = "p_smokeroleaaaaaaaa";
 const DATABASE_B: &str = "p_smokebbbbbbbbbbbb";
 const ROLE_B: &str = "p_smokerolebbbbbbbb";
+const DATABASE_C: &str = "p_smokecccccccccccc";
+const ROLE_C: &str = "p_smokerolecccccccc";
+const DATABASE_D: &str = "p_smokedddddddddddd";
+const ROLE_D: &str = "p_smokeroledddddddd";
+const DATABASE_E: &str = "p_smokeeeeeeeeeeeee";
+const ROLE_E: &str = "p_smokeroleeeeeeeee";
+/// A command must not wait for tenants for longer than this.
+const HELD_LIMIT: Duration = Duration::from_secs(30);
 const OUTSIDER: &str = "smoke_outsider";
 
 // Passwords are random per run, so nothing secret-looking is committed and a
@@ -210,6 +219,255 @@ async fn show(client: &Client, parameter: &str) -> String {
         .await
         .expect("show")
         .get(0)
+}
+
+/// Dispatches a command that tenants try to hold up.
+async fn dispatch_held(
+    dispatcher: &CommandDispatcher,
+    command_type: CommandType,
+    payload: Value,
+) -> Value {
+    tokio::time::timeout(HELD_LIMIT, dispatch(dispatcher, command_type, payload))
+        .await
+        .expect("the command does not wait for tenants")
+        .expect("the command succeeds")
+}
+
+/// Runs statements as a tenant, whose session stays open with whatever locks
+/// they took.
+async fn hold(port: u16, database: &str, role: &str, password: &str, statements: &str) -> Client {
+    let client = connect(port, database, role, password)
+        .await
+        .expect("tenant connects");
+    client
+        .batch_execute(&format!(
+            "SET idle_in_transaction_session_timeout = 0; {statements}"
+        ))
+        .await
+        .expect("tenant's statements");
+    client
+}
+
+/// Repeats a tenant's statements from as many sessions as it gets, which come back when they
+/// are ended, until the returned set is dropped. The statements hold their
+/// locks for less time than the agent waits before it ends a session.
+fn keep_changing(
+    port: u16,
+    database: &'static str,
+    role: &'static str,
+    password: &str,
+    statement: &str,
+) -> JoinSet<()> {
+    let mut sessions = JoinSet::new();
+    let statements = format!("BEGIN; {statement}; SELECT pg_sleep(0.1); COMMIT");
+    for _ in 0..5 {
+        let (password, statements) = (password.to_owned(), statements.clone());
+        sessions.spawn(async move {
+            loop {
+                if let Ok(client) = connect(port, database, role, &password).await {
+                    while !client.is_closed() {
+                        if client.batch_execute(&statements).await.is_err() {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    sessions
+}
+
+/// Tenants hold or keep changing what lock, rotation, and drop have to change:
+/// the tenant itself, and B from its own database, where no command on another
+/// tenant ends its sessions.
+async fn tenants_cannot_hold_up_commands(dispatcher: &CommandDispatcher, port: u16) {
+    let superuser = connect(port, "postgres", "postgres", ADMIN_PASSWORD.as_str())
+        .await
+        .expect("admin");
+    let password = random_password();
+    for (database, role) in [
+        (DATABASE_C, ROLE_C),
+        (DATABASE_D, ROLE_D),
+        (DATABASE_E, ROLE_E),
+    ] {
+        dispatch(
+            dispatcher,
+            CommandType::CreateDatabase,
+            json!({ "database": database, "role": role, "password": password }),
+        )
+        .await
+        .expect("create");
+    }
+    let b = connect(port, DATABASE_B, ROLE_B, PASSWORD_B.as_str())
+        .await
+        .expect("B connects");
+    // B lets C and D create a function in its database that marks theirs.
+    for (database, role) in [(DATABASE_C, ROLE_C), (DATABASE_D, ROLE_D)] {
+        b.batch_execute(&format!(
+            "CREATE SCHEMA {role}; GRANT CONNECT ON DATABASE {DATABASE_B} TO {role}; \
+             GRANT USAGE, CREATE ON SCHEMA {role} TO {role};"
+        ))
+        .await
+        .expect("B lets the tenant in");
+        hold(
+            port,
+            DATABASE_B,
+            role,
+            &password,
+            &format!(
+                "CREATE FUNCTION {role}.mark() RETURNS void LANGUAGE plpgsql SECURITY DEFINER \
+                 AS $$ BEGIN ALTER DATABASE {database} WITH IS_TEMPLATE true; END $$; \
+                 GRANT USAGE ON SCHEMA {role} TO PUBLIC;"
+            ),
+        )
+        .await;
+    }
+
+    // C holds its own role's row.
+    let own_row = format!("BEGIN; ALTER ROLE {ROLE_C} PASSWORD 'held'");
+    let held = hold(port, DATABASE_C, ROLE_C, &password, &own_row).await;
+    let locked = dispatch_held(
+        dispatcher,
+        CommandType::LockDatabase,
+        json!({ "database": DATABASE_C }),
+    )
+    .await;
+    assert_eq!(locked["locked"], true);
+    assert_eq!(locked["terminated_connections"], 1);
+    assert!(held.batch_execute("SELECT 1").await.is_err());
+    dispatch_held(
+        dispatcher,
+        CommandType::UnlockDatabase,
+        json!({ "database": DATABASE_C }),
+    )
+    .await;
+    let _held = hold(port, DATABASE_C, ROLE_C, &password, &own_row).await;
+    dispatch_held(
+        dispatcher,
+        CommandType::RotateDatabasePassword,
+        json!({ "role": ROLE_C, "password": password }),
+    )
+    .await;
+
+    // C keeps changing its own role.
+    let change = format!("ALTER ROLE {ROLE_C} PASSWORD '{password}'");
+    let changing = keep_changing(port, DATABASE_C, ROLE_C, &password, &change);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    dispatch_held(
+        dispatcher,
+        CommandType::RotateDatabasePassword,
+        json!({ "role": ROLE_C, "password": password }),
+    )
+    .await;
+    for command in [CommandType::LockDatabase, CommandType::UnlockDatabase] {
+        dispatch_held(dispatcher, command, json!({ "database": DATABASE_C })).await;
+    }
+    drop(changing);
+
+    // A session of the admin user is waited for, not ended.
+    superuser
+        .batch_execute(&format!(
+            "BEGIN; ALTER ROLE {ROLE_C} SET work_mem = '4MB'; ALTER ROLE {ROLE_C} CONNECTION LIMIT 5"
+        ))
+        .await
+        .expect("admin holds the row");
+    let (_, committed) = tokio::join!(
+        dispatch_held(
+            dispatcher,
+            CommandType::RotateDatabasePassword,
+            json!({ "role": ROLE_C, "password": password }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            superuser.batch_execute("COMMIT").await
+        }
+    );
+    committed.expect("the admin session was left alone");
+
+    // For the drop, C holds its row again, and B holds C's database twice: with
+    // C's function, and with a setting of its own.
+    let _held = hold(port, DATABASE_C, ROLE_C, &password, &own_row).await;
+    let mut held_by_b = Vec::new();
+    for statements in [
+        format!("BEGIN; SELECT {ROLE_C}.mark()"),
+        format!("BEGIN; ALTER ROLE {ROLE_B} IN DATABASE {DATABASE_C} SET work_mem = '1MB'"),
+    ] {
+        held_by_b.push(hold(port, DATABASE_B, ROLE_B, &PASSWORD_B, &statements).await);
+    }
+    let dropped = dispatch_held(
+        dispatcher,
+        CommandType::DropDatabase,
+        json!({ "database": DATABASE_C, "role": ROLE_C }),
+    )
+    .await;
+    assert_eq!(dropped["dropped"], true);
+    drop(held_by_b);
+
+    // For D, B calls the function in loops, with and without a pause.
+    let mut loops = Vec::new();
+    for _ in 0..2 {
+        let client = connect(port, DATABASE_B, ROLE_B, PASSWORD_B.as_str())
+            .await
+            .expect("B connects");
+        loops.push(tokio::spawn(async move {
+            while !client.is_closed() {
+                let _ = client
+                    .batch_execute(&format!("SELECT {ROLE_D}.mark()"))
+                    .await;
+            }
+        }));
+    }
+    let mark_d = format!("SELECT {ROLE_D}.mark()");
+    let marking = keep_changing(port, DATABASE_B, ROLE_B, &PASSWORD_B, &mark_d);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let drop_d = json!({ "database": DATABASE_D, "role": ROLE_D });
+    for _ in 0..2 {
+        dispatch_held(dispatcher, CommandType::DropDatabase, drop_d.clone()).await;
+    }
+    for running in loops {
+        running.abort();
+    }
+    drop(marking);
+
+    // An interrupted drop took E over. Only a role without login shows that.
+    superuser
+        .batch_execute(&format!("ALTER DATABASE {DATABASE_E} OWNER TO postgres"))
+        .await
+        .expect("take over");
+    let drop_e = json!({ "database": DATABASE_E, "role": ROLE_E });
+    let refused = dispatch(dispatcher, CommandType::DropDatabase, drop_e.clone())
+        .await
+        .expect_err("a database of the admin user");
+    assert_eq!(refused.code(), error_codes::DATABASE_CONFLICT);
+    superuser
+        .batch_execute(&format!("ALTER ROLE {ROLE_E} NOLOGIN"))
+        .await
+        .expect("no login");
+    dispatch_held(dispatcher, CommandType::DropDatabase, drop_e).await;
+
+    // The databases are gone. C and D own a function in B's database, so their
+    // roles stay, without login; E's is gone.
+    let left = superuser
+        .query_one(
+            "SELECT (SELECT count(*) FROM pg_database WHERE datname = ANY($1)), \
+             ARRAY(SELECT rolname::text || ' ' || rolcanlogin FROM pg_roles \
+             WHERE rolname = ANY($2) ORDER BY 1)",
+            &[
+                &[DATABASE_C, DATABASE_D, DATABASE_E].as_slice(),
+                &[ROLE_C, ROLE_D, ROLE_E].as_slice(),
+            ],
+        )
+        .await
+        .expect("left");
+    assert_eq!(left.get::<_, i64>(0), 0);
+    assert_eq!(
+        left.get::<_, Vec<String>>(1),
+        [format!("{ROLE_C} false"), format!("{ROLE_D} false")]
+    );
+    println!(
+        "tenants holding rows and looping: lock, unlock, rotation, and drops all finished; an interrupted drop went on; roles other databases refer to stay without login"
+    );
 }
 
 #[tokio::test]
@@ -564,6 +822,52 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
         missing.code()
     );
 
+    // The owner marks its database as a template: it still counts, and it can
+    // still be dropped, also while sessions keep setting the mark: its own, and
+    // one of another tenant through a function that runs as the owner.
+    let mark = format!("ALTER DATABASE {DATABASE_A} WITH IS_TEMPLATE true");
+    tenant
+        .batch_execute(&mark)
+        .await
+        .expect("the owner may set the flag");
+    tenant
+        .batch_execute(&format!(
+            "CREATE FUNCTION mark() RETURNS void LANGUAGE plpgsql SECURITY DEFINER \
+             AS $$ BEGIN {mark}; END $$; \
+             GRANT CONNECT ON DATABASE {DATABASE_A} TO {ROLE_B}; \
+             GRANT USAGE ON SCHEMA public TO {ROLE_B};"
+        ))
+        .await
+        .expect("the owner lets B set the flag");
+    let guest = connect(port, DATABASE_A, ROLE_B, PASSWORD_B.as_str())
+        .await
+        .expect("B connects to A");
+    guest
+        .batch_execute("SELECT mark()")
+        .await
+        .expect("B sets the flag");
+    let names: Vec<_> = admin
+        .database_sizes()
+        .await
+        .expect("sizes")
+        .into_iter()
+        .map(|size| size.name)
+        .collect();
+    assert_eq!(names, [DATABASE_A, DATABASE_B]);
+    // Two sessions that update the same row can refuse each other's statement,
+    // so only a closed connection ends the loops.
+    let marking = tokio::spawn(async move {
+        while !tenant.is_closed() {
+            let _ = tenant.batch_execute(&mark).await;
+        }
+    });
+    let guest_marking = tokio::spawn(async move {
+        while !guest.is_closed() {
+            let _ = guest.batch_execute("SELECT mark()").await;
+        }
+    });
+    println!("template flag set by the owner: sizes still list {names:?}");
+
     // Drop with a session open, then drop again.
     let drop_a = json!({ "database": DATABASE_A, "role": ROLE_A });
     let dropped = dispatch(&dispatcher, CommandType::DropDatabase, drop_a.clone())
@@ -572,6 +876,10 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
     let dropped_again = dispatch(&dispatcher, CommandType::DropDatabase, drop_a)
         .await
         .expect("drop A again");
+    marking.await.expect("the drop ended the tenant's session");
+    guest_marking
+        .await
+        .expect("the drop ended B's session in A");
     assert_eq!(dropped["dropped"], true);
     assert_eq!(dropped_again["dropped"], false);
     let leftovers: i64 = connect(port, "postgres", "postgres", ADMIN_PASSWORD.as_str())
@@ -594,7 +902,31 @@ async fn the_database_role_isolates_tenants_on_a_real_postgres() {
     let remaining = admin.database_sizes().await.expect("sizes");
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].name, DATABASE_B);
-    println!("drop: {dropped}, repeated {dropped_again}; database and role gone, B untouched");
+
+    tenants_cannot_hold_up_commands(&dispatcher, port).await;
+
+    // A database that an interrupted drop left invalid: only DROP works on it.
+    connect(port, "postgres", "postgres", ADMIN_PASSWORD.as_str())
+        .await
+        .expect("admin")
+        .execute(
+            "UPDATE pg_database SET datconnlimit = -2 WHERE datname = $1",
+            &[&DATABASE_B],
+        )
+        .await
+        .expect("mark B invalid");
+    let dropped_b = dispatch(
+        &dispatcher,
+        CommandType::DropDatabase,
+        json!({ "database": DATABASE_B, "role": ROLE_B }),
+    )
+    .await
+    .expect("drop the invalid B");
+    assert_eq!(dropped_b["dropped"], true);
+    assert!(admin.database_sizes().await.expect("sizes").is_empty());
+    println!(
+        "drop: {dropped}, repeated {dropped_again}; database and role gone, B untouched until its own drop, which also works on an invalid database"
+    );
 
     // With log_statement=all, the server log holds the verifier, never a password.
     let log = Command::new("docker")

@@ -2017,7 +2017,7 @@ Semua command idempotent. Mengulang command yang sudah selesai berhasil tanpa
 perubahan yang terlihat tenant:
 
 - `CreateDatabase` membuat yang belum ada dan menyamakan lagi yang sudah ada: atribut role, batas koneksi, default role, privilege, dan password diset ulang ke nilai payload. `created` bernilai `false` bila database sudah ada. Role yang sudah ada tidak diubah atribut `LOGIN`-nya, jadi mengulang create tidak membuka database yang di-lock.
-- `DropDatabase` mematikan login role, menghapus database beserta sesinya (`DROP DATABASE ... WITH (FORCE)`), lalu menghapus role. `dropped` bernilai `false` bila keduanya sudah tidak ada.
+- `DropDatabase` mematikan login role, mengambil alih kepemilikan database, menghapus database beserta sesinya (`DROP DATABASE ... WITH (FORCE)`), lalu menghapus role. `dropped` bernilai `false` bila keduanya sudah tidak ada. Bila database tenant lain masih merujuk role itu, misalnya lewat `GRANT`, role dibiarkan tanpa login dan command tetap berhasil.
 - `LockDatabase` dan `UnlockDatabase` mengubah `LOGIN` role owner database. Lock juga mengakhiri semua sesi role itu dan melaporkan jumlahnya di `terminated_connections`. Sesi superuser, misalnya backup, tidak diakhiri, dan superuser tetap bisa terhubung ke database yang di-lock. Alasan tidak memakai `ALLOW_CONNECTIONS` ada di [Database Host](DATABASE_HOST.md#lock).
 - `RotateDatabasePassword` mengganti password role. Sesi yang sudah terbuka tetap berjalan sampai ditutup; container project memakai password baru setelah redeploy.
 - `InstallDatabaseExtension` memasang extension ke schema `public` database itu sebagai superuser. `created` bernilai `false` bila extension sudah terpasang.
@@ -2035,7 +2035,7 @@ untuk heartbeat.
 | `database_extension_not_allowed` | Extension di luar allow-list. | Tolak permintaan user lebih awal. |
 | `database_extension_unavailable` | Extension diizinkan tetapi file-nya tidak ada di host database, misalnya `vector` di `postgres:18-alpine`. | Tampilkan sebagai belum tersedia; urusan operator. |
 | `database_not_found` | `RotateDatabasePassword` untuk role yang tidak ada, atau lock, unlock, atau extension untuk database yang tidak ada. | Rekonsiliasi status resource. |
-| `database_conflict` | Database ada tetapi dimiliki role lain, role sudah memiliki database lain, owner database bukan role terkelola, atau role masih memiliki objek di luar database-nya saat drop. Tidak ada yang diubah. | Periksa manual; jangan di-retry otomatis. |
+| `database_conflict` | Database ada tetapi dimiliki role lain, role sudah memiliki database lain, atau owner database bukan role terkelola. Tidak ada yang diubah. | Periksa manual; jangan di-retry otomatis. |
 | `database_admin_unavailable` | Agent tidak bisa terhubung ke instance, user DSN bukan superuser, versi PostgreSQL di bawah 15, atau instance sedang start, shutdown, atau kehabisan koneksi. | Retry nanti; node juga melaporkan `degraded`. |
 | `database_operation_failed` | PostgreSQL menolak statement karena alasan lain. Pesan berisi pesan server dan SQLSTATE-nya. | Periksa manual. |
 | `unsupported_runtime_command` | Node tidak punya peran database. | Bug penempatan di API. |

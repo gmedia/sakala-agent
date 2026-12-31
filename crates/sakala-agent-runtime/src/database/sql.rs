@@ -53,13 +53,17 @@ const PUBLIC_SCHEMA: &str = "public";
 /// database from which to alter its own.
 pub const MAINTENANCE_DATABASES: [&str; 2] = ["postgres", "template1"];
 
-/// Whether a role exists, who owns the database, and which other databases
-/// the role owns. Parameters: `$1` database, `$2` role.
+/// Whether a role exists, who owns the database, which other databases the
+/// role owns, and whether an earlier drop already took the database from the
+/// role. Parameters: `$1` database, `$2` role.
 pub const OBSERVE_TENANT: &str = "\
 SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2) AS role_exists, \
 (SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = $1) AS database_owner, \
 ARRAY(SELECT d.datname::text FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba \
-WHERE r.rolname = $2 AND d.datname <> $1 ORDER BY 1) AS other_databases";
+WHERE r.rolname = $2 AND d.datname <> $1 ORDER BY 1) AS other_databases, \
+EXISTS (SELECT 1 FROM pg_database d, pg_roles r WHERE d.datname = $1 \
+AND pg_get_userbyid(d.datdba) = current_user AND r.rolname = $2 AND NOT r.rolcanlogin) \
+AS drop_started";
 
 /// The owner of a database, no row when it does not exist. `$1` database.
 pub const DATABASE_OWNER: &str =
@@ -74,21 +78,35 @@ pub const TERMINATE_ROLE_SESSIONS: &str = "\
 SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity \
 WHERE usename = $1 AND pid <> pg_backend_pid()";
 
+/// The backend of the current connection.
+pub const BACKEND_PID: &str = "SELECT pg_backend_pid()";
+
+/// Ends the sessions a backend is waiting for and counts them. `$1` the
+/// backend. Sessions of a superuser, such as a backup or an operator, are
+/// waited for. Any other one can run a tenant's code, a restore drill too.
+pub const END_BLOCKING_SESSIONS: &str = "\
+SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 1000)) FROM pg_stat_activity \
+JOIN pg_roles r ON r.oid = usesysid WHERE pid = ANY(pg_blocking_pids($1)) AND NOT rolsuper";
+
 /// One row when the extension is installed in the current database. `$1` name.
-pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_extension WHERE extname = $1";
+pub const EXTENSION_INSTALLED: &str = "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = $1";
 
 /// One row when the host has the extension's files. `$1` name.
-pub const EXTENSION_AVAILABLE: &str = "SELECT 1 FROM pg_available_extensions WHERE name = $1";
+pub const EXTENSION_AVAILABLE: &str =
+    "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = $1";
 
 /// Whether the connected user is a superuser, and the server's version number.
 pub const ADMIN_IDENTITY: &str = "\
 SELECT rolsuper, current_setting('server_version_num')::int FROM pg_roles \
 WHERE rolname = current_user";
 
-/// Every managed database and its size, by name. `$1` the managed name pattern.
+/// Every managed database and its size, by name. `$1` the managed name pattern,
+/// which `template0` and `template1` cannot match. `datistemplate` is not
+/// looked at: an owner can set it on its own database, which would hide that
+/// database from its quota.
 pub const DATABASE_SIZES: &str = "\
 SELECT datname::text, pg_database_size(oid) FROM pg_database \
-WHERE datname ~ $1 AND NOT datistemplate ORDER BY datname";
+WHERE datname ~ $1 ORDER BY datname";
 
 /// What the instance holds for one tenant before a create or a drop.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -98,6 +116,9 @@ pub struct ObservedTenant {
     pub database_owner: Option<String>,
     /// Databases other than this one owned by the role.
     pub other_databases: Vec<String>,
+    /// The admin user owns the database and the role cannot log in, which is
+    /// what an interrupted drop leaves.
+    pub drop_started: bool,
 }
 
 /// The statements of one `CreateDatabase`, in order.
@@ -142,7 +163,8 @@ pub fn plan_create(
     password_verifier: &str,
     observed: &ObservedTenant,
 ) -> Result<CreatePlan, RuntimeExecutionError> {
-    check_ownership(database, role, observed)?;
+    check_owner(database, role, observed)?;
+    check_other_databases(role, observed)?;
     let role_name = identifier(role);
     let database_name = identifier(database);
     let password = escape_literal(password_verifier);
@@ -186,8 +208,8 @@ pub fn plan_create(
 }
 
 /// Plans a drop that converges: the role's login goes first so nothing
-/// reconnects, the database is dropped with its sessions, then the role.
-/// Whatever is already gone is skipped.
+/// reconnects, then its sessions and those of the database, then its
+/// ownership, the database, and the role. Whatever is already gone is skipped.
 ///
 /// # Errors
 ///
@@ -198,20 +220,25 @@ pub fn plan_drop(
     role: &ManagedName,
     observed: &ObservedTenant,
 ) -> Result<DropPlan, RuntimeExecutionError> {
-    check_ownership(database, role, observed)?;
+    if !observed.drop_started {
+        check_owner(database, role, observed)?;
+    }
+    check_other_databases(role, observed)?;
     let role_name = identifier(role);
     let mut statements = Vec::new();
     if observed.role_exists {
-        statements.push(login(role, false));
+        statements.push(queued(&login(role, false)));
+        statements.push(end_sessions(role, database));
     }
     if observed.database_owner.is_some() {
+        statements.push(take_over(database));
         statements.push(format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             identifier(database)
         ));
     }
     if observed.role_exists {
-        statements.push(format!("DROP ROLE IF EXISTS {role_name}"));
+        statements.push(queued(&format!("DROP ROLE IF EXISTS {role_name}")));
     }
     Ok(DropPlan {
         drops_anything: !statements.is_empty(),
@@ -219,7 +246,7 @@ pub fn plan_drop(
     })
 }
 
-fn check_ownership(
+fn check_owner(
     database: &ManagedName,
     role: &ManagedName,
     observed: &ObservedTenant,
@@ -233,6 +260,13 @@ fn check_ownership(
             "database {database} belongs to role {owner}, not {role}"
         )));
     }
+    Ok(())
+}
+
+fn check_other_databases(
+    role: &ManagedName,
+    observed: &ObservedTenant,
+) -> Result<(), RuntimeExecutionError> {
     if !observed.other_databases.is_empty() {
         return Err(conflict(format!(
             "role {role} already owns {}",
@@ -240,6 +274,15 @@ fn check_ownership(
         )));
     }
     Ok(())
+}
+
+/// A change of a role, in one transaction with a lock on the catalog of roles.
+/// A change waits for whoever holds the role, but fails when that one commits,
+/// so a tenant that keeps changing its own role would win every time. For the
+/// lock the agent stands in a queue, ahead of every later change.
+#[must_use]
+pub fn queued(role_change: &str) -> String {
+    format!("LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; {role_change}")
 }
 
 /// `LOGIN` on unlock, `NOLOGIN` on lock and before a drop. A lock turns off
@@ -250,6 +293,33 @@ fn check_ownership(
 pub fn login(role: &ManagedName, allowed: bool) -> String {
     let attribute = if allowed { "LOGIN" } else { "NOLOGIN" };
     format!("ALTER ROLE {} WITH {attribute}", identifier(role))
+}
+
+/// Ends every session of a role and of a database, where another role may have
+/// been let in, and waits up to five seconds for each to be gone.
+fn end_sessions(role: &ManagedName, database: &ManagedName) -> String {
+    format!(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = {} OR datname = {}",
+        escape_literal(role.as_str()),
+        escape_literal(database.as_str())
+    )
+}
+
+/// Makes the admin user the owner, then clears the template mark, which
+/// PostgreSQL refuses to drop. Only an owner can set the mark, but a function
+/// that runs as the owner can be called from another tenant's database, so the
+/// ownership goes too. `ALTER DATABASE` fails on a database that is gone or
+/// that an interrupted drop left invalid (`datconnlimit` -2), so both are
+/// skipped. The lock is there for the same reason as in [`queued`].
+fn take_over(database: &ManagedName) -> String {
+    format!(
+        "DO $$ BEGIN LOCK TABLE pg_database IN SHARE ROW EXCLUSIVE MODE; \
+         IF EXISTS (SELECT FROM pg_database WHERE datname = {} AND datconnlimit <> -2) \
+         THEN ALTER DATABASE {name} OWNER TO CURRENT_USER; \
+         ALTER DATABASE {name} WITH IS_TEMPLATE false; END IF; END $$",
+        escape_literal(database.as_str()),
+        name = identifier(database)
+    )
 }
 
 /// Rotation: the role's password becomes a SCRAM-SHA-256 verifier computed by
@@ -354,6 +424,7 @@ mod tests {
             role_exists: true,
             database_owner: Some(role().to_string()),
             other_databases: Vec::new(),
+            drop_started: false,
         };
         let plan = plan_create(&database(), &role(), VERIFIER, &completed).expect("plan");
 
@@ -392,6 +463,7 @@ mod tests {
             role_exists: true,
             database_owner: Some("postgres".to_owned()),
             other_databases: Vec::new(),
+            drop_started: false,
         };
         let error = plan_create(&database(), &role(), VERIFIER, &foreign).expect_err("conflict");
         assert_eq!(error.code(), error_codes::DATABASE_CONFLICT);
@@ -401,6 +473,7 @@ mod tests {
             role_exists: true,
             database_owner: None,
             other_databases: vec!["p_aaaaaaaaaaaaaaaa".to_owned()],
+            drop_started: false,
         };
         let error = plan_create(&database(), &role(), VERIFIER, &second).expect_err("conflict");
         assert_eq!(error.code(), error_codes::DATABASE_CONFLICT);
@@ -413,14 +486,17 @@ mod tests {
             role_exists: true,
             database_owner: Some(role().to_string()),
             other_databases: Vec::new(),
+            drop_started: false,
         };
         let plan = plan_drop(&database(), &role(), &full).expect("plan");
         assert_eq!(
             plan.statements,
             [
-                "ALTER ROLE \"p_fedcba9876543210\" WITH NOLOGIN",
+                "LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; ALTER ROLE \"p_fedcba9876543210\" WITH NOLOGIN",
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'p_fedcba9876543210' OR datname = 'p_0123456789abcdef'",
+                "DO $$ BEGIN LOCK TABLE pg_database IN SHARE ROW EXCLUSIVE MODE; IF EXISTS (SELECT FROM pg_database WHERE datname = 'p_0123456789abcdef' AND datconnlimit <> -2) THEN ALTER DATABASE \"p_0123456789abcdef\" OWNER TO CURRENT_USER; ALTER DATABASE \"p_0123456789abcdef\" WITH IS_TEMPLATE false; END IF; END $$",
                 "DROP DATABASE IF EXISTS \"p_0123456789abcdef\" WITH (FORCE)",
-                "DROP ROLE IF EXISTS \"p_fedcba9876543210\"",
+                "LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE; DROP ROLE IF EXISTS \"p_fedcba9876543210\"",
             ]
         );
         assert!(plan.drops_anything);
@@ -430,12 +506,50 @@ mod tests {
             ..ObservedTenant::default()
         };
         let plan = plan_drop(&database(), &role(), &role_only).expect("plan");
-        assert_eq!(plan.statements.len(), 2);
-        assert!(plan.statements[1].starts_with("DROP ROLE"));
+        assert_eq!(plan.statements.len(), 3);
+        assert!(plan.statements[2].contains("DROP ROLE"));
 
         let gone = plan_drop(&database(), &role(), &ObservedTenant::default()).expect("plan");
         assert!(gone.statements.is_empty());
         assert!(!gone.drops_anything);
+    }
+
+    #[test]
+    fn sizes_cover_every_managed_name_whatever_the_owner_set() {
+        assert!(!DATABASE_SIZES.contains("datistemplate"));
+        for template in ["template0", "template1"] {
+            assert!(ManagedName::parse(template).is_err(), "{template}");
+        }
+    }
+
+    #[test]
+    fn a_drop_continues_after_it_took_the_database_over() {
+        let interrupted = ObservedTenant {
+            role_exists: true,
+            database_owner: Some("postgres".to_owned()),
+            other_databases: Vec::new(),
+            drop_started: true,
+        };
+        let plan = plan_drop(&database(), &role(), &interrupted).expect("plan");
+        assert_eq!(plan.statements.len(), 5);
+
+        let operators = ObservedTenant {
+            drop_started: false,
+            ..interrupted.clone()
+        };
+        let another_tenants_role = ObservedTenant {
+            other_databases: vec!["p_aaaaaaaaaaaaaaaa".to_owned()],
+            ..interrupted.clone()
+        };
+        for refused in [operators, another_tenants_role] {
+            assert_eq!(
+                plan_drop(&database(), &role(), &refused)
+                    .expect_err("conflict")
+                    .code(),
+                error_codes::DATABASE_CONFLICT
+            );
+        }
+        assert!(plan_create(&database(), &role(), VERIFIER, &interrupted).is_err());
     }
 
     #[test]
@@ -444,6 +558,7 @@ mod tests {
             role_exists: true,
             database_owner: Some("p_aaaaaaaaaaaaaaaa".to_owned()),
             other_databases: Vec::new(),
+            drop_started: false,
         };
         assert_eq!(
             plan_drop(&database(), &role(), &foreign)
